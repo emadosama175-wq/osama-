@@ -1,0 +1,37 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build EXE
+        run: |
+          python -m pip install --upgrade pip pyinstaller
+          python -m PyInstaller --noconsole --onefile --clean --name BatchPrinter batch_printer.py
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build Installer
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
+
+      - name: Upload files
+        uses: actions/upload-artifact@v4
+        with:
+          name: BatchPrinter
+          path: |
+            dist/BatchPrinter.exe
+            output/BatchPrinter_Setup.exe
