@@ -7,6 +7,7 @@ import math
 import os
 import queue
 import re
+import subprocess
 import sys
 import threading
 
@@ -25,9 +26,9 @@ try:
     import win32print
     import win32ui
     from PIL import ImageWin
-    HAS_WIN = True
-except Exception:
-    HAS_WIN = False
+    HAS_WIN, WIN_ERR = True, ""
+except Exception as _e:
+    HAS_WIN, WIN_ERR = False, repr(_e)
 
 try:
     import tkinter as tk
@@ -50,6 +51,7 @@ ORIENTS = {"Auto portrait/landscape": "auto", "Portrait": "portrait", "Landscape
 WHATS = {"Document": False, "Document and markups": True}
 ORDERS = {"Horizontal": "h", "Horizontal Reversed": "hr", "Vertical": "v", "Vertical Reversed": "vr"}
 BOOKS = {"Both sides": "both", "Front side only": "front", "Back side only": "back"}
+DPIS = {"Draft (150 dpi)": 150, "Normal (200 dpi)": 200, "High (300 dpi)": 300, "Very high (600 dpi)": 600}
 
 
 # ====================================================================
@@ -280,7 +282,9 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None):
                            outline="black", width=max(1, int(geo.dpi / 150)))
         if S["bleed"]:
             draw_marks(draw, pl["x"], pl["y"], pl["w"], pl["h"], geo.dpi)
-    if S["gray"]:
+    if S["bw"]:     # أبيض وأسود 1-bit: أصغر حجم وأسرع إرسال
+        img = img.convert("L").point(lambda v: 255 if v > 160 else 0).convert("1")
+    elif S["gray"]:
         img = img.convert("L")
     return img
 
@@ -288,14 +292,49 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None):
 # ====================================================================
 #  الطباعة على ويندوز
 # ====================================================================
-def list_printers():
-    if not HAS_WIN:
-        return []
-    try:
-        res = win32print.EnumPrinters(2 | 4, None, 4)
-        return sorted({r[0] for r in res})
-    except Exception:
-        return []
+def _ps_names(cmd):
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+        capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return [l.strip() for l in out.stdout.splitlines() if l.strip()]
+
+
+def _registry_names():
+    import winreg
+    names, i = [], 0
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                        r"SYSTEM\CurrentControlSet\Control\Print\Printers") as k:
+        while True:
+            try:
+                names.append(winreg.EnumKey(k, i))
+                i += 1
+            except OSError:
+                break
+    return sorted(names)
+
+
+def list_printers(notes=None):
+    """يجرّب 4 طرق بالترتيب ويسجل نتيجة كل طريقة في notes."""
+    notes = notes if notes is not None else []
+    methods = (
+        ("pywin32", lambda: sorted({r[0] for r in win32print.EnumPrinters(2 | 4, None, 4)})),
+        ("PowerShell", lambda: _ps_names("Get-Printer | Select-Object -ExpandProperty Name")),
+        ("CIM", lambda: _ps_names("Get-CimInstance Win32_Printer | Select-Object -ExpandProperty Name")),
+        ("Registry", _registry_names),
+    )
+    for label, fn in methods:
+        if label == "pywin32" and not HAS_WIN:
+            notes.append("pywin32 not loaded: " + WIN_ERR)
+            continue
+        try:
+            names = fn()
+            notes.append("%s: %d" % (label, len(names)))
+            if names:
+                return names
+        except Exception as e:
+            notes.append("%s: %r" % (label, e))
+    return []
 
 
 def default_printer():
@@ -313,9 +352,9 @@ def get_devmode(printer):
         win32print.ClosePrinter(hp)
 
 
-def printer_geo(dc, hires):
+def printer_geo(dc, want_dpi):
     pdx = dc.GetDeviceCaps(88)
-    dpi = min(pdx, 600 if hires else 300)
+    dpi = min(pdx, want_dpi)
     k = dpi / float(pdx)
     pw, ph = dc.GetDeviceCaps(110), dc.GetDeviceCaps(111)
     ox, oy = dc.GetDeviceCaps(112), dc.GetDeviceCaps(113)
@@ -346,7 +385,7 @@ def print_job(printer, path, S, dm_store, cur_page):
         dm.Fields |= 0x1000
         dm.Copies = 1
         dm.Fields |= 0x100
-        if S["gray"]:
+        if S["gray"] or S["bw"]:
             dm.Color = 1
             dm.Fields |= 0x800
         if S["paper_by_pdf"]:
@@ -361,7 +400,7 @@ def print_job(printer, path, S, dm_store, cur_page):
 
         hdc = win32gui.CreateDC("WINSPOOL", printer, dm)
         dc = win32ui.CreateDCFromHandle(hdc)
-        geo, (pw, ph, ox, oy) = printer_geo(dc, S["hires"])
+        geo, (pw, ph, ox, oy) = printer_geo(dc, S["dpi"])
         sheets = build_sheets(sizes, pages, geo, S)
         if S["duplex"] and len(sheets) % 2:
             sheets.append([])
@@ -410,6 +449,8 @@ def distribute(files, printers, mode):
 # ====================================================================
 if tk is not None:
     BaseTk = TkinterDnD.Tk if HAS_DND else tk.Tk
+    BG, PANEL, FIELD, BTN, BORDER = "#121212", "#1a1a1a", "#262626", "#2d2d2d", "#3d3d3d"
+    FG, FG2, ACCENT = "#ececec", "#9aa0a6", "#2f6fdb"
 
     class App(BaseTk):
         PW, PH = 290, 400
@@ -420,6 +461,7 @@ if tk is not None:
             sh = self.winfo_screenheight()
             self.geometry("1200x%d" % min(800, sh - 70))
             self.minsize(1100, 640)
+            self.apply_dark()
             self.files, self.dm_store = [], {}
             self.q = queue.Queue()
             self.active, self.lock = 0, threading.Lock()
@@ -440,15 +482,59 @@ if tk is not None:
                     w.dnd_bind("<<Drop>>", self._on_drop)
             if len(sys.argv) > 1:      # ملفات مسحوبة على أيقونة الـ exe
                 self.add_paths(sys.argv[1:])
-            if fitz is None or not HAS_WIN:
-                messagebox.showwarning("Missing libraries",
-                                       "Install:  pip install pymupdf pywin32 pillow")
+            problems = []
+            if fitz is None:
+                problems.append("PyMuPDF is missing")
+            if not HAS_WIN:
+                problems.append("pywin32 failed to load: " + WIN_ERR)
+            if problems:
+                self.log.insert("end", "; ".join(problems))
+                messagebox.showwarning("Printing unavailable", "\n".join(problems))
+
+        # ---------- الثيم الأسود
+        def apply_dark(self):
+            self.configure(bg=BG)
+            st = ttk.Style(self)
+            st.theme_use("clam")
+            st.configure(".", background=BG, foreground=FG, fieldbackground=FIELD, bordercolor=BORDER,
+                         lightcolor=BORDER, darkcolor=BORDER, troughcolor=FIELD, focuscolor=BG,
+                         insertcolor=FG)
+            st.configure("TLabelframe", background=BG, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER)
+            st.configure("TLabelframe.Label", background=BG, foreground=FG2)
+            st.configure("TButton", background=BTN, foreground=FG, bordercolor=BORDER, padding=4)
+            st.map("TButton", background=[("active", "#3a3a3a"), ("pressed", "#454545")])
+            for w in ("TCheckbutton", "TRadiobutton"):
+                st.configure(w, background=BG, foreground=FG, indicatorcolor=FIELD, indicatorbackground=FIELD)
+                st.map(w, background=[("active", BG)], indicatorcolor=[("selected", ACCENT)])
+            st.configure("TEntry", fieldbackground=FIELD, foreground=FG, insertcolor=FG)
+            st.configure("TSpinbox", fieldbackground=FIELD, foreground=FG, arrowcolor=FG, background=BTN)
+            st.configure("TCombobox", fieldbackground=FIELD, background=BTN, foreground=FG, arrowcolor=FG,
+                         selectbackground=FIELD, selectforeground=FG)
+            st.map("TCombobox", fieldbackground=[("readonly", FIELD)], foreground=[("readonly", FG)],
+                   selectbackground=[("readonly", FIELD)], selectforeground=[("readonly", FG)])
+            self.option_add("*TCombobox*Listbox.background", FIELD)
+            self.option_add("*TCombobox*Listbox.foreground", FG)
+            self.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+            self.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+            self.option_add("*Listbox.background", FIELD)
+            self.option_add("*Listbox.foreground", FG)
+            self.option_add("*Listbox.selectBackground", ACCENT)
+            self.option_add("*Listbox.selectForeground", "#ffffff")
+            self.option_add("*Listbox.highlightThickness", 0)
+            self.option_add("*Listbox.relief", "flat")
+            try:    # شريط العنوان الأسود في ويندوز 10/11
+                import ctypes
+                self.update_idletasks()
+                hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(ctypes.c_int(1)), 4)
+            except Exception:
+                pass
 
         # ---------- المتغيرات
         def _make_vars(self):
             S, B, I = tk.StringVar, tk.BooleanVar, tk.IntVar
             self.v = dict(
-                printer=S(), copies=I(value=1), collate=B(value=True), gray=B(), hires=B(), bleed=B(),
+                printer=S(), copies=I(value=1), collate=B(value=True), gray=B(), bw=B(), dpi=S(value="Normal (200 dpi)"), bleed=B(),
                 range=S(value="all"), pages_text=S(), subset=S(value="All pages in range"), reverse=B(),
                 handling=S(value="scale"), scale_mode=S(value="fit"), custom_pct=S(value="100"),
                 paper_by_pdf=B(), tile_pct=S(value="100"), tile_overlap=S(value="5"),
@@ -471,7 +557,7 @@ if tk is not None:
             except Exception:
                 copies = 1
             return dict(
-                copies=copies, collate=g("collate"), gray=g("gray"), hires=g("hires"), bleed=g("bleed"),
+                copies=copies, collate=g("collate"), gray=g("gray"), bw=g("bw"), dpi=DPIS.get(g("dpi"), 200), bleed=g("bleed"),
                 range=g("range"), pages_text=g("pages_text"), subset=SUBSETS[g("subset")], reverse=g("reverse"),
                 handling=g("handling"), scale_mode=g("scale_mode"), custom_pct=num("custom_pct", 100),
                 paper_by_pdf=g("paper_by_pdf"), tile_pct=num("tile_pct", 100),
@@ -495,12 +581,16 @@ if tk is not None:
             self.cb = ttk.Combobox(top, textvariable=v["printer"], state="readonly", width=44)
             self.cb.grid(row=0, column=1, sticky="w")
             ttk.Button(top, text="Properties", command=self.open_props).grid(row=0, column=2, padx=8)
+            ttk.Button(top, text="Refresh", command=self.load_printers).grid(row=0, column=6, padx=4)
             ttk.Checkbutton(top, text="Print as grayscale", variable=v["gray"]).grid(row=0, column=3, padx=10)
-            ttk.Checkbutton(top, text="Print as image (600 dpi)", variable=v["hires"]).grid(row=0, column=4, padx=10)
+            ttk.Checkbutton(top, text="Black & white (fastest)", variable=v["bw"]).grid(row=0, column=4, padx=10)
             ttk.Checkbutton(top, text="Bleed Marks", variable=v["bleed"]).grid(row=0, column=5, padx=10)
             ttk.Label(top, text="Copies:").grid(row=1, column=0, sticky="e", padx=4, pady=3)
             ttk.Spinbox(top, from_=1, to=999, textvariable=v["copies"], width=6).grid(row=1, column=1, sticky="w")
             ttk.Checkbutton(top, text="Collate", variable=v["collate"]).grid(row=1, column=2)
+            ttk.Label(top, text="Send as image:").grid(row=1, column=3, sticky="e", padx=4)
+            ttk.Combobox(top, textvariable=v["dpi"], values=list(DPIS), state="readonly",
+                         width=18).grid(row=1, column=4, sticky="w", padx=10)
 
             # ---- المعاينة
             pv = ttk.LabelFrame(self, text="Preview")
@@ -510,10 +600,12 @@ if tk is not None:
             self.lb_paper = ttk.Label(pv, text="Paper:")
             for i, w in enumerate((self.lb_zoom, self.lb_doc, self.lb_paper)):
                 w.grid(row=i, column=0, columnspan=3, sticky="w", padx=6)
-            self.canvas = tk.Canvas(pv, width=self.PW, height=self.PH, bg="#d9d9d9", highlightthickness=0)
+            self.canvas = tk.Canvas(pv, width=self.PW, height=self.PH, bg="#0a0a0a", highlightthickness=0)
             self.canvas.grid(row=3, column=0, columnspan=3, padx=6, pady=6)
             ttk.Button(pv, text="<", width=3, command=lambda: self.step(-1)).grid(row=4, column=0)
             self.slider = tk.Scale(pv, from_=1, to=1, orient="horizontal", showvalue=0,
+                                   bg=BG, fg=FG, troughcolor=FIELD, highlightthickness=0, bd=0,
+                                   activebackground="#3a3a3a",
                                    command=lambda x: self.set_page(int(float(x))))
             self.slider.grid(row=4, column=1, sticky="ew")
             ttk.Button(pv, text=">", width=3, command=lambda: self.step(1)).grid(row=4, column=2)
@@ -547,7 +639,8 @@ if tk is not None:
             for i, (t, val) in enumerate((("Scale", "scale"), ("Tile Large\nPages", "tile"),
                                           ("Multiple Pages\nPer Sheet", "multi"), ("Booklet", "booklet"))):
                 tk.Radiobutton(tb, text=t, variable=v["handling"], value=val, indicatoron=0,
-                               width=13, height=2, selectcolor="#cce4f7").grid(row=0, column=i, padx=1)
+                               width=13, height=2, bg=BTN, fg=FG, selectcolor=ACCENT,
+                               activebackground="#3a3a3a", activeforeground=FG, bd=0, relief="flat").grid(row=0, column=i, padx=1)
             self.hf = ttk.Frame(ph)
             self.hf.grid(row=1, column=0, sticky="ew", padx=4, pady=4)
             self.panels = {}
@@ -656,13 +749,17 @@ if tk is not None:
 
         # ---------- طابعات
         def load_printers(self):
-            names = list_printers()
+            notes = []
+            names = list_printers(notes)
             self.cb["values"] = names
             self.lb_pr.delete(0, "end")
             for n in names:
                 self.lb_pr.insert("end", n)
             dp = default_printer()
             self.v["printer"].set(dp if dp in names else (names[0] if names else ""))
+            self.log.insert("end", "Printers found: %d  [%s]" % (len(names), " | ".join(notes)))
+            if not names:
+                messagebox.showinfo("No printers found", "\n".join(notes))
 
         def open_props(self, printer=None):
             printer = printer or self.v["printer"].get()
@@ -807,7 +904,7 @@ if tk is not None:
                         pl = [p for p in sh if p["page"] == cur][0]
                         zoom = "%.2f%%" % (pl["sc"] / (dpi / 72.0) * 100)
                         break
-            ImageDraw.Draw(img).rectangle([0, 0, img.width - 1, img.height - 1], outline="#555555")
+            ImageDraw.Draw(img).rectangle([0, 0, img.width - 1, img.height - 1], outline="#777777")
             self.photo = ImageTk.PhotoImage(img)
             self.canvas.delete("all")
             self.canvas.create_image(self.PW // 2, self.PH // 2, image=self.photo)
