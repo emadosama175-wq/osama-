@@ -19,8 +19,8 @@ jobs:
 
       - name: Build EXE
         run: |
-          python -m pip install --upgrade pip pyinstaller
-          python -m PyInstaller --noconsole --onefile --clean --name BatchPrinter batch_printer.py
+          python -m pip install --upgrade pip pyinstaller pymupdf pywin32 pillow tkinterdnd2
+          python -m PyInstaller --noconsole --onefile --clean --name BatchPrinter --collect-all pymupdf --collect-all tkinterdnd2 --hidden-import win32timezone --hidden-import win32print --hidden-import win32ui --hidden-import win32gui --hidden-import win32con --hidden-import pywintypes --hidden-import pythoncom --hidden-import win32com --hidden-import win32com.client batch_printer.py
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
