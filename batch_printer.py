@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 try:
     import pymupdf as fitz
@@ -45,7 +45,7 @@ except Exception:
 try:
     import tkinter as tk
     import tkinter.font as tkfont
-    from tkinter import filedialog, messagebox, ttk
+    from tkinter import filedialog, messagebox, simpledialog, ttk
     from PIL import ImageTk
 except Exception:
     tk = None
@@ -283,12 +283,120 @@ def draw_marks(draw, x, y, w, h, dpi):
         draw.line([(cx, cy + dy * off), (cx, cy + dy * (off + ln))], fill="black", width=wd)
 
 
-def render_sheet(doc, sheet, geo, S, page_renderer=None):
+_AR = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def _font(size):
+    for name in ("arial.ttf", "Arial.ttf", "segoeui.ttf", "DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            pass
+    try:
+        return ImageFont.load_default(size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def draw_page_number(tile, number, sc):
+    """يكتب رقم الصفحة في منتصف أسفل الصفحة (sc = بكسل لكل point)."""
+    d = ImageDraw.Draw(tile)
+    font = _font(max(8, int(10 * sc)))
+    text = str(number)
+    try:
+        w = d.textlength(text, font=font)
+    except Exception:
+        w = len(text) * 6 * sc
+    d.text(((tile.width - w) / 2, tile.height - int(28 * sc)), text, fill=(40, 40, 40), font=font)
+
+
+def detect_numbered(doc):
+    """'yes' لو الملف مترقّم، 'no' لو مش مترقّم، 'unknown' لو مفيش طبقة نص (صور/سكانر)."""
+    n = doc.page_count
+    if n == 0:
+        return "unknown"
+    idx = list(range(n)) if n <= 8 else sorted({round(i * (n - 1) / 7) for i in range(8)})
+    sampled = with_text = 0
+    offsets = collections.Counter()
+    for i in idx:
+        try:
+            page = doc[i]
+            words = page.get_text("words")
+        except Exception:
+            continue
+        sampled += 1
+        if not words:
+            continue
+        with_text += 1
+        H = page.rect.height
+        band = " ".join(w[4] for w in words if w[3] < H * 0.10 or w[1] > H * 0.88).translate(_AR)
+        vals = {int(x) for x in re.findall(r"(?<!\d)\d{1,4}(?!\d)", band)}
+        for off in {v - (i + 1) for v in vals}:
+            offsets[off] += 1
+    if sampled == 0 or with_text * 2 < sampled:
+        return "unknown"
+    best = max((c for off, c in offsets.items() if -5 <= off <= 2000), default=0)
+    need = with_text if with_text <= 2 else max(2, math.ceil(with_text * 0.5))
+    return "yes" if best >= need else "no"
+
+
+def page_is_scan(page):
+    """صفحة متصورة/ممسوحة: صورة واحدة بتغطي معظم الصفحة."""
+    try:
+        area = page.rect.width * page.rect.height
+        for info in page.get_image_info():
+            b = fitz.Rect(info["bbox"]) & page.rect
+            if area > 0 and (b.width * b.height) / area >= 0.7:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+_GAIN = [min(255, int(21675 / max(i, 85))) for i in range(256)]   # 85*255 / لون الورقة
+_X3 = [min(255, i * 3) for i in range(256)]
+
+
+def enhance_image(img):
+    """تحسين صور الموبايل: خلفية بيضاء + إزالة الظلال واللون الأصفر + وضوح الكلام (زي CamScanner)."""
+    img = img.convert("RGB")
+    w, h = img.size
+    sw, sh = max(8, w // 8), max(8, h // 8)
+    # 1) لون الورقة المحيطة بكل نقطة (من السطوع) -> نشيل الظل
+    small = img.convert("L").resize((sw, sh), Image.BILINEAR).filter(ImageFilter.MaxFilter(9))
+    gain = small.filter(ImageFilter.GaussianBlur(3)).resize((w, h), Image.BICUBIC).point(_GAIN)
+    chans = []
+    for ch in img.split():
+        c = ImageChops.multiply(ch, gain).point(_X3)
+        # 2) توازن الأبيض: لون الورقة نفسه (غالب الصفحة) يتحول لأبيض في كل قناة
+        hist, acc, p = c.histogram(), 0, 255
+        for v in range(256):
+            acc += hist[v]
+            if acc >= w * h * 0.85:
+                p = max(v, 100)
+                break
+        k = 255.0 / p
+        chans.append(c.point([min(255, int(i * k)) for i in range(256)]))
+    out = Image.merge("RGB", chans)
+    # 3) منحنى تباين: الورقة أبيض صريح والحروف أغمق
+    lut = [255 if i >= 225 else int(255 * (i / 225.0) ** 1.6) for i in range(256)]
+    out = out.point(lut * 3)
+    return out.filter(ImageFilter.UnsharpMask(radius=1.5, percent=130, threshold=2))
+
+
+def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=None):
     page_renderer = page_renderer or render_page
     img = Image.new("RGB", (max(1, int(geo.W)), max(1, int(geo.H))), "white")
     draw = ImageDraw.Draw(img)
     for pl in sheet:
-        tile = page_renderer(doc[pl["page"]], pl["sc"], pl["clip"], S["markups"])
+        page = doc[pl["page"]]
+        tile = page_renderer(page, pl["sc"], pl["clip"], S["markups"])
+        if S.get("enhance") and page_is_scan(page):
+            tile = enhance_image(tile)
+            if stats is not None:
+                stats.setdefault("enh", set()).add(pl["page"])
+        if number and not pl["clip"]:
+            draw_page_number(tile, pl["page"] + 1, pl["sc"])
         if pl["rot"]:
             tile = tile.rotate(-90, expand=True)
         img.paste(tile, (int(round(pl["x"])), int(round(pl["y"]))))
@@ -453,6 +561,15 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
         if not pages:
             raise ValueError("no pages selected")
         landscape = decide_landscape(sizes, pages, S)
+        info, stats, number = [], {}, False
+        if S.get("number"):
+            if doc.is_pdf:
+                st_num = detect_numbered(doc)
+                number = st_num != "yes"
+                info.append("already numbered" if st_num == "yes" else
+                            "numbers added" + (" (no text layer to check)" if st_num == "unknown" else ""))
+            else:
+                info.append("numbering skipped (not a PDF)")
 
         dm = dm_store.get(printer)
         if dm is None:
@@ -496,7 +613,7 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
             if stop is not None and stop.is_set():
                 break
             if sh is not prev:
-                dib = ImageWin.Dib(render_sheet(doc, sh, geo, S))
+                dib = ImageWin.Dib(render_sheet(doc, sh, geo, S, number=number, stats=stats))
                 prev = sh
             _dev(dc.StartPage)
             dib.draw(dc.GetHandleOutput(), (-ox, -oy, pw - ox, ph - oy))
@@ -511,6 +628,9 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
         doc.close()
     if wait:
         wait_job(printer, jid if isinstance(jid, int) and jid > 0 else None, stop, check)
+    if stats.get("enh"):
+        info.append("enhanced %d page(s)" % len(stats["enh"]))
+    return ", ".join(info)
 
 
 def distribute(files, printers, mode):
@@ -613,6 +733,11 @@ class Runner:
         S, printers = self.S, self.printers
         n = len(printers)
         own = {p: [] for p in printers}
+        if S["split"] == "all":      # كل طابعة تطبع نسخة كاملة من كل الملفات
+            for p in printers:
+                own[p] = [self.job(path, name) for path, name in self.items]
+            self.st["pending"] = sum(len(v) for v in own.values())
+            return own
         split_pages = S["split"] == "pages" and n > 1
         if split_pages and S["handling"] == "booklet":
             self.emit("Note: a booklet can't be split by pages, so files are distributed whole.")
@@ -699,13 +824,13 @@ class Runner:
             label = job["name"] + self.pages_label(job["pages"])
             tile("printing...")
             try:
-                self.print_fn(printer, job["path"], S, self.dm_store, self.cur, pages=job["pages"],
-                              wait=wait, stop=self.stop, check=S["failover"])
+                info = self.print_fn(printer, job["path"], S, self.dm_store, self.cur, pages=job["pages"],
+                                     wait=wait, stop=self.stop, check=S["failover"])
                 done += 1
                 with self.lock:
                     st["ok"] += 1
                     st["pending"] -= 1
-                self.emit("OK   %s -> %s" % (label, printer))
+                self.emit("OK   %s -> %s%s" % (label, printer, (" (" + info + ")") if info else ""))
                 tile("%d done" % done)
             except PrinterError as e:
                 self.emit("PRINTER PROBLEM (%s): %s" % (printer, e))
@@ -747,7 +872,7 @@ CHOICES = {
     "subset": list(SUBSETS), "orient": list(ORIENTS), "what": list(WHATS), "multi_order": list(ORDERS),
     "booklet_sub": list(BOOKS), "dpi": list(DPIS), "range": ["view", "page", "all", "pages"],
     "handling": ["scale", "tile", "multi", "booklet"], "scale_mode": ["none", "fit", "reduce", "custom"],
-    "flip": ["long", "short"], "split": ["files", "pages"], "dist_mode": ["rr", "chunk"],
+    "flip": ["long", "short"], "split": ["files", "pages", "all"], "dist_mode": ["rr", "chunk"],
     "multi_n": ["2", "4", "6", "9", "16"],
 }
 
@@ -788,6 +913,42 @@ def clean_saved(vars_):
             val = "all"
         out[k] = val
     return out
+
+
+def format_plan(S, own, printers, count_of, notes=()):
+    """نص خطة التوزيع: كل طابعة هتاخد إيه وكام صفحة."""
+    split = S["split"] == "pages" and len(printers) > 1 and S["handling"] != "booklet"
+    if S["split"] == "all":
+        lines = ["Every printer prints a FULL copy of every file     Copies per printer: %d" % S["copies"]]
+    else:
+        lines = ["Split by: %s     Order: %s     Copies: %d" % (
+            "pages of each file" if split else "files",
+            "equal chunks" if S["dist_mode"] == "chunk" else "round-robin", S["copies"])]
+    lines += list(notes)
+    lines.append("")
+    grand = 0
+    for p in printers:
+        jobs, tot, unk, sub = own.get(p, []), 0, False, []
+        for j in jobs:
+            c = count_of(j)
+            if c is None:
+                unk = True
+            else:
+                tot += c
+            sub.append("    %s%s%s" % (j["name"], Runner.pages_label(j["pages"]),
+                                       "" if c is None else "   (%d page%s)" % (c, "" if c == 1 else "s")))
+        grand += tot
+        lines.append("%s   -   %d file%s, %d%s page%s" % (
+            p, len(jobs), "" if len(jobs) == 1 else "s", tot, "+" if unk else "", "" if tot == 1 else "s"))
+        lines += sub[:80]
+        if len(sub) > 80:
+            lines.append("    ... and %d more" % (len(sub) - 80))
+        lines.append("")
+    lines.append("Total: %d pages%s" % (grand, "" if S["copies"] == 1 else "  x %d copies" % S["copies"]))
+    if S["split"] == "all":
+        lines.append("(%d printer%s, each prints %d cop%s of the whole file)" % (
+            len(printers), "" if len(printers) == 1 else "s", S["copies"], "y" if S["copies"] == 1 else "ies"))
+    return "\n".join(lines)
 
 # ====================================================================
 #  الواجهة
@@ -849,10 +1010,24 @@ if tk is not None:
             self.files, self.dm_store = [], {}
             self.q = queue.Queue()
             self.stop, self.running = None, False
-            self.doc, self.sizes, self.cur, self.note = None, [], 1, ""
+            self.doc, self.sizes, self.cur, self.note, self.doc_path = None, [], 1, "", path
             self.photo, self._after = None, None
+            self.pages, self.num_cache, self.doc_path = {}, {}, None
+            self.tmpdir, self.office_pdf, self.office_state = None, {}, {}
+            self.conv_lock = threading.Lock()
+            self.v_group = tk.StringVar()
             self.sel = set(x for x in self.cfg.get("sel", []) if isinstance(x, str))
+            g = self.cfg.get("groups")
+            self.groups = {str(k): [x for x in v if isinstance(x, str)]
+                           for k, v in (g.items() if isinstance(g, dict) else []) if isinstance(v, list)}
             self.tiles, self.printers, self._cols = {}, [], 0
+            self.all_printers = []
+            self.hidden = set(x for x in (self.cfg.get("hidden") or []) if isinstance(x, str))
+            self.labels = {str(k): str(v) for k, v in (self.cfg.get("labels") or {}).items()} \
+                if isinstance(self.cfg.get("labels"), dict) else {}
+            self.aliases = {str(k): str(v) for k, v in (self.cfg.get("aliases") or {}).items()} \
+                if isinstance(self.cfg.get("aliases"), dict) else {}
+            self._renamable = {}
             self.tile = 100
             self.f_bold = tkfont.Font(weight="bold", size=9)
             self.f_small = tkfont.Font(size=8)
@@ -860,6 +1035,7 @@ if tk is not None:
             self._make_vars()
             self.defaults = {k: var.get() for k, var in self.v.items()}
             self._build()
+            self._setup_renaming()
             self._restore_vars()
             self._bind_keys()
             self.apply_scale(self.size_name)
@@ -1043,6 +1219,9 @@ if tk is not None:
             ttk.Button(bf, text="Open folder", command=self._open_settings_folder).pack(side="left", padx=4)
             ttk.Button(bf, text="Reset all settings", command=self.reset_settings).pack(side="left", padx=4)
             ttk.Button(bf, text="Close", command=close).pack(side="left", padx=4)
+            ttk.Label(f, text="Tip: right-click any button, checkbox or title to rename it.\n"
+                              "Right-click a printer to rename it (the real name stays in the tooltip).",
+                      wraplength=420).grid(row=5, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
         def _open_settings_folder(self):
             try:
@@ -1063,8 +1242,17 @@ if tk is not None:
                 except Exception:
                     pass
             self.sel = set()
-            for n in self.tiles:
-                self.paint_tile(n)
+            self.hidden = set()
+            self.labels.clear()
+            self.aliases.clear()
+            for i in self._renamable.values():
+                i["w"].config(text=i["orig"])
+                if i["width"] and i["w"].winfo_class() in ("TButton", "TCheckbutton", "TRadiobutton"):
+                    try:
+                        i["w"].config(width=i["width"])
+                    except tk.TclError:
+                        pass
+            self.load_printers()
             self.v_theme.set("White")
             self.set_theme("White")
             self.set_size("Normal")
@@ -1083,7 +1271,8 @@ if tk is not None:
                 except Exception:
                     pass
             return {"vars": vars_, "ui_size": self.size_name, "theme": self.theme,
-                    "sel": sorted(self.sel), "geometry": self.geometry()}
+                    "sel": sorted(self.sel), "geometry": self.geometry(), "groups": self.groups, "hidden": sorted(self.hidden),
+                    "labels": self.labels, "aliases": self.aliases}
 
         def save_now(self):
             try:
@@ -1113,6 +1302,8 @@ if tk is not None:
 
         def on_close(self):
             self.save_now()
+            if self.tmpdir:
+                shutil.rmtree(self.tmpdir, ignore_errors=True)
             self.destroy()
 
         def set_size(self, name):
@@ -1160,8 +1351,8 @@ if tk is not None:
             self.v_size = S(value=self.size_name)
             self.v_theme = S(value=self.theme)
             self.v = dict(
-                printer=S(), copies=I(value=1), collate=B(value=True), gray=B(), bw=B(),
-                dpi=S(value="Normal (200 dpi)"), bleed=B(),
+                printer=S(), copies=I(value=1), collate=B(value=True), gray=B(), number=B(), enhance=B(),
+                dpi=S(value="Normal (200 dpi)"),
                 range=S(value="all"), pages_text=S(), subset=S(value="All pages in range"), reverse=B(),
                 handling=S(value="scale"), scale_mode=S(value="fit"), custom_pct=S(value="100"),
                 paper_by_pdf=B(), tile_pct=S(value="100"), tile_overlap=S(value="5"),
@@ -1170,7 +1361,7 @@ if tk is not None:
                 duplex=B(value=True), flip=S(value="long"), autorotate=B(value=True),
                 autocenter=B(value=True), orient=S(value="Auto portrait/landscape"),
                 what=S(value="Document"),
-                split=S(value="files"), dist_mode=S(value="rr"), smart=B(), failover=B())
+                split=S(value="files"), dist_mode=S(value="rr"))
 
         def settings(self):
             g = lambda k: self.v[k].get()
@@ -1185,8 +1376,8 @@ if tk is not None:
             except Exception:
                 copies = 1
             return dict(
-                copies=copies, collate=g("collate"), gray=g("gray"), bw=g("bw"),
-                dpi=DPIS.get(g("dpi"), 200), bleed=g("bleed"),
+                copies=copies, collate=g("collate"), gray=g("gray"), bw=False, number=g("number"), enhance=g("enhance"),
+                dpi=DPIS.get(g("dpi"), 200), bleed=False,
                 range=g("range"), pages_text=g("pages_text"), subset=SUBSETS[g("subset")], reverse=g("reverse"),
                 handling=g("handling"), scale_mode=g("scale_mode"), custom_pct=num("custom_pct", 100),
                 paper_by_pdf=g("paper_by_pdf"), tile_pct=num("tile_pct", 100),
@@ -1195,7 +1386,7 @@ if tk is not None:
                 multi_border=g("multi_border"), booklet_sub=BOOKS[g("booklet_sub")],
                 duplex=g("duplex"), flip=g("flip"), autorotate=g("autorotate"), autocenter=g("autocenter"),
                 orient=ORIENTS[g("orient")], markups=WHATS[g("what")],
-                split=g("split"), dist_mode=g("dist_mode"), smart=g("smart"), failover=g("failover"))
+                split=g("split"), dist_mode=g("dist_mode"), smart=False, failover=False)
 
         # ---------- البناء
         def _build(self):
@@ -1211,8 +1402,9 @@ if tk is not None:
             ttk.Button(top, text="Properties", command=self.open_props).grid(row=0, column=2, padx=6)
             ttk.Button(top, text="Refresh", command=self.load_printers).grid(row=0, column=3)
             ttk.Checkbutton(top, text="Print as grayscale", variable=v["gray"]).grid(row=0, column=4, padx=10)
-            ttk.Checkbutton(top, text="Black & white (fastest)", variable=v["bw"]).grid(row=0, column=5, padx=6)
-            ttk.Checkbutton(top, text="Bleed Marks", variable=v["bleed"]).grid(row=0, column=6, padx=6)
+            ce = ttk.Checkbutton(top, text="Enhance quality (تحسين جودة)", variable=v["enhance"])
+            ce.grid(row=0, column=5, padx=6)
+            self._tip(ce, "Scanner-style cleanup for photographed / scanned pages: white background, sharper text")
             ttk.Label(top, text="Copies:").grid(row=1, column=0, sticky="e", padx=4, pady=3)
             ttk.Spinbox(top, from_=1, to=999, textvariable=v["copies"], width=6).grid(row=1, column=1, sticky="w")
             ttk.Checkbutton(top, text="Collate", variable=v["collate"]).grid(row=1, column=2)
@@ -1257,7 +1449,9 @@ if tk is not None:
             self.slider.grid(row=4, column=1, sticky="ew")
             ttk.Button(pv, text=">", width=3, command=lambda: self.step(1)).grid(row=4, column=2)
             self.lb_page = ttk.Label(pv, text="Page 0 of 0")
-            self.lb_page.grid(row=5, column=0, columnspan=3, pady=(0, 6))
+            self.lb_page.grid(row=5, column=0, columnspan=3, pady=(0, 2))
+            self.lb_num = ttk.Label(pv, text="")
+            self.lb_num.grid(row=6, column=0, columnspan=3, pady=(0, 6))
 
             # ---- العمود الأوسط
             mid = ttk.Frame(main)
@@ -1333,12 +1527,25 @@ if tk is not None:
             fl = ttk.LabelFrame(rt, text="Files  (PDF, images, Word, Excel, PowerPoint)")
             fl.grid(row=0, column=0, sticky="ew")
             fl.columnconfigure(0, weight=1)
-            self.lb_files = tk.Listbox(fl, height=5, exportselection=False)
-            self.lb_files.grid(row=0, column=0, columnspan=4, sticky="ew", padx=4, pady=4)
+            tbar = ttk.Frame(fl)
+            tbar.grid(row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(2, 0))
+            nb = ttk.Checkbutton(tbar, text="#  Number", variable=v["number"], style="Seg.Toolbutton", width=11)
+            nb.pack(side="left")
+            self._tip(nb, "Add page numbers (bottom center) to files that are not numbered yet")
+            ttk.Label(tbar, text="  adds numbers only to files that need them").pack(side="left")
+            lbf = ttk.Frame(fl)
+            lbf.grid(row=1, column=0, columnspan=4, sticky="ew", padx=4, pady=4)
+            self.lb_files = tk.Listbox(lbf, height=6, exportselection=False)
+            sbar = ttk.Scrollbar(lbf, orient="vertical", command=self.lb_files.yview)
+            self.lb_files.config(yscrollcommand=sbar.set)
+            sbar.pack(side="right", fill="y")
+            self.lb_files.pack(side="left", fill="both", expand=True)
             self.lb_files.bind("<<ListboxSelect>>", self._on_file_select)
             for i, (t, c) in enumerate((("Add Files", self.add_files), ("Add Folder", self.add_folder),
                                         ("Remove", self.remove_sel), ("Clear", self.clear))):
-                ttk.Button(fl, text=t, command=c, width=10).grid(row=1, column=i, padx=2, pady=(0, 4))
+                ttk.Button(fl, text=t, command=c, width=10).grid(row=2, column=i, padx=2, pady=(0, 4))
+            self.lb_total = ttk.Label(fl, text="Total: 0 pages in 0 files")
+            self.lb_total.grid(row=3, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 4))
 
             dp = ttk.LabelFrame(rt)
             dp.grid(row=1, column=0, sticky="ew", pady=4)
@@ -1363,24 +1570,31 @@ if tk is not None:
             pr.columnconfigure(0, weight=1)
             h1 = ttk.Frame(pr)
             h1.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 0))
-            ttk.Label(h1, text="Click printers to select them (none selected = use the printer in 'Name'). "
-                               "Double-click = printer properties.").pack(side="left")
+            ttk.Label(h1, text="Click = select   |   double-click = properties   |   right-click = menu").pack(side="left")
+            ttk.Button(h1, text="Add printer...", command=self._add_printers).pack(side="right", padx=2)
+            ttk.Button(h1, text="Remove selected", command=lambda: self._remove_printers(
+                [p for p in self.printers if p in self.sel])).pack(side="right", padx=2)
             ttk.Button(h1, text="Clear selection", command=self._clear_tiles).pack(side="right", padx=2)
             ttk.Button(h1, text="Select all printers", command=self._select_all_tiles).pack(side="right", padx=2)
             h2 = ttk.Frame(pr)
             h2.grid(row=1, column=0, sticky="ew", padx=4)
             ttk.Label(h2, text="Split by:").pack(side="left")
-            ttk.Radiobutton(h2, text="Files", variable=v["split"], value="files").pack(side="left", padx=4)
-            ttk.Radiobutton(h2, text="Pages of each file", variable=v["split"], value="pages").pack(side="left", padx=4)
+            ttk.Radiobutton(h2, text="Files (each file to one printer)", variable=v["split"], value="files").pack(side="left", padx=4)
+            ttk.Radiobutton(h2, text="Pages (split each file across the printers)", variable=v["split"], value="pages").pack(side="left", padx=4)
+            ttk.Radiobutton(h2, text="Full copy on every printer", variable=v["split"], value="all").pack(side="left", padx=4)
             ttk.Label(h2, text="    Order:").pack(side="left")
             ttk.Radiobutton(h2, text="Round-robin", variable=v["dist_mode"], value="rr").pack(side="left", padx=4)
             ttk.Radiobutton(h2, text="Equal chunks", variable=v["dist_mode"], value="chunk").pack(side="left", padx=4)
             h3 = ttk.Frame(pr)
-            h3.grid(row=2, column=0, sticky="ew", padx=4)
-            ttk.Checkbutton(h3, text="Smart distribution (next file goes to the first free printer)",
-                            variable=v["smart"]).pack(side="left", padx=(0, 12))
-            ttk.Checkbutton(h3, text="Auto-failover (if a printer stops, move its files to the others)",
-                            variable=v["failover"]).pack(side="left")
+            h3.grid(row=2, column=0, sticky="ew", padx=4, pady=(2, 0))
+            ttk.Label(h3, text="Group:").pack(side="left")
+            self.cb_group = ttk.Combobox(h3, textvariable=self.v_group, values=sorted(self.groups),
+                                         state="readonly", width=22)
+            self.cb_group.pack(side="left", padx=4)
+            self.cb_group.bind("<<ComboboxSelected>>", lambda e: self._apply_group())
+            ttk.Button(h3, text="Save selection as group", command=self._save_group).pack(side="left", padx=2)
+            ttk.Button(h3, text="Delete group", command=self._delete_group).pack(side="left", padx=2)
+            ttk.Button(h3, text="Show distribution plan", command=self.show_plan).pack(side="right", padx=2)
             self.tile_area = tk.Frame(pr, bg=self.pal["BG"], height=30)
             self.tile_area.grid(row=3, column=0, sticky="ew", padx=4, pady=(4, 6))
             self.tile_area.bind("<Configure>", lambda e: self.relayout_tiles())
@@ -1406,20 +1620,25 @@ if tk is not None:
         # ---------- الطابعات (مربعات)
         def load_printers(self):
             notes = []
-            self.printers = list_printers(notes)
+            self.all_printers = list_printers(notes)
+            self.printers = [p for p in self.all_printers if p not in self.hidden]
             self.cb["values"] = self.printers
             dp, cur = default_printer(), self.v["printer"].get()
             self.v["printer"].set(cur if cur in self.printers else
                                   (dp if dp in self.printers else (self.printers[0] if self.printers else "")))
             self.sel &= set(self.printers)
             self._build_tiles()
-            self.log.insert("end", "Printers found: %d  [%s]" % (len(self.printers), " | ".join(notes)))
-            if not self.printers:
+            self.log.insert("end", "Printers found: %d (%d hidden)  [%s]" % (
+                len(self.all_printers), len(self.all_printers) - len(self.printers), " | ".join(notes)))
+            if not self.all_printers:
                 messagebox.showinfo("No printers found", "\n".join(notes))
+            elif not self.printers:
+                self.log.insert("end", "Your printer list is empty - use 'Add printer...' to bring printers back")
 
         def _tile_text(self, n):
             t = self.tiles[n]
-            shown = n if len(n) <= 24 else n[:23] + "…"
+            disp = self.aliases.get(n) or n
+            shown = disp if len(disp) <= 24 else disp[:23] + "…"
             return shown + ("   " + t["status"] if t["status"] else "")
 
         def _build_tiles(self):
@@ -1440,7 +1659,8 @@ if tk is not None:
                 for w in (f, cv, lb):
                     w.bind("<Button-1>", lambda e, n=name: self.toggle_tile(n))
                     w.bind("<Double-Button-1>", lambda e, n=name: self.open_props(n))
-                    self._tip(w, name)
+                    w.bind("<Button-3>", lambda e, n=name: self._tile_menu(e, n))
+                    self._tip(w, name if name not in self.aliases else "%s   (%s)" % (self.aliases[name], name))
                 self.paint_tile(name)
             self.relayout_tiles(force=True)
 
@@ -1465,6 +1685,162 @@ if tk is not None:
                 self.tiles[n]["status"] = text
                 self.tiles[n]["lb"].config(text=self._tile_text(n))
                 self.relayout_tiles()
+
+        # ---------- إعادة تسمية الزراير والخانات (كليك يمين)
+        def _setup_renaming(self):
+            skip = {self.lb_zoom, self.lb_doc, self.lb_paper, self.lb_page, self.lb_num, self.lb_total}
+            for w in self._walk(self):
+                cls = w.winfo_class()
+                if cls not in ("TButton", "TCheckbutton", "TRadiobutton", "TLabelframe", "TLabel") or w in skip:
+                    continue
+                try:
+                    text = str(w.cget("text"))
+                except tk.TclError:
+                    continue
+                if not text.strip():
+                    continue
+                try:
+                    width = int(w.cget("width") or 0)
+                except Exception:
+                    width = 0
+                key = cls + ":" + text
+                path = str(w)
+                self._renamable[path] = dict(w=w, key=key, orig=text, width=width)
+                if key in self.labels:
+                    self._set_label(path, self.labels[key])
+                w.bind("<Button-3>", lambda e, p=path: self._label_menu(e, p), add="+")
+
+        def _set_label(self, path, text):
+            info = self._renamable[path]
+            w = info["w"]
+            w.config(text=text)
+            if info["width"] and w.winfo_class() in ("TButton", "TCheckbutton", "TRadiobutton"):
+                try:
+                    w.config(width=max(info["width"], len(text)))
+                except tk.TclError:
+                    pass
+
+        def _label_menu(self, e, path):
+            info = self._renamable.get(path)
+            if not info:
+                return
+            m = tk.Menu(self, tearoff=0)
+            m.add_command(label="Rename...", command=lambda: self._rename_label(path))
+            if info["key"] in self.labels:
+                m.add_command(label="Reset to original name", command=lambda: self._reset_label(path))
+            try:
+                m.tk_popup(e.x_root, e.y_root)
+            finally:
+                m.grab_release()
+
+        def _rename_label(self, path):
+            info = self._renamable[path]
+            new = simpledialog.askstring("Rename", "New name (write it in Arabic or anything you like):",
+                                         initialvalue=str(info["w"].cget("text")), parent=self)
+            if new is None:
+                return
+            new = new.strip()
+            if not new or new == info["orig"]:
+                self._reset_label(path)
+                return
+            self.labels[info["key"]] = new
+            for p, i in self._renamable.items():
+                if i["key"] == info["key"]:
+                    self._set_label(p, new)
+            self.save_now()
+
+        def _reset_label(self, path):
+            key = self._renamable[path]["key"]
+            self.labels.pop(key, None)
+            for i in self._renamable.values():
+                if i["key"] == key:
+                    i["w"].config(text=i["orig"])
+                    if i["width"] and i["w"].winfo_class() in ("TButton", "TCheckbutton", "TRadiobutton"):
+                        try:
+                            i["w"].config(width=i["width"])
+                        except tk.TclError:
+                            pass
+            self.save_now()
+
+        def _rename_printer(self, n):
+            new = simpledialog.askstring("Rename printer", "Name to show for this printer:\n(%s)" % n,
+                                         initialvalue=self.aliases.get(n, n), parent=self)
+            if new is None:
+                return
+            new = new.strip()
+            if not new or new == n:
+                self.aliases.pop(n, None)
+            else:
+                self.aliases[n] = new
+            self._build_tiles()
+            self.save_now()
+
+        def _reset_printer_name(self, n):
+            self.aliases.pop(n, None)
+            self._build_tiles()
+            self.save_now()
+
+        def _tile_menu(self, e, n):
+            m = tk.Menu(self, tearoff=0)
+            m.add_command(label="Select / unselect", command=lambda: self.toggle_tile(n))
+            m.add_command(label="Properties...", command=lambda: self.open_props(n))
+            m.add_command(label="Rename...", command=lambda: self._rename_printer(n))
+            if n in self.aliases:
+                m.add_command(label="Reset name", command=lambda: self._reset_printer_name(n))
+            m.add_separator()
+            m.add_command(label="Remove from my list", command=lambda: self._remove_printers([n]))
+            try:
+                m.tk_popup(e.x_root, e.y_root)
+            finally:
+                m.grab_release()
+
+        def _reload_visible(self):
+            self.printers = [p for p in self.all_printers if p not in self.hidden]
+            self.cb["values"] = self.printers
+            cur, dp = self.v["printer"].get(), default_printer()
+            if cur not in self.printers:
+                self.v["printer"].set(dp if dp in self.printers else (self.printers[0] if self.printers else ""))
+            self.sel &= set(self.printers)
+            self._build_tiles()
+
+        def _remove_printers(self, names):
+            names = [n for n in names if n in self.printers]
+            if not names:
+                return
+            self.hidden |= set(names)
+            self._reload_visible()
+            self.save_now()
+            self.log.insert("end", "Removed from your list: " + ", ".join(names) + "   (bring back with 'Add printer...')")
+
+        def _add_printers(self):
+            avail = [p for p in self.all_printers if p in self.hidden]
+            if not avail:
+                messagebox.showinfo("Add printer", "Every installed printer is already in your list.")
+                return
+            P = self.pal
+            d = tk.Toplevel(self)
+            d.title("Add printers")
+            d.configure(bg=P["BG"])
+            d.transient(self)
+            fr = ttk.Frame(d, padding=12)
+            fr.pack(fill="both", expand=True)
+            ttk.Label(fr, text="Pick the printers to bring back to your list:").pack(anchor="w")
+            lb = tk.Listbox(fr, selectmode="extended", exportselection=False, width=46,
+                            height=min(12, len(avail)))
+            for p in avail:
+                lb.insert("end", p)
+            lb.pack(fill="both", expand=True, pady=8)
+
+            def add(names):
+                self.hidden -= set(names)
+                self._reload_visible()
+                self.save_now()
+                d.destroy()
+            bf = ttk.Frame(fr)
+            bf.pack(anchor="e")
+            ttk.Button(bf, text="Add selected", command=lambda: add([lb.get(i) for i in lb.curselection()])).pack(side="left", padx=3)
+            ttk.Button(bf, text="Add all", command=lambda: add(avail)).pack(side="left", padx=3)
+            ttk.Button(bf, text="Close", command=d.destroy).pack(side="left", padx=3)
 
         def toggle_tile(self, n):
             if n in self.sel:
@@ -1530,7 +1906,7 @@ if tk is not None:
 
         # ---------- ملفات
         def add_paths(self, paths):
-            added = 0
+            added, new = 0, []
             for p in paths:
                 p = os.path.abspath(p)
                 items = [os.path.join(p, n) for n in sorted(os.listdir(p))] if os.path.isdir(p) else [p]
@@ -1538,9 +1914,12 @@ if tk is not None:
                     if (os.path.isfile(f) and os.path.splitext(f)[1].lower() in EXTS
                             and not os.path.basename(f).startswith("~$") and f not in self.files):
                         self.files.append(f)
+                        new.append(f)
                         added += 1
             if added:
                 self._refresh_files()
+                self._count_pages_async(new)
+                self._convert_async([f for f in new if os.path.splitext(f)[1].lower() in OFFICE])
             return added
 
         def _on_drop(self, event):
@@ -1565,10 +1944,119 @@ if tk is not None:
             self.files = []
             self._refresh_files()
 
+        # ---------- عدد صفحات كل ملف + الإجمالي
+        def _row_text(self, f):
+            name = os.path.basename(f)
+            n = self.pages.get(f)
+            if n is not None:
+                return name + "   (%d page%s)" % (n, "" if n == 1 else "s")
+            if os.path.splitext(f)[1].lower() in OFFICE:
+                st = self.office_state.get(f)
+                return name + ("   (converting...)" if st == "pending" else
+                               "   (conversion failed)" if st == "failed" else "   (...)")
+            return name + "   (...)"
+
+        def _refresh_row(self, f):
+            if f in self.files:
+                i = self.files.index(f)
+                was = i in self.lb_files.curselection()
+                self.lb_files.delete(i)
+                self.lb_files.insert(i, self._row_text(f))
+                if was:
+                    self.lb_files.selection_set(i)
+
+        def _update_total(self):
+            total = sum(self.pages.get(f, 0) for f in self.files)
+            failed = sum(1 for f in self.files if self.office_state.get(f) == "failed")
+            pending = sum(1 for f in self.files if f not in self.pages and self.office_state.get(f) != "failed")
+            n = len(self.files)
+            txt = "Total: {:,} pages in {} file{}".format(total, n, "" if n == 1 else "s")
+            if failed:
+                txt += "   (%d file%s could not be counted)" % (failed, "" if failed == 1 else "s")
+            if pending:
+                txt += "   counting..."
+            self.lb_total.config(text=txt)
+
+        def _count_pages_async(self, paths):
+            todo = [p for p in paths if p not in self.pages and os.path.splitext(p)[1].lower() not in OFFICE]
+            if not todo or fitz is None:
+                return
+
+            def work():
+                for p in todo:
+                    try:
+                        d = fitz.open(p)
+                        n = d.page_count
+                        d.close()
+                    except Exception:
+                        n = 0
+                    self.q.put(("pages", p, n))
+            threading.Thread(target=work, daemon=True).start()
+
+        # ---------- Office: تحويل لـ PDF مرة واحدة (كاش) + عدّ صفحات + معاينة
+        def _cached_office(self, f):
+            hit = self.office_pdf.get(f)
+            try:
+                if hit and hit[0] == os.path.getmtime(f) and os.path.exists(hit[1]):
+                    return hit[1]
+            except OSError:
+                pass
+            return None
+
+        def _office_pdf(self, f):
+            """PDF محوّل للملف (من الكاش لو اتحوّل قبل كده)."""
+            with self.conv_lock:
+                pdf = self._cached_office(f)
+                if pdf:
+                    return pdf
+                if self.tmpdir is None:
+                    self.tmpdir = tempfile.mkdtemp(prefix="bprint_")
+                pdf = convert_office(f, self.tmpdir)
+                self.office_pdf[f] = (os.path.getmtime(f), pdf)
+                return pdf
+
+        def _convert_async(self, paths):
+            paths = [p for p in paths if p not in self.pages]
+            if not paths:
+                return
+            if not (HAS_COM and fitz):
+                for p in paths:
+                    self.office_state[p] = "failed"
+                    self._refresh_row(p)
+                self._update_total()
+                self.log.insert("end", "Office files need pywin32 + Microsoft Office installed")
+                return
+            todo = [p for p in paths if self.office_state.get(p) != "pending"]
+            for p in todo:
+                self.office_state[p] = "pending"
+                self._refresh_row(p)
+            self._update_total()
+
+            def work():
+                try:
+                    pythoncom.CoInitialize()
+                except Exception:
+                    pass
+                for p in todo:
+                    try:
+                        pdf = self._office_pdf(p)
+                        d = fitz.open(pdf)
+                        n = d.page_count
+                        d.close()
+                        self.q.put(("office", p, n, ""))
+                    except Exception as e:
+                        self.q.put(("office", p, None, str(e)))
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+            threading.Thread(target=work, daemon=True).start()
+
         def _refresh_files(self):
             self.lb_files.delete(0, "end")
             for f in self.files:
-                self.lb_files.insert("end", os.path.basename(f))
+                self.lb_files.insert("end", self._row_text(f))
+            self._update_total()
             if self.files:
                 self.lb_files.selection_set(0)
                 self.load_doc(self.files[0])
@@ -1591,12 +2079,16 @@ if tk is not None:
                     self.doc.close()
                 except Exception:
                     pass
-            self.doc, self.sizes, self.cur, self.note = None, [], 1, ""
+            self.doc, self.sizes, self.cur, self.note, self.doc_path = None, [], 1, "", path
+            src = path
             if path and os.path.splitext(path)[1].lower() in OFFICE:
-                self.note = "Office file: preview isn't available (it is converted to PDF when printing)"
-            elif path and fitz:
+                src = self._cached_office(path)
+                if src is None:
+                    self.note = ("Office file: converting to PDF..." if self.office_state.get(path) == "pending"
+                                 else "Office file: preview isn't available (conversion failed)")
+            if src and fitz:
                 try:
-                    self.doc = fitz.open(path)
+                    self.doc = fitz.open(src)
                     self.sizes = [(self.doc[i].rect.width, self.doc[i].rect.height)
                                   for i in range(self.doc.page_count)]
                 except Exception as e:
@@ -1604,6 +2096,16 @@ if tk is not None:
             self.slider.config(from_=1, to=max(1, len(self.sizes)))
             self.slider.set(1)
             self.schedule_preview()
+
+        def _needs_numbers(self, S):
+            if not (S.get("number") and self.doc and getattr(self.doc, "is_pdf", False)):
+                return False
+            if self.doc_path not in self.num_cache:
+                try:
+                    self.num_cache[self.doc_path] = detect_numbered(self.doc)
+                except Exception:
+                    self.num_cache[self.doc_path] = "unknown"
+            return self.num_cache[self.doc_path] != "yes"
 
         def set_page(self, n):
             self.cur = n
@@ -1641,7 +2143,7 @@ if tk is not None:
                 for sh in build_sheets(self.sizes, pages, geo, S):
                     if any(p["page"] == cur for p in sh):
                         try:
-                            img = render_sheet(self.doc, sh, geo, S).convert("RGB")
+                            img = render_sheet(self.doc, sh, geo, S, number=self._needs_numbers(S)).convert("RGB")
                         except Exception:
                             pass
                         pl = [p for p in sh if p["page"] == cur][0]
@@ -1660,6 +2162,10 @@ if tk is not None:
             else:
                 self.lb_doc.config(text="Document:")
             self.lb_paper.config(text="Paper:   %.1f x %.1f cm" % (Wmm / 10, Hmm / 10))
+            msg = ""
+            if S.get("number") and self.doc and getattr(self.doc, "is_pdf", False):
+                msg = "Numbering: " + ("will be added" if self._needs_numbers(S) else "file is already numbered")
+            self.lb_num.config(text=msg)
 
         # ---------- الطباعة
         def on_print(self):
@@ -1697,7 +2203,7 @@ if tk is not None:
                 self.log.insert("end", "Stopping after the current file...")
 
         def _run(self, S, files, printers, cur, stop):
-            tmp, com = None, False
+            com = False
             try:
                 items = []
                 for f in files:
@@ -1708,16 +2214,18 @@ if tk is not None:
                         if not HAS_COM:
                             self.q.put("FAIL %s: Office conversion needs pywin32 (COM)" % name)
                             continue
-                        if tmp is None:
-                            tmp = tempfile.mkdtemp(prefix="bprint_")
-                        if not com:
-                            pythoncom.CoInitialize()
-                            com = True
-                        self.q.put("Converting %s ..." % name)
-                        try:
-                            items.append((convert_office(f, tmp), name))
-                        except Exception as e:
-                            self.q.put("FAIL convert %s: %s" % (name, e))
+                        pdf = self._cached_office(f)
+                        if pdf is None:
+                            if not com:
+                                pythoncom.CoInitialize()
+                                com = True
+                            self.q.put("Converting %s ..." % name)
+                            try:
+                                pdf = self._office_pdf(f)
+                            except Exception as e:
+                                self.q.put("FAIL convert %s: %s" % (name, e))
+                                continue
+                        items.append((pdf, name))
                     else:
                         items.append((f, name))
                 if items and not stop.is_set():
@@ -1730,10 +2238,105 @@ if tk is not None:
                         pythoncom.CoUninitialize()
                     except Exception:
                         pass
-                if tmp:
-                    shutil.rmtree(tmp, ignore_errors=True)
                 self.q.put("=== Stopped ===" if stop.is_set() else "=== Finished ===")
                 self.q.put(("state", "idle"))
+
+        # ---------- مجموعات الطابعات + خطة التوزيع
+        def _apply_group(self):
+            name = self.v_group.get()
+            if name in self.groups:
+                self.sel = set(self.groups[name]) & set(self.printers)
+                for n in self.tiles:
+                    self.paint_tile(n)
+                missing = [p for p in self.groups[name] if p not in self.printers]
+                if missing:
+                    self.log.insert("end", "Group '%s': printers not found: %s" % (name, ", ".join(missing)))
+
+        def _save_group(self):
+            sel = [p for p in self.printers if p in self.sel]
+            if not sel:
+                messagebox.showinfo("Group", "Select the printers first, then save them as a group.")
+                return
+            name = simpledialog.askstring("Save group", "Group name:", parent=self)
+            if not name or not name.strip():
+                return
+            name = name.strip()
+            self.groups[name] = sel
+            self.cb_group["values"] = sorted(self.groups)
+            self.v_group.set(name)
+            self.save_now()
+
+        def _delete_group(self):
+            name = self.v_group.get()
+            if name in self.groups and messagebox.askyesno("Delete group", "Delete the group '%s'?" % name):
+                del self.groups[name]
+                self.cb_group["values"] = sorted(self.groups)
+                self.v_group.set("")
+                self.save_now()
+
+        def show_plan(self):
+            if not self.files:
+                messagebox.showinfo("Plan", "Add files first")
+                return
+            S = self.settings()
+            files = list(self.files)
+            if S["range"] in ("view", "page"):
+                sf = self.selected_file()
+                files = [sf] if sf else []
+            printers = [p for p in self.printers if p in self.sel]
+            if not printers and self.v["printer"].get():
+                printers = [self.v["printer"].get()]
+            if not printers:
+                messagebox.showinfo("Plan", "Choose a printer")
+                return
+            items, orig, notes = [], {}, []
+            for f in files:
+                path = f
+                if os.path.splitext(f)[1].lower() in OFFICE:
+                    path = self._cached_office(f)
+                    if path is None:
+                        notes.append("Skipped (not converted yet): " + os.path.basename(f))
+                        continue
+                items.append((path, os.path.basename(f)))
+                orig[path] = f
+            cur = min(self.cur, max(1, len(self.sizes))) - 1
+            msgs = []
+            try:
+                own = Runner(S, items, printers, cur, threading.Event(), msgs.append, self.dm_store).build()
+            except Exception as e:
+                messagebox.showerror("Plan", str(e))
+                return
+
+            def count_of(job):
+                if job["pages"] is not None:
+                    return len(job["pages"])
+                n = self.pages.get(orig.get(job["path"], job["path"]))
+                if n is None:
+                    return None
+                try:
+                    return len(select_pages(S, n, cur))
+                except ValueError:
+                    return None
+            text = format_plan(S, own, printers, count_of, msgs + notes)
+            P = self.pal
+            d = tk.Toplevel(self)
+            d.title("Distribution plan")
+            d.configure(bg=P["BG"])
+            d.transient(self)
+            d.geometry("560x460")
+            fr = ttk.Frame(d, padding=8)
+            fr.pack(fill="both", expand=True)
+            fr.rowconfigure(0, weight=1)
+            fr.columnconfigure(0, weight=1)
+            t = tk.Text(fr, wrap="none", bg=P["FIELD"], fg=P["FG"], relief="flat", highlightthickness=1,
+                        highlightbackground=P["BORDER"], font="TkFixedFont")
+            sb = ttk.Scrollbar(fr, orient="vertical", command=t.yview)
+            t.config(yscrollcommand=sb.set)
+            t.grid(row=0, column=0, sticky="nsew")
+            sb.grid(row=0, column=1, sticky="ns")
+            t.insert("1.0", text)
+            t.config(state="disabled")
+            ttk.Button(fr, text="Close", command=d.destroy).grid(row=1, column=0, columnspan=2, sticky="e", pady=(8, 0))
 
         def _drain(self):
             try:
@@ -1742,6 +2345,21 @@ if tk is not None:
                     if isinstance(m, tuple):
                         if m[0] == "tile" and m[1] in self.tiles:
                             self.set_tile_status(m[1], m[2])
+                        elif m[0] == "pages":
+                            self.pages[m[1]] = m[2]
+                            self._refresh_row(m[1])
+                            self._update_total()
+                        elif m[0] == "office":
+                            if m[2] is None:
+                                self.office_state[m[1]] = "failed"
+                                self.log.insert("end", "Cannot convert %s: %s" % (os.path.basename(m[1]), m[3]))
+                            else:
+                                self.office_state.pop(m[1], None)
+                                self.pages[m[1]] = m[2]
+                            self._refresh_row(m[1])
+                            self._update_total()
+                            if m[1] == self.doc_path:
+                                self.load_doc(m[1])
                         elif m[0] == "state":
                             self.running = False
                             self.btn_print.config(state="normal")
