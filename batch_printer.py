@@ -1010,7 +1010,7 @@ if tk is not None:
             self.files, self.dm_store = [], {}
             self.q = queue.Queue()
             self.stop, self.running = None, False
-            self.doc, self.sizes, self.cur, self.note, self.doc_path = None, [], 1, "", path
+            self.doc, self.sizes, self.cur, self.note, self.doc_path = None, [], 1, "", None
             self.photo, self._after = None, None
             self.pages, self.num_cache, self.doc_path = {}, {}, None
             self.tmpdir, self.office_pdf, self.office_state = None, {}, {}
