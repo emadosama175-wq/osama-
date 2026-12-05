@@ -4,6 +4,7 @@ Batch Print - نافذة طباعة PDF كاملة (مثل Foxit/Acrobat) + تو
 المتطلبات (للتشغيل من الكود): pip install pymupdf pywin32 pillow
 """
 import collections
+import inspect
 import json
 import math
 import os
@@ -25,6 +26,11 @@ except Exception:
         import fitz
     except Exception:
         fitz = None
+
+try:
+    import winsound
+except Exception:
+    winsound = None
 
 try:
     import cv2
@@ -823,6 +829,27 @@ def _dev(fn, *a):
 BAD_PRINTER = 0x2 | 0x8 | 0x10 | 0x80 | 0x1000 | 0x40000 | 0x100000 | 0x400000
 BAD_JOB = 0x2 | 0x20 | 0x40 | 0x200 | 0x400
 DONE_JOB = 0x80 | 0x100 | 0x1000
+# حالات شغل الطابعة اللي تهم المستخدم (JOB_STATUS_*)
+JOB_NOTES = ((0x40, "Paper out"), (0x20, "Offline"), (0x2, "Printer error"),
+             (0x400, "Needs attention"), (0x200, "Printer blocked"))
+
+
+def job_note(status):
+    for bit, txt in JOB_NOTES:
+        if status & bit:
+            return txt
+    return ""
+
+
+def enum_jobs(printer):
+    """{رقم الشغل: بياناته} من طابور الطابعة (spooler)."""
+    if not HAS_WIN:
+        raise RuntimeError("pywin32 not available")
+    hp = win32print.OpenPrinter(printer)
+    try:
+        return {j["JobId"]: j for j in win32print.EnumJobs(hp, 0, 500, 1)}
+    finally:
+        win32print.ClosePrinter(hp)
 
 
 def check_printer_ready(printer):
@@ -871,7 +898,8 @@ def wait_job(printer, jid, stop, failover, grace=25):
         win32print.ClosePrinter(hp)
 
 
-def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop=None, check=False):
+def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop=None, check=False,
+              progress=None):
     if check:
         check_printer_ready(printer)
     doc = fitz.open(path)
@@ -931,18 +959,48 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
         else:
             seq = [s for s in sheets for _ in range(copies)]
 
+        total, together, t_last = len(seq), bool(S["collate"] or S["duplex"]), [0.0]
+
+        def report(i, force=False):
+            """يبلّغ التقرير الحي: نسخة كام / صفحة كام / وصلنا لورقة كام."""
+            if progress is None:
+                return
+            now = time.time()
+            if not force and now - t_last[0] < 0.15:
+                return
+            t_last[0] = now
+            if i < total:
+                cp, lbl = copy_position(i, len(sheets), copies, together)[0], sheet_pages_label(seq[i])
+            else:
+                cp, lbl = copies, ""
+            try:
+                progress(dict(file=os.path.basename(path), copy=cp, copies=copies, page=lbl, done=i, total=total))
+            except Exception:
+                pass
+
         jid = _dev(dc.StartDoc, os.path.basename(path))
-        prev, dib = None, None
+        if progress is not None and isinstance(jid, int) and jid > 0:
+            try:     # خطة الشغل: بيستخدمها التقرير الحي عشان يعرف الماكينة طابعة نسخة كام وصفحة كام
+                progress(dict(file=os.path.basename(path), plan=dict(
+                    jid=jid, copies=copies, together=together, n_sheets=len(sheets), total=total,
+                    labels=[sheet_pages_label(x) for x in seq])))
+            except Exception:
+                pass
+        prev, dib, sent = None, None, 0
+        report(0, force=True)
         for sh in seq:
             if stop is not None and stop.is_set():
                 break
+            report(sent)
             if sh is not prev:
                 dib = ImageWin.Dib(render_sheet(doc, sh, geo, S, number=number, stats=stats))
                 prev = sh
             _dev(dc.StartPage)
             dib.draw(dc.GetHandleOutput(), (-ox, -oy, pw - ox, ph - oy))
             _dev(dc.EndPage)
+            sent += 1
         _dev(dc.EndDoc)
+        report(sent, force=True)
     finally:
         try:
             if dc is not None:
@@ -1021,6 +1079,210 @@ def convert_office(path, outdir):
     return out
 
 
+def sheet_pages_label(sheet):
+    """رقم (أو أرقام) الصفحات الأصلية اللي على الورقة دي."""
+    pages = sorted({pl["page"] + 1 for pl in sheet}) if sheet else []
+    if not pages:
+        return "-"                       # ظهر ورقة فاضي (للطباعة على الوجهين)
+    if len(pages) == 1:
+        return str(pages[0])
+    if pages[-1] - pages[0] + 1 == len(pages):
+        return "%d-%d" % (pages[0], pages[-1])
+    return ", ".join(str(x) for x in pages[:3]) + ("..." if len(pages) > 3 else "")
+
+
+def copy_position(i, n_sheets, copies, together):
+    """(رقم النسخة، رقم الورقة جوه النسخة) للورقة رقم i (بتبدأ من 0)."""
+    if n_sheets <= 0 or copies <= 0:
+        return 1, 0
+    if together:                         # collate أو طباعة على الوجهين: نسخة كاملة ورا نسخة
+        return min(copies, i // n_sheets + 1), i % n_sheets
+    return i % copies + 1, i // copies   # من غير collate: كل ورقة بنسخها ورا بعض
+
+
+def fmt_dur(sec):
+    sec = max(0, int(sec))
+    h, rem = divmod(sec, 3600)
+    m, s_ = divmod(rem, 60)
+    return "%d:%02d:%02d" % (h, m, s_) if h else "%02d:%02d" % (m, s_)
+
+
+def short_text(text, n):
+    text = str(text)
+    return text if len(text) <= n else text[:max(1, n - 1)] + "…"
+
+
+class ReportModel:
+    """حالة التقرير الحي (من غير واجهة): صف لكل ماكينة، بتتحدث من أحداث الطباعة."""
+    ACTIVE = ("waiting", "printing")
+
+    def __init__(self, clock=time.time):
+        self.clock = clock
+        self.rows = collections.OrderedDict()
+        self.t0 = self.t_end = None
+        self.files_total = 0
+        self.announced = False
+
+    def reset(self, printers):
+        self.rows = collections.OrderedDict()
+        for p in printers:
+            self.rows[p] = dict(state="waiting", file="", file_i=0, files=0, finished=0, fails=0, busy=False,
+                                copy=0, copies=0, page="", done=0, total=0, sheets=0, t0=None, t1=None, err="",
+                                sent_done=0, sent_total=0, phys_ok=False, phys_frac=0.0, phys_sheets=0,
+                                phys_files=0, note="", last_note="")
+        self.t0, self.t_end, self.files_total, self.announced = self.clock(), None, 0, False
+
+    def apply(self, kind, printer, d=None):
+        """يطبّق حدث ويرجّع قايمة أحداث للإشعارات: ("machine_done", p) / ("machine_failed", p) / ("all_done",)."""
+        d = d or {}
+        ev = []
+        if kind == "plan":
+            self.files_total = int(d.get("files", 0) or 0)
+            return ev
+        r = self.rows.get(printer)
+        if r is None:
+            return ev
+        now = self.clock()
+        if kind == "queue":
+            r["files"] = int(d.get("files", 0) or 0)
+        elif kind == "start":
+            r.update(state="printing", busy=True, sent_done=0, sent_total=0)
+            if not r["phys_ok"]:
+                r.update(file=d.get("file", ""), file_i=int(d.get("index", 0) or 0),
+                         copy=0, copies=0, page="", done=0, total=0)
+            if r["t0"] is None:
+                r["t0"] = now
+        elif kind == "prog":
+            r.update(state="printing", busy=True, sent_done=d.get("done", 0), sent_total=d.get("total", 0))
+            if not r["phys_ok"]:      # قبل ما نعرف الأرقام الفعلية من طابور الطابعة: نعرض اللي اتبعت
+                r.update(copy=d.get("copy", 0), copies=d.get("copies", 0), page=d.get("page", ""),
+                         done=d.get("done", 0), total=d.get("total", 0))
+            if r["t0"] is None:
+                r["t0"] = now
+        elif kind == "phys":
+            r["note"] = d.get("note", "") or ""
+            if r["note"] and r["note"] != r["last_note"]:
+                ev.append(("machine_problem", printer, r["note"]))
+            r["last_note"] = r["note"]
+            if d.get("numbers"):
+                r.update(state="printing", phys_ok=True, file=d["file"], file_i=d["file_i"], copy=d["copy"],
+                         copies=d["copies"], page=d["page"], done=d["done"], total=d["total"],
+                         phys_frac=d.get("frac", 0.0), phys_sheets=d.get("printed_all", 0),
+                         phys_files=d.get("files_done", 0))
+                if r["t0"] is None:
+                    r["t0"] = now
+        elif kind == "ok":
+            r["finished"] += 1
+            r["sheets"] += r["sent_total"] or 0
+            r["busy"] = False
+            if not r["phys_ok"]:
+                r.update(done=r["sent_total"], total=r["sent_total"], copy=r["copies"])
+        elif kind == "cut":                       # الطباعة اتوقفت في نص الملف
+            r["busy"] = False
+        elif kind == "fail":
+            r["fails"] += 1
+            r["err"] = str(d.get("err", ""))
+            r.update(busy=False, sent_done=0, sent_total=0)
+            if not r["phys_ok"]:
+                r.update(copy=0, copies=0, page="", done=0, total=0)
+        elif kind == "end":
+            r["t1"], r["busy"] = now, False
+            if d.get("stopped") and r["phys_ok"] and r["phys_files"] < r["finished"]:
+                r["finished"] = min(r["finished"], r["phys_files"])      # الطباعة اتوقفت قبل ما الماكينة تخلص
+            if r["files"] == 0 and r["finished"] == 0 and r["fails"] == 0:
+                r["state"] = "stopped" if d.get("stopped") else "idle"
+            elif d.get("stopped") and r["finished"] + r["fails"] < r["files"]:
+                r["state"] = "stopped"
+            elif r["fails"] and not r["finished"]:
+                r["state"] = "failed"
+            elif r["fails"]:
+                r["state"] = "partial"
+            else:
+                r["state"] = "done"
+            r["note"] = ""
+            if r["state"] in ("done", "partial"):
+                ev.append(("machine_done", printer))
+            elif r["state"] == "failed":
+                ev.append(("machine_failed", printer))
+        return ev + self._check_all_done()
+
+    def finalize(self, stopped=False):
+        """آخر التشغيل: أي صف لسه مستني يتقفل."""
+        now = self.clock()
+        for r in self.rows.values():
+            if r["state"] in self.ACTIVE:
+                r.update(state="stopped" if stopped else "idle", t1=now, busy=False)
+        return self._check_all_done()
+
+    def _check_all_done(self):
+        if self.announced or not self.rows:
+            return []
+        if any(r["state"] in self.ACTIVE for r in self.rows.values()):
+            return []
+        self.t_end, self.announced = self.clock(), True
+        return [("all_done",)]
+
+    def active(self):
+        return any(r["state"] in self.ACTIVE for r in self.rows.values())
+
+    def row_frac(self, r):
+        if r["state"] in ("done", "partial"):
+            return 1.0
+        if r["phys_ok"] and r["state"] == "printing":
+            return max(0.0, min(0.99, r["phys_frac"]))
+        files = r["files"] or (1 if r["state"] == "printing" else 0)
+        if not files:
+            return 0.0
+        part = (r["sent_done"] / float(r["sent_total"])) if (r["busy"] and r["sent_total"]) else 0.0
+        return max(0.0, min(1.0, (r["finished"] + r["fails"] + part) / files))
+
+    def summary(self):
+        rows = list(self.rows.values())
+        files = sum(r["files"] for r in rows) or self.files_total
+        weight = sum(r["files"] for r in rows)
+        frac = (sum(self.row_frac(r) * r["files"] for r in rows) / weight) if weight else 0.0
+        elapsed = ((self.t_end or self.clock()) - self.t0) if self.t0 else 0.0
+        eta = elapsed * (1 - frac) / frac if (0.03 < frac < 1 and not self.announced) else None
+        return dict(machines=len(rows), machines_done=sum(1 for r in rows if r["state"] not in self.ACTIVE),
+                    files=files,
+                    files_done=sum((r["phys_files"] if r["phys_ok"] and r["state"] == "printing" else r["finished"])
+                                   + r["fails"] for r in rows),
+                    fails=sum(r["fails"] for r in rows),
+                    sheets=sum(max(r["sheets"], r["phys_sheets"]) if r["phys_ok"] else
+                               r["sheets"] + (r["sent_done"] if r["busy"] else 0) for r in rows),
+                    frac=frac, elapsed=elapsed, eta=eta)
+
+    # ---- نصوص الخلايا
+    STATUS = dict(waiting="Waiting", printing="Printing", done="Finished", failed="Failed",
+                  stopped="Stopped", idle="No files")
+
+    def status_text(self, r):
+        if r["state"] == "printing" and r["note"]:
+            return "! " + r["note"]
+        if r["state"] == "partial":
+            return "Finished (%d failed)" % r["fails"]
+        return self.STATUS.get(r["state"], r["state"])
+
+    @staticmethod
+    def file_text(r):
+        if not r["file"]:
+            return "-"
+        return r["file"] + ("   (%d/%d)" % (r["file_i"], r["files"]) if r["files"] > 1 else "")
+
+    @staticmethod
+    def copy_text(r):
+        return "%d / %d" % (r["copy"], r["copies"]) if r["copies"] else "-"
+
+    @staticmethod
+    def sheet_text(r):
+        return "%d / %d" % (r["done"], r["total"]) if r["total"] else "-"
+
+    def time_text(self, r):
+        if r["t0"] is None:
+            return "-"
+        return fmt_dur((r["t1"] or self.clock()) - r["t0"])
+
+
 class Runner:
     """يوزع الشغل على الطابعات: ثابت / ذكي (حسب السرعة) / مع نقل تلقائي لو طابعة وقفت."""
 
@@ -1032,6 +1294,11 @@ class Runner:
         self.lock = threading.Lock()
         self.st = {"pending": 0, "alive": len(printers), "ok": 0, "fail": 0}
         self.rescue, self.shared = queue.Queue(), queue.Queue()
+        self.done_by = {}
+        try:
+            self.takes_progress = "progress" in inspect.signature(self.print_fn).parameters
+        except (TypeError, ValueError):
+            self.takes_progress = False
 
     @staticmethod
     def _count_pages(path):
@@ -1103,6 +1370,7 @@ class Runner:
 
     def run(self):
         own = self.build()
+        self.emit(("rep", "plan", None, {"files": self.st["pending"]}))
         if self.st["pending"] == 0:
             return self.st
         threads = [threading.Thread(target=self.worker, args=(p, own[p]), daemon=True) for p in self.printers]
@@ -1119,8 +1387,62 @@ class Runner:
             self.st["pending"] -= n
 
     def worker(self, printer, own):
+        ctx = dict(plans=[], sent_all=threading.Event(), watcher=None)
+        try:
+            self._work(printer, own, ctx)
+        finally:
+            ctx["sent_all"].set()
+            if ctx["watcher"] is not None:          # نستنى الماكينة تخلص طباعة فعلًا (مش بس الإرسال)
+                ctx["watcher"].join()
+            self.emit(("rep", "end", printer, {"done": self.done_by.get(printer, 0), "stopped": self.stop.is_set()}))
+
+    def _watch(self, printer, plans, sent_all, n_files):
+        """يراقب طابور الطابعة: كام ورقة اتطبعت فعلًا، ونحن في أنهي نسخة وصفحة، وفي مشكلة (ورق/أوفلاين)؟"""
+        first_seen = {}
+        while not self.stop.is_set():
+            try:
+                jobs = enum_jobs(printer)
+            except Exception:
+                return                     # مش قادرين نقرا الطابور: نكتفي بحالة الإرسال
+            now = time.time()
+            snap = list(plans)
+            done_all = total_all = files_done = left = 0
+            note, cur = "", None
+            for pl in snap:
+                j = jobs.get(pl["jid"])
+                if j is not None and not (j["Status"] & DONE_JOB):
+                    p = max(0, min(int(j.get("PagesPrinted", 0) or 0), pl["total"]))
+                    left += 1
+                    first_seen.setdefault(pl["jid"], now)
+                    if cur is None:
+                        # درايفر مابيحدّثش عدد الصفحات المطبوعة (فضل صفر وقت طويل): نرجع لأرقام الإرسال
+                        cur = (pl, p, p == 0 and now - first_seen[pl["jid"]] > 25)
+                    note = note or job_note(j["Status"])
+                else:
+                    p = pl["total"]
+                    files_done += 1
+                done_all += p
+                total_all += pl["total"]
+            d = dict(left=left, note=note, numbers=False)
+            if cur is not None and not cur[2]:
+                pl, p = cur[0], cur[1]
+                i = max(0, min(p, pl["total"] - 1))
+                est = total_all + max(0, n_files - len(snap)) * (total_all / float(len(snap)))
+                d.update(numbers=True, file=pl["file"], file_i=pl["file_i"], copies=pl["copies"],
+                         copy=copy_position(i, pl["n_sheets"], pl["copies"], pl["together"])[0],
+                         page=pl["labels"][i] if i < len(pl["labels"]) else "", done=p, total=pl["total"],
+                         frac=(done_all / est) if est else 0.0, printed_all=done_all, files_done=files_done)
+            self.emit(("rep", "phys", printer, d))
+            if left == 0 and sent_all.is_set():
+                return
+            time.sleep(1.0)
+
+    def _work(self, printer, own, ctx):
         S, st = self.S, self.st
         items = collections.deque(own)
+        n_files = len(items)
+        rep = lambda kind, **kw: self.emit(("rep", kind, printer, kw))
+        rep("queue", files=n_files)
         wait = S["smart"] or S["failover"]
         done = 0
         tile = lambda txt: self.emit(("tile", printer, txt))
@@ -1148,18 +1470,34 @@ class Runner:
                 break
             label = job["name"] + self.pages_label(job["pages"])
             tile("printing...")
+            rep("start", file=label, index=done + 1)
+            def on_prog(d, idx=done + 1):
+                pl = d.pop("plan", None)
+                if pl is not None:                 # خطة الملف: نبدأ نراقب الطابور
+                    pl["file"], pl["file_i"] = d.get("file", ""), idx
+                    ctx["plans"].append(pl)
+                    if ctx["watcher"] is None and S.get("watch_spool", True) and HAS_WIN:
+                        ctx["watcher"] = threading.Thread(
+                            target=self._watch, args=(printer, ctx["plans"], ctx["sent_all"], n_files), daemon=True)
+                        ctx["watcher"].start()
+                    return
+                rep("prog", **d)
+            kw = {"progress": on_prog} if self.takes_progress else {}
             try:
                 info = self.print_fn(printer, job["path"], S, self.dm_store, self.cur, pages=job["pages"],
-                                     wait=wait, stop=self.stop, check=S["failover"])
+                                     wait=wait, stop=self.stop, check=S["failover"], **kw)
                 done += 1
+                self.done_by[printer] = done
                 with self.lock:
                     st["ok"] += 1
                     st["pending"] -= 1
                 self.emit("OK   %s -> %s%s" % (label, printer, (" (" + info + ")") if info else ""))
+                rep("cut" if self.stop.is_set() else "ok", file=label)
                 tile("%d done" % done)
             except PrinterError as e:
                 self.emit("PRINTER PROBLEM (%s): %s" % (printer, e))
                 if not S["failover"]:
+                    rep("fail", file=label, err=str(e))
                     self._fail()
                     self.emit("FAIL %s -> %s" % (label, printer))
                     continue
@@ -1187,6 +1525,7 @@ class Runner:
                     self.emit("All printers stopped: %d file(s) not printed" % left)
                 return
             except Exception as e:
+                rep("fail", file=label, err=str(e))
                 self._fail()
                 self.emit("FAIL %s -> %s: %s" % (label, printer, e))
         tile("%d done" % done if done else "idle")
@@ -1200,6 +1539,12 @@ CHOICES = {
     "flip": ["long", "short"], "split": ["files", "pages", "all"], "dist_mode": ["rr", "chunk"],
     "multi_n": ["2", "4", "6", "9", "16"],
 }
+
+
+def resource_path(name):
+    """مسار ملف مرفق مع البرنامج (يشتغل من الكود ومن الـ exe المجمّع)."""
+    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, name)
 
 
 def settings_path():
@@ -1350,10 +1695,169 @@ if tk is not None:
                 self.create_polygon(pts, fill=fg, outline=fg)
                 self.create_oval(9.5, 9.5, 16.5, 16.5, fill=bg, outline=bg)
 
+    class ReportPanel(ttk.Frame):
+        """الجدول الحي: صف لكل ماكينة فيه (نسخة كام / صفحة كام / ورقة كام / تقدم / وقت)."""
+        COLORS = dict(waiting="#8a8f98", printing="#d98c00", done="#2f9e5f", partial="#d98c00",
+                      failed="#d9534f", stopped="#8a8f98", idle="#8a8f98")
+        BAR = dict(done="RepDone", partial="RepWarn", stopped="RepWarn", failed="RepErr")
+        HEAD = (("", "center"), ("Printer", "w"), ("File", "w"), ("Copy", "center"), ("Page", "center"),
+                ("Sheet", "center"), ("Progress", "w"), ("Status", "w"), ("Time", "e"))
+        KEYS = ("dot", "name", "file", "copy", "page", "sheet", "box", "status", "time")
+
+        def __init__(self, master, app):
+            super().__init__(master)
+            self.app, self.model, self.widgets, self.empty = app, ReportModel(), {}, None
+            self.columnconfigure(0, weight=1)
+            self.rowconfigure(1, weight=1)
+            top = ttk.Frame(self)
+            top.grid(row=0, column=0, sticky="ew", padx=6, pady=(5, 2))
+            top.columnconfigure(0, weight=1)
+            self.lb_sum = ttk.Label(top, text="", font=app.f_bold)
+            self.lb_sum.grid(row=0, column=0, sticky="w")
+            self.bar_all = ttk.Progressbar(top, length=190, maximum=100, style="Rep.Horizontal.TProgressbar")
+            self.bar_all.grid(row=0, column=1, padx=10)
+            ttk.Checkbutton(top, text="Notify when a machine finishes",
+                            variable=app.v["notify"]).grid(row=0, column=2)
+            body = ttk.Frame(self)
+            body.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 4))
+            body.rowconfigure(0, weight=1)
+            body.columnconfigure(0, weight=1)
+            self.cv = tk.Canvas(body, highlightthickness=0, bd=0, bg=app.pal["BG"], height=90)
+            sb = ttk.Scrollbar(body, orient="vertical", command=self.cv.yview)
+            self.cv.configure(yscrollcommand=sb.set)
+            self.cv.grid(row=0, column=0, sticky="nsew")
+            sb.grid(row=0, column=1, sticky="ns")
+            self.inner = ttk.Frame(self.cv)
+            self._win = self.cv.create_window((0, 0), window=self.inner, anchor="nw")
+            self.inner.bind("<Configure>", lambda e: self.cv.configure(scrollregion=self.cv.bbox("all")))
+            self.cv.bind("<Configure>", lambda e: self.cv.itemconfigure(self._win, width=e.width))
+            for w in (self.cv, self.inner):
+                w.bind("<MouseWheel>", self._wheel)
+            self.inner.columnconfigure(2, weight=1)
+            for c, (text, anchor) in enumerate(self.HEAD):
+                ttk.Label(self.inner, text=text, font=app.f_bold, anchor=anchor).grid(
+                    row=0, column=c, sticky="ew", padx=4, pady=(0, 2))
+            ttk.Separator(self.inner, orient="horizontal").grid(row=1, column=0, columnspan=9, sticky="ew")
+            self._show_empty()
+            self._refresh_summary()
+
+        def _wheel(self, e):
+            self.cv.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
+        def _show_empty(self):
+            self.empty = ttk.Label(self.inner, anchor="w", padding=(8, 0),
+                                   text="Choose the printers and press OK (Print): every machine gets a live row here "
+                                        "(copy / page / sheet / progress / time).")
+            self.empty.grid(row=2, column=0, columnspan=9, sticky="ew", pady=10)
+
+        def reset(self, printers):
+            for w in self.widgets.values():
+                for x in w["all"]:
+                    x.destroy()
+            self.widgets = {}
+            if self.empty is not None:
+                self.empty.destroy()
+                self.empty = None
+            self.model.reset(printers)
+            for i, p in enumerate(printers):
+                self._make_row(i + 2, p)
+            self.cv.yview_moveto(0)
+            self.refresh()
+
+        def _make_row(self, row, p):
+            inner, w = self.inner, {}
+            w["dot"] = ttk.Label(inner, text="●", anchor="center", width=2)
+            w["name"] = ttk.Label(inner, text=short_text(self.app.aliases.get(p) or p, 24), anchor="w", width=22)
+            w["file"] = ttk.Label(inner, anchor="w")
+            w["copy"] = ttk.Label(inner, anchor="center", width=8)
+            w["page"] = ttk.Label(inner, anchor="center", width=8)
+            w["sheet"] = ttk.Label(inner, anchor="center", width=10)
+            box = ttk.Frame(inner)
+            w["bar"] = ttk.Progressbar(box, length=110, maximum=100, style="Rep.Horizontal.TProgressbar")
+            w["pct"] = ttk.Label(box, anchor="e", width=5)
+            w["bar"].pack(side="left")
+            w["pct"].pack(side="left", padx=(6, 0))
+            w["box"] = box
+            w["status"] = ttk.Label(inner, anchor="w", width=18)
+            w["time"] = ttk.Label(inner, anchor="e", width=8)
+            for c, k in enumerate(self.KEYS):
+                w[k].grid(row=row, column=c, sticky="ew", padx=4, pady=3)
+            w["all"] = [w[k] for k in self.KEYS]
+            w["style"] = "Rep"
+            for x in w["all"] + [w["bar"], w["pct"]]:
+                x.bind("<MouseWheel>", self._wheel)
+            self.widgets[p] = w
+
+        def _refresh_row(self, p):
+            m, w, r = self.model, self.widgets.get(p), self.model.rows.get(p)
+            if not w or r is None:
+                return
+            P = self.app.pal
+            col = "#d9534f" if (r["state"] == "printing" and r["note"]) else self.COLORS.get(r["state"], "#8a8f98")
+            frac = m.row_frac(r)
+            w["dot"].configure(foreground=col)
+            w["file"].configure(text=short_text(m.file_text(r), 44))
+            w["copy"].configure(text=m.copy_text(r))
+            w["page"].configure(text=r["page"] or "-")
+            w["sheet"].configure(text=m.sheet_text(r))
+            w["pct"].configure(text="%d%%" % int(round(frac * 100)))
+            w["bar"].configure(value=frac * 100)
+            style = self.BAR.get(r["state"], "Rep")
+            if style != w["style"]:
+                w["style"] = style
+                w["bar"].configure(style=style + ".Horizontal.TProgressbar")
+            lit = r["state"] in ("printing", "done", "partial", "failed")
+            w["status"].configure(text=m.status_text(r), foreground=col if lit else P["FG2"])
+            w["time"].configure(text=m.time_text(r))
+
+        def _refresh_summary(self):
+            m = self.model
+            if not m.rows:
+                self.lb_sum.configure(text="No print job yet")
+                self.bar_all.configure(value=0)
+                return
+            sm = m.summary()
+            txt = "Machines %d / %d finished   •   Files %d / %d   •   Sheets printed %d   •   Elapsed %s" % (
+                sm["machines_done"], sm["machines"], sm["files_done"], sm["files"], sm["sheets"],
+                fmt_dur(sm["elapsed"]))
+            if sm["fails"]:
+                txt += "   •   %d failed" % sm["fails"]
+            if sm["eta"] is not None:
+                txt += "   •   about %s left" % fmt_dur(sm["eta"])
+            self.lb_sum.configure(text=txt)
+            self.bar_all.configure(value=sm["frac"] * 100,
+                                   style=("RepDone" if (m.announced and not sm["fails"]) else "Rep") + ".Horizontal.TProgressbar")
+
+        def refresh(self):
+            for p in list(self.model.rows):
+                self._refresh_row(p)
+            self._refresh_summary()
+
+        def handle(self, kind, printer, d):
+            events = self.model.apply(kind, printer, d)
+            if printer in self.widgets:
+                self._refresh_row(printer)
+            self._refresh_summary()
+            return events
+
+        def finalize(self, stopped=False):
+            events = self.model.finalize(stopped)
+            self.refresh()
+            return events
+
+        def tick(self):
+            if self.model.active():
+                self.refresh()
+
+        def recolor(self):
+            self.cv.configure(bg=self.app.pal["BG"])
+            self.refresh()
+
     class App(BaseTk):
         def __init__(self):
             super().__init__()
             self.title("Print")
+            self._set_app_icon()
             self.cfg = load_settings()
             self.theme = self.cfg.get("theme") if self.cfg.get("theme") in THEMES else "White"
             self.size_name = self.cfg.get("ui_size") if self.cfg.get("ui_size") in SIZES else "Normal"
@@ -1373,6 +1877,7 @@ if tk is not None:
                            for k, v in (g.items() if isinstance(g, dict) else []) if isinstance(v, list)}
             self.tiles, self.printers, self._cols = {}, [], 0
             self._hover_tile = None
+            self._toasts = []
             self.all_printers = []
             self.hidden = set(x for x in (self.cfg.get("hidden") or []) if isinstance(x, str))
             self.labels = {str(k): str(v) for k, v in (self.cfg.get("labels") or {}).items()} \
@@ -1398,6 +1903,7 @@ if tk is not None:
             for var in self.v.values():
                 var.trace_add("write", lambda *a: self.schedule_preview())
             self.after(150, self._drain)
+            self.after(1000, self._tick_report)
             self.schedule_preview()
             if HAS_DND:
                 for w in (self, self.lb_files):
@@ -1435,6 +1941,16 @@ if tk is not None:
             st.configure("Go.TButton", background=P["GO"], foreground="#ffffff", bordercolor=P["GO"], padding=6)
             st.map("Go.TButton", background=[("active", P["GOACTIVE"]), ("disabled", "#8a8a8a")],
                    foreground=[("disabled", "#eeeeee")])
+            for nm, col in (("Rep", P["SEL"]), ("RepDone", "#2f9e5f"), ("RepWarn", "#d98c00"), ("RepErr", "#d9534f")):
+                st.configure(nm + ".Horizontal.TProgressbar", troughcolor=P["TROUGH"], background=col,
+                             bordercolor=P["BORDER"], lightcolor=col, darkcolor=col, thickness=12)
+            st.configure("TNotebook", background=P["BG"], bordercolor=P["BORDER"],
+                         lightcolor=P["BG"], darkcolor=P["BG"], tabmargins=(2, 4, 2, 0))
+            st.configure("TNotebook.Tab", background=P["BTN"], foreground=P["FG"], padding=(14, 4),
+                         bordercolor=P["BORDER"], lightcolor=P["BTN"], darkcolor=P["BTN"])
+            st.map("TNotebook.Tab", background=[("selected", P["SEL"]), ("active", P["ACTIVE"])],
+                   foreground=[("selected", P["SELFG"])], lightcolor=[("selected", P["SEL"])],
+                   darkcolor=[("selected", P["SEL"])])
             for w in ("TCheckbutton", "TRadiobutton"):
                 st.configure(w, background=P["BG"], foreground=P["FG"], indicatorcolor=P["FIELD"],
                              indicatorbackground=P["FIELD"])
@@ -1480,6 +1996,10 @@ if tk is not None:
             self.canvas.config(bg=P["CANVAS"])
             self.slider.config(bg=P["BG"], fg=P["FG"], troughcolor=P["TROUGH"], activebackground=P["SEL"])
             self.tile_area.config(bg=P["BG"])
+            if getattr(self, "report", None) is not None:
+                self.report.recolor()
+            if getattr(self, "logo_lb", None) is not None:
+                self.logo_lb.config(bg=P["BG"])
             for b in getattr(self, "icons", []):
                 b.redraw()
             for n in self.tiles:
@@ -1645,8 +2165,13 @@ if tk is not None:
                         pass
 
         def _restore_geometry(self):
+            self.minsize(900, 560)
             m = re.fullmatch(r"(\d+)x(\d+)([+-]\d+)([+-]\d+)", self.cfg.get("geometry") or "")
             if not m:
+                try:
+                    self.state("zoomed")       # أول تشغيل: النافذة كاملة عشان الجدول ياخد مساحته
+                except tk.TclError:
+                    pass
                 return
             w, h, x, y = (int(g) for g in m.groups())
             sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
@@ -1679,7 +2204,7 @@ if tk is not None:
                     pass
             self.f_bold.configure(size=sz)
             self.f_small.configure(size=max(7, sz - 1))
-            self.canvas.config(width=int(250 * sc), height=int(330 * sc))
+            self.canvas.config(width=int(220 * sc), height=int(250 * sc))
             self._build_tiles()
             self.update_idletasks()
             w = min(self.winfo_reqwidth(), self.winfo_screenwidth() - 20)
@@ -1701,6 +2226,124 @@ if tk is not None:
             self.bind("<Control-0>", lambda e: self.set_size("Normal"))
             self.bind("<Delete>", self._on_delete_key)
             self.bind("<Control-MouseWheel>", lambda e: self._size_step(1 if e.delta > 0 else -1))
+
+        def _set_app_icon(self):
+            """أيقونة النافذة والشريط السفلي (app_icon.ico / logo.png لو موجودين)."""
+            self._logo_img = self._logo_small = None
+            try:
+                logo = Image.open(resource_path("logo.png")).convert("RGBA")
+                self._logo_img = ImageTk.PhotoImage(logo.resize((64, 64), Image.LANCZOS))
+                self._logo_small = ImageTk.PhotoImage(logo.resize((30, 30), Image.LANCZOS))
+            except Exception:
+                pass
+            try:
+                self.iconbitmap(default=resource_path("app_icon.ico"))
+            except Exception:
+                if self._logo_img is not None:
+                    try:
+                        self.iconphoto(True, self._logo_img)
+                    except Exception:
+                        pass
+
+        def _tick_report(self):
+            try:
+                self.report.tick()
+            except Exception:
+                pass
+            self.after(1000, self._tick_report)
+
+        def _report_event(self, ev):
+            """إشعار لما ماكينة تخلص (أو تفشل) وإشعار أخير لما الكل يخلص."""
+            m, kind = self.report.model, ev[0]
+            if kind == "machine_problem":
+                name = self.aliases.get(ev[1]) or ev[1]
+                self._toast("%s needs attention" % name, ev[2], "err")
+            elif kind in ("machine_done", "machine_failed"):
+                r = m.rows[ev[1]]
+                name = self.aliases.get(ev[1]) or ev[1]
+                if kind == "machine_done":
+                    txt = "%d file(s)   •   %d sheet(s)   •   %s" % (r["finished"], r["sheets"], m.time_text(r))
+                    if r["fails"]:
+                        txt += "   •   %d failed" % r["fails"]
+                    self._toast("%s finished printing" % name, txt, "warn" if r["fails"] else "ok")
+                else:
+                    self._toast("%s: printing failed" % name, short_text(r["err"] or "Unknown error", 90), "err")
+            elif kind == "all_done":
+                sm = m.summary()
+                stopped = bool(self.stop is not None and self.stop.is_set())
+                if sm["machines"] == 1 and not stopped:
+                    return            # ماكينة واحدة: إشعارها اتعرض فوق
+                title = "Printing stopped" if stopped else "All printers finished"
+                txt = "%d machine(s)   •   %d sheet(s)   •   %s" % (sm["machines"], sm["sheets"], fmt_dur(sm["elapsed"]))
+                if sm["fails"]:
+                    txt += "   •   %d failed" % sm["fails"]
+                self._toast(title, txt, "warn" if (stopped or sm["fails"]) else "ok")
+
+        def _toast(self, title, text, kind="ok"):
+            """إشعار صغير في ركن الشاشة + صوت + وميض في شريط المهام لو البرنامج مش قدامك."""
+            if not self.v["notify"].get():
+                return
+            try:
+                if winsound is not None:
+                    winsound.MessageBeep(winsound.MB_ICONHAND if kind == "err" else winsound.MB_ICONASTERISK)
+            except Exception:
+                pass
+            self._flash_taskbar()
+            try:
+                P = self.pal
+                accent = {"ok": "#2f9e5f", "warn": "#d98c00", "err": "#d9534f"}.get(kind, P["SEL"])
+                icon = {"ok": "✔", "warn": "!", "err": "✖"}.get(kind, "i")
+                t = tk.Toplevel(self)
+                t.withdraw()
+                t.overrideredirect(True)
+                t.attributes("-topmost", True)
+                edge = tk.Frame(t, bg=accent)
+                edge.pack(fill="both", expand=True)
+                body = tk.Frame(edge, bg=P["TILE"])
+                body.pack(fill="both", expand=True, padx=(5, 1), pady=1)
+                tk.Label(body, text=icon, bg=P["TILE"], fg=accent, font=("Segoe UI", 18, "bold")).grid(
+                    row=0, column=0, rowspan=2, padx=(12, 8), pady=8)
+                tk.Label(body, text=title, bg=P["TILE"], fg=P["FG"], font=self.f_bold, anchor="w").grid(
+                    row=0, column=1, sticky="w", padx=(0, 16), pady=(8, 0))
+                tk.Label(body, text=text, bg=P["TILE"], fg=P["FG2"], anchor="w").grid(
+                    row=1, column=1, sticky="w", padx=(0, 16), pady=(0, 8))
+                t.update_idletasks()
+                w, h = t.winfo_reqwidth(), t.winfo_reqheight()
+                sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+                self._toasts = [x for x in self._toasts if x.winfo_exists()]
+                y = max(10, sh - h - 60 - len(self._toasts) * (h + 8))
+                t.geometry("%dx%d+%d+%d" % (w, h, sw - w - 16, y))
+                t.deiconify()
+                self._toasts.append(t)
+
+                def close(_e=None):
+                    try:
+                        t.destroy()
+                    except tk.TclError:
+                        pass
+                for x in (t, edge, body) + tuple(body.winfo_children()):
+                    x.bind("<Button-1>", close)
+                t.after(9000, close)
+            except tk.TclError:
+                pass
+
+        def _flash_taskbar(self):
+            try:
+                if self.focus_displayof() is not None:
+                    return
+            except (KeyError, tk.TclError):
+                pass
+            try:
+                import ctypes
+
+                class FLASHWINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", ctypes.c_uint), ("hwnd", ctypes.c_void_p), ("dwFlags", ctypes.c_uint),
+                                ("uCount", ctypes.c_uint), ("dwTimeout", ctypes.c_uint)]
+                user32 = ctypes.windll.user32
+                hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
+                user32.FlashWindowEx(ctypes.byref(FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x0F, 0, 0)))
+            except Exception:
+                pass
 
         def _on_delete_key(self, event=None):
             """زرار Delete: يحذف الطابعة اللي الماوس واقف على اسمها (من القائمة بس)."""
@@ -1728,7 +2371,7 @@ if tk is not None:
                 duplex=B(value=True), flip=S(value="long"), autorotate=B(value=True),
                 autocenter=B(value=True), orient=S(value="Auto portrait/landscape"),
                 what=S(value="Document"),
-                split=S(value="files"), dist_mode=S(value="chunk"))
+                split=S(value="files"), dist_mode=S(value="chunk"), notify=B(value=True))
 
         def settings(self):
             g = lambda k: self.v[k].get()
@@ -1759,7 +2402,8 @@ if tk is not None:
         def _build(self):
             v = self.v
             self.columnconfigure(0, weight=1)
-            self.rowconfigure(1, weight=1)
+            self.rowconfigure(1, weight=3, minsize=300)
+            self.rowconfigure(3, weight=2, minsize=170)
 
             top = ttk.LabelFrame(self)
             top.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
@@ -1783,10 +2427,13 @@ if tk is not None:
             ib.grid(row=0, column=7, rowspan=2, sticky="ne", padx=(0, 4), pady=2)
             b_theme = IconBtn(ib, "theme", self.toggle_theme, self)
             b_gear = IconBtn(ib, "gear", self.open_settings, self)
+            if self._logo_small is not None:
+                self.logo_lb = tk.Label(ib, image=self._logo_small, bg=self.pal["BG"], bd=0)
+                self.logo_lb.pack(side="left", padx=(0, 8))
             b_theme.pack(side="left", padx=2)
             b_gear.pack(side="left", padx=2)
             self.icons = [b_theme, b_gear]
-            self._tip(b_theme, "Switch white / black")
+            self._tip(b_theme, "Switch theme")
             self._tip(b_gear, "Settings")
 
             main = ttk.Frame(self)
@@ -1801,12 +2448,15 @@ if tk is not None:
             pv.grid(row=0, column=0, sticky="nsew", padx=(8, 4), pady=4)
             pv.rowconfigure(3, weight=1)
             pv.columnconfigure(1, weight=1)
-            self.lb_zoom = ttk.Label(pv, text="Zoom:")
+            info = ttk.Frame(pv)
+            info.grid(row=0, column=0, columnspan=3, sticky="ew", padx=6)
+            self.lb_zoom = ttk.Label(info, text="Zoom:")
+            self.lb_paper = ttk.Label(info, text="Paper:")
             self.lb_doc = ttk.Label(pv, text="Document:")
-            self.lb_paper = ttk.Label(pv, text="Paper:")
-            for i, w in enumerate((self.lb_zoom, self.lb_doc, self.lb_paper)):
-                w.grid(row=i, column=0, columnspan=3, sticky="w", padx=6)
-            self.canvas = tk.Canvas(pv, width=250, height=330, bg=self.pal["CANVAS"], highlightthickness=0)
+            self.lb_zoom.pack(side="left")
+            self.lb_paper.pack(side="right")
+            self.lb_doc.grid(row=1, column=0, columnspan=3, sticky="w", padx=6)
+            self.canvas = tk.Canvas(pv, width=220, height=250, bg=self.pal["CANVAS"], highlightthickness=0)
             self.canvas.grid(row=3, column=0, columnspan=3, padx=6, pady=6, sticky="nsew")
             self.canvas.bind("<Configure>", lambda e: self.schedule_preview())
             ttk.Button(pv, text="<", width=3, command=lambda: self.step(-1)).grid(row=4, column=0)
@@ -1827,18 +2477,22 @@ if tk is not None:
 
             rg = ttk.LabelFrame(mid, text="Print Range")
             rg.grid(row=0, column=0, sticky="ew")
+            rg.columnconfigure(0, weight=1)
+            rg.columnconfigure(1, weight=1)
             ttk.Radiobutton(rg, text="Current view", variable=v["range"], value="view").grid(row=0, column=0, sticky="w")
-            ttk.Radiobutton(rg, text="Current page", variable=v["range"], value="page").grid(row=1, column=0, sticky="w")
-            ttk.Radiobutton(rg, text="All pages", variable=v["range"], value="all").grid(row=2, column=0, sticky="w")
-            ttk.Radiobutton(rg, text="Pages:", variable=v["range"], value="pages").grid(row=3, column=0, sticky="w")
-            e = ttk.Entry(rg, textvariable=v["pages_text"], width=22)
-            e.grid(row=3, column=1, sticky="w")
+            ttk.Radiobutton(rg, text="Current page", variable=v["range"], value="page").grid(row=0, column=1, sticky="w")
+            ttk.Radiobutton(rg, text="All pages", variable=v["range"], value="all").grid(row=1, column=0, sticky="w")
+            pf = ttk.Frame(rg)
+            pf.grid(row=1, column=1, sticky="w")
+            ttk.Radiobutton(pf, text="Pages:", variable=v["range"], value="pages").pack(side="left")
+            e = ttk.Entry(pf, textvariable=v["pages_text"], width=14)
+            e.pack(side="left", padx=(2, 0))
             e.bind("<KeyRelease>", lambda ev: v["range"].set("pages"))
-            ttk.Label(rg, text="Sample: 1,5-9,12").grid(row=4, column=1, sticky="w")
-            ttk.Label(rg, text="Subset:").grid(row=5, column=0, sticky="e", pady=3)
+            ttk.Checkbutton(rg, text="Reverse pages", variable=v["reverse"]).grid(row=2, column=0, sticky="w")
+            ttk.Label(rg, text="Sample: 1,5-9,12").grid(row=2, column=1, sticky="w")
+            ttk.Label(rg, text="Subset:").grid(row=3, column=0, sticky="e", pady=3)
             ttk.Combobox(rg, textvariable=v["subset"], values=list(SUBSETS), state="readonly",
-                         width=20).grid(row=5, column=1, sticky="w")
-            ttk.Checkbutton(rg, text="Reverse pages", variable=v["reverse"]).grid(row=6, column=0, columnspan=2, sticky="w")
+                         width=20).grid(row=3, column=1, sticky="w")
 
             ph = ttk.LabelFrame(mid, text="Print Handling")
             ph.grid(row=1, column=0, sticky="ew", pady=4)
@@ -1890,10 +2544,12 @@ if tk is not None:
             rt = ttk.Frame(main)
             rt.grid(row=0, column=2, sticky="nsew", padx=(4, 8), pady=4)
             rt.columnconfigure(0, weight=1)
+            rt.rowconfigure(0, weight=1)
 
             fl = ttk.LabelFrame(rt, text="Files  (PDF, images, Word, Excel, PowerPoint)")
-            fl.grid(row=0, column=0, sticky="ew")
+            fl.grid(row=0, column=0, sticky="nsew")
             fl.columnconfigure(0, weight=1)
+            fl.rowconfigure(1, weight=1)
             tbar = ttk.Frame(fl)
             tbar.grid(row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(2, 0))
             nb = ttk.Checkbutton(tbar, text="#  Number", variable=v["number"], style="Seg.Toolbutton", width=11)
@@ -1901,8 +2557,8 @@ if tk is not None:
             self._tip(nb, "Add page numbers (bottom center) to files that are not numbered yet")
             ttk.Label(tbar, text="  adds numbers only to files that need them").pack(side="left")
             lbf = ttk.Frame(fl)
-            lbf.grid(row=1, column=0, columnspan=4, sticky="ew", padx=4, pady=4)
-            self.lb_files = tk.Listbox(lbf, height=6, exportselection=False)
+            lbf.grid(row=1, column=0, columnspan=4, sticky="nsew", padx=4, pady=4)
+            self.lb_files = tk.Listbox(lbf, height=3, exportselection=False)
             sbar = ttk.Scrollbar(lbf, orient="vertical", command=self.lb_files.yview)
             self.lb_files.config(yscrollcommand=sbar.set)
             sbar.pack(side="right", fill="y")
@@ -1916,61 +2572,79 @@ if tk is not None:
 
             dp = ttk.LabelFrame(rt)
             dp.grid(row=1, column=0, sticky="ew", pady=4)
-            ttk.Checkbutton(dp, text="Print on both sides of paper", variable=v["duplex"]).grid(row=0, column=0, sticky="w")
-            ttk.Radiobutton(dp, text="Flip on long edge", variable=v["flip"], value="long").grid(row=1, column=0, sticky="w", padx=18)
-            ttk.Radiobutton(dp, text="Flip on short edge", variable=v["flip"], value="short").grid(row=2, column=0, sticky="w", padx=18)
-            ttk.Checkbutton(dp, text="Auto-Rotate", variable=v["autorotate"]).grid(row=3, column=0, sticky="w", padx=18)
-            ttk.Checkbutton(dp, text="Auto-Center", variable=v["autocenter"]).grid(row=4, column=0, sticky="w")
+            dp.columnconfigure(0, weight=1)
+            dp.columnconfigure(1, weight=1)
+            ttk.Checkbutton(dp, text="Print on both sides of paper", variable=v["duplex"]).grid(
+                row=0, column=0, columnspan=2, sticky="w")
+            ttk.Radiobutton(dp, text="Flip on long edge", variable=v["flip"], value="long").grid(
+                row=1, column=0, sticky="w", padx=18)
+            ttk.Radiobutton(dp, text="Flip on short edge", variable=v["flip"], value="short").grid(
+                row=1, column=1, sticky="w")
+            ttk.Checkbutton(dp, text="Auto-Rotate", variable=v["autorotate"]).grid(row=2, column=0, sticky="w", padx=18)
+            ttk.Checkbutton(dp, text="Auto-Center", variable=v["autocenter"]).grid(row=2, column=1, sticky="w")
 
-            of = ttk.LabelFrame(rt, text="Orientation")
+            of = ttk.LabelFrame(rt, text="Page options")
             of.grid(row=2, column=0, sticky="ew")
+            of.columnconfigure(1, weight=1)
+            ttk.Label(of, text="Orientation:").grid(row=0, column=0, sticky="e", padx=6, pady=3)
             ttk.Combobox(of, textvariable=v["orient"], values=list(ORIENTS), state="readonly",
-                         width=26).grid(padx=6, pady=4, sticky="w")
-            wf = ttk.LabelFrame(rt, text="Print What")
-            wf.grid(row=3, column=0, sticky="ew", pady=4)
-            ttk.Combobox(wf, textvariable=v["what"], values=list(WHATS), state="readonly",
-                         width=26).grid(padx=6, pady=4, sticky="w")
+                         width=24).grid(row=0, column=1, sticky="ew", padx=(0, 6))
+            ttk.Label(of, text="Print what:").grid(row=1, column=0, sticky="e", padx=6, pady=3)
+            ttk.Combobox(of, textvariable=v["what"], values=list(WHATS), state="readonly",
+                         width=24).grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=(0, 3))
 
             # ---- الطابعات (مربعات جنب بعض) + خيارات التوزيع
-            pr = ttk.LabelFrame(self, text="Printers")
+            pr = ttk.LabelFrame(self, text="Printers    (click = select  ·  double-click = properties  ·  "
+                                           "right-click = menu / Delete  ·  hover + Delete key = remove)")
             pr.grid(row=2, column=0, sticky="ew", padx=8, pady=4)
             pr.columnconfigure(0, weight=1)
             h1 = ttk.Frame(pr)
             h1.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 0))
-            ttk.Label(h1, text="Click = select   |   double-click = properties   |   right-click = menu (Delete)   |   hover + Delete key = remove").pack(side="left")
+            ttk.Label(h1, text="Group:").pack(side="left")
+            self.cb_group = ttk.Combobox(h1, textvariable=self.v_group, values=sorted(self.groups),
+                                         state="readonly", width=22)
+            self.cb_group.pack(side="left", padx=4)
+            self.cb_group.bind("<<ComboboxSelected>>", lambda e: self._apply_group())
+            ttk.Button(h1, text="Save selection as group", command=self._save_group).pack(side="left", padx=2)
+            ttk.Button(h1, text="Delete group", command=self._delete_group).pack(side="left", padx=2)
             ttk.Button(h1, text="Add printer...", command=self._add_printers).pack(side="right", padx=2)
             ttk.Button(h1, text="Clear selection", command=self._clear_tiles).pack(side="right", padx=2)
             ttk.Button(h1, text="Select all printers", command=self._select_all_tiles).pack(side="right", padx=2)
             h2 = ttk.Frame(pr)
-            h2.grid(row=1, column=0, sticky="ew", padx=4)
+            h2.grid(row=1, column=0, sticky="ew", padx=4, pady=(2, 0))
             ttk.Label(h2, text="Split by:").pack(side="left")
             ttk.Radiobutton(h2, text="Files (each file to one printer)", variable=v["split"], value="files").pack(side="left", padx=4)
             ttk.Radiobutton(h2, text="Pages (split each file across the printers)", variable=v["split"], value="pages").pack(side="left", padx=4)
             ttk.Radiobutton(h2, text="Full copy on every printer", variable=v["split"], value="all").pack(side="left", padx=4)
-            h3 = ttk.Frame(pr)
-            h3.grid(row=2, column=0, sticky="ew", padx=4, pady=(2, 0))
-            ttk.Label(h3, text="Group:").pack(side="left")
-            self.cb_group = ttk.Combobox(h3, textvariable=self.v_group, values=sorted(self.groups),
-                                         state="readonly", width=22)
-            self.cb_group.pack(side="left", padx=4)
-            self.cb_group.bind("<<ComboboxSelected>>", lambda e: self._apply_group())
-            ttk.Button(h3, text="Save selection as group", command=self._save_group).pack(side="left", padx=2)
-            ttk.Button(h3, text="Delete group", command=self._delete_group).pack(side="left", padx=2)
-            ttk.Button(h3, text="Show distribution plan", command=self.show_plan).pack(side="right", padx=2)
+            ttk.Button(h2, text="Show distribution plan", command=self.show_plan).pack(side="right", padx=2)
             self.tile_area = tk.Frame(pr, bg=self.pal["BG"], height=30)
-            self.tile_area.grid(row=3, column=0, sticky="ew", padx=4, pady=(4, 6))
+            self.tile_area.grid(row=2, column=0, sticky="ew", padx=4, pady=(4, 6))
             self.tile_area.bind("<Configure>", lambda e: self.relayout_tiles())
 
-            # ---- أسفل: السجل + الأزرار
+            # ---- أسفل: التقرير الحي (جدول) + السجل + الأزرار
             bt = ttk.Frame(self)
-            bt.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 8))
+            bt.grid(row=3, column=0, sticky="nsew", padx=8, pady=(0, 8))
             bt.columnconfigure(0, weight=1)
-            self.log = tk.Listbox(bt, height=4)
-            self.log.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-            self.btn_print = ttk.Button(bt, text="OK  (Print)", style="Go.TButton", width=14, command=self.on_print)
-            self.btn_print.grid(row=0, column=1, padx=4)
-            ttk.Button(bt, text="Stop", width=8, command=self.on_stop).grid(row=0, column=2, padx=4)
-            ttk.Button(bt, text="Close", width=8, command=self.on_close).grid(row=0, column=3, padx=4)
+            bt.rowconfigure(0, weight=1)
+            self.nb = ttk.Notebook(bt)
+            self.nb.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+            self.report = ReportPanel(self.nb, self)
+            self.nb.add(self.report, text="Live report")
+            lg = ttk.Frame(self.nb)
+            lg.columnconfigure(0, weight=1)
+            lg.rowconfigure(0, weight=1)
+            self.log = tk.Listbox(lg, height=4)
+            lsb = ttk.Scrollbar(lg, orient="vertical", command=self.log.yview)
+            self.log.configure(yscrollcommand=lsb.set)
+            self.log.grid(row=0, column=0, sticky="nsew")
+            lsb.grid(row=0, column=1, sticky="ns")
+            self.nb.add(lg, text="Log")
+            side = ttk.Frame(bt)
+            side.grid(row=0, column=1, sticky="n")
+            self.btn_print = ttk.Button(side, text="OK  (Print)", style="Go.TButton", width=14, command=self.on_print)
+            self.btn_print.pack(fill="x", pady=(2, 6))
+            ttk.Button(side, text="Stop", width=14, command=self.on_stop).pack(fill="x", pady=2)
+            ttk.Button(side, text="Close", width=14, command=self.on_close).pack(fill="x", pady=2)
 
         def _show_handling(self):
             for k, p in self.panels.items():
@@ -2558,6 +3232,8 @@ if tk is not None:
             self.log.delete(0, "end")
             for n in list(self.tiles):
                 self.set_tile_status(n, "")
+            self.report.reset(printers)
+            self.nb.select(self.report)
             self.stop, self.running = threading.Event(), True
             self.btn_print.config(state="disabled")
             cur = min(self.cur, max(1, len(self.sizes))) - 1
@@ -2726,9 +3402,14 @@ if tk is not None:
                             self._update_total()
                             if m[1] == self.doc_path:
                                 self.load_doc(m[1])
+                        elif m[0] == "rep":
+                            for ev in self.report.handle(m[1], m[2], m[3]):
+                                self._report_event(ev)
                         elif m[0] == "state":
                             self.running = False
                             self.btn_print.config(state="normal")
+                            for ev in self.report.finalize(bool(self.stop is not None and self.stop.is_set())):
+                                self._report_event(ev)
                     else:
                         self.log.insert("end", m)
                         self.log.yview_moveto(1)
