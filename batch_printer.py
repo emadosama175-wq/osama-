@@ -5,6 +5,7 @@ Batch Print - نافذة طباعة PDF كاملة (مثل Foxit/Acrobat) + تو
 """
 import collections
 import inspect
+import io
 import json
 import math
 import os
@@ -902,7 +903,7 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
               progress=None):
     if check:
         check_printer_ready(printer)
-    doc = fitz.open(path)
+    doc = open_doc(path)
     dc = None
     try:
         n = doc.page_count
@@ -914,6 +915,8 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
         sizes = effective_sizes(doc, sizes, pages, S)
         landscape = decide_landscape(sizes, pages, S)
         info, stats, number = [], {}, False
+        if getattr(doc, "is_encrypted", False):
+            info.append("protected PDF unlocked")
         if S.get("number"):
             if doc.is_pdf:
                 st_num = detect_numbered(doc)
@@ -1112,6 +1115,137 @@ def short_text(text, n):
     return text if len(text) <= n else text[:max(1, n - 1)] + "…"
 
 
+class PasswordNeeded(Exception):
+    """ملف PDF محمي بكلمة سر لازم تتدخل (أو الكلمة اللي اتدخلت غلط)."""
+    def __init__(self, path):
+        super().__init__("%s is password-protected" % os.path.basename(path))
+        self.path = path
+
+
+_PW_LOCK = threading.Lock()
+_PW_BY_FILE, _PW_KNOWN = {}, []
+
+
+def _pw_key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def open_doc(path, password=None):
+    """يفتح الملف ويفك حمايته.
+    - قراءة فقط / ممنوع الطباعة أو النسخ (كلمة سر المالك بس): بيتفتح عادي ونطبعه طبيعي.
+    - كلمة سر فتح: بتتجرب الكلمة المحفوظة للملف، وبعدين أي كلمة اتدخلت قبل كده لملفات تانية."""
+    doc = fitz.open(path)
+    if doc.needs_pass:
+        with _PW_LOCK:
+            cands = [password, _PW_BY_FILE.get(_pw_key(path))] + list(_PW_KNOWN)
+        tried, ok = set(), None
+        for pw in cands:
+            if pw is None or pw in tried:
+                continue
+            tried.add(pw)
+            try:
+                good = doc.authenticate(pw)
+            except Exception:
+                good = 0
+            if good:
+                ok = pw
+                break
+        if ok is None:
+            doc.close()
+            raise PasswordNeeded(path)
+        with _PW_LOCK:
+            _PW_BY_FILE[_pw_key(path)] = ok
+            if ok and ok not in _PW_KNOWN:
+                _PW_KNOWN.append(ok)
+    return doc
+
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".gif"}
+A4_PT = (595.28, 841.89)
+
+
+def natural_key(path):
+    """ترتيب زي ملفات ويندوز: 1 ثم 2 ثم 10 (مش 1 ثم 10 ثم 2)."""
+    name = os.path.basename(path).casefold()
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name)]
+
+
+def _image_pages(path):
+    """صفحات الصورة كـ RGB (الصور متعددة الإطارات TIFF/GIF بتطلع صفحة لكل إطار)، مع تصحيح اتجاه الموبايل."""
+    from PIL import ImageSequence, ImageOps
+    with Image.open(path) as im:
+        n = getattr(im, "n_frames", 1) or 1
+        frames = [f.copy() for f in ImageSequence.Iterator(im)] if n > 1 else [im.copy()]
+    for fr in frames:
+        try:
+            fr = ImageOps.exif_transpose(fr)
+        except Exception:
+            pass
+        if fr.mode in ("RGBA", "LA") or (fr.mode == "P" and "transparency" in fr.info):
+            fr = fr.convert("RGBA")
+            bg = Image.new("RGB", fr.size, "white")      # الشفاف يبقى أبيض مش أسود
+            bg.paste(fr, mask=fr.split()[-1])
+            fr = bg
+        else:
+            fr = fr.convert("RGB")
+        yield fr
+
+
+def merge_to_pdf(paths, dest, office_pdf=None, fit_a4=False, progress=None, stop=None):
+    """يدمج (PDF / صور / Word / Excel / PowerPoint) في PDF واحد بنفس ترتيب القايمة. يرجّع عدد الصفحات."""
+    if fitz is None:
+        raise RuntimeError("PyMuPDF is required to merge files")
+    out = fitz.open()
+    try:
+        total = len(paths)
+        for i, path in enumerate(paths):
+            if stop is not None and stop.is_set():
+                raise RuntimeError("Merge cancelled")
+            name, ext = os.path.basename(path), os.path.splitext(path)[1].lower()
+            if progress:
+                progress(i, total, name)
+            if ext in OFFICE:
+                if office_pdf is None:
+                    raise RuntimeError("%s: Word / Excel / PowerPoint files need pywin32 + Microsoft Office" % name)
+                path, ext = office_pdf(path), ".pdf"
+            if ext in IMAGE_EXTS:
+                for fr in _image_pages(path):
+                    w, h = fr.size
+                    buf = io.BytesIO()
+                    fr.save(buf, "JPEG", quality=92)
+                    if fit_a4:       # صفحة A4 والصورة جواها بهامش
+                        pw, ph = A4_PT if h >= w else (A4_PT[1], A4_PT[0])
+                        rect = fitz.Rect(18, 18, pw - 18, ph - 18)
+                    else:            # الصفحة بنفس شكل الصورة (أنسب لخيار تحسين الجودة: قص + تعديل الميل)
+                        k = A4_PT[1] / float(max(w, h))
+                        pw, ph = w * k, h * k
+                        rect = fitz.Rect(0, 0, pw, ph)
+                    page = out.new_page(width=pw, height=ph)
+                    page.insert_image(rect, stream=buf.getvalue(), keep_proportion=True)
+            else:
+                try:
+                    src = open_doc(path)
+                except PasswordNeeded:
+                    raise ValueError("%s is password-protected: enter its password in the main Files list first" % name)
+                try:
+                    if not src.is_pdf:
+                        src2 = fitz.open("pdf", src.convert_to_pdf())
+                        src.close()
+                        src = src2
+                    out.insert_pdf(src)
+                finally:
+                    src.close()
+        if out.page_count == 0:
+            raise ValueError("Nothing to merge")
+        pages = out.page_count
+        out.save(dest, garbage=3, deflate=True)
+        if progress:
+            progress(total, total, "")
+        return pages
+    finally:
+        out.close()
+
+
 class ReportModel:
     """حالة التقرير الحي (من غير واجهة): صف لكل ماكينة، بتتحدث من أحداث الطباعة."""
     ACTIVE = ("waiting", "printing")
@@ -1302,7 +1436,7 @@ class Runner:
 
     @staticmethod
     def _count_pages(path):
-        d = fitz.open(path)
+        d = open_doc(path)
         try:
             return d.page_count
         finally:
@@ -1878,6 +2012,7 @@ if tk is not None:
             self.tiles, self.printers, self._cols = {}, [], 0
             self._hover_tile = None
             self._toasts = []
+            self.locked, self._pw_queue, self._pw_busy = set(), [], False
             self.all_printers = []
             self.hidden = set(x for x in (self.cfg.get("hidden") or []) if isinstance(x, str))
             self.labels = {str(k): str(v) for k, v in (self.cfg.get("labels") or {}).items()} \
@@ -2345,6 +2480,62 @@ if tk is not None:
             except Exception:
                 pass
 
+        # ---------- ملفات PDF محمية بكلمة سر
+        def _ask_password(self, path, parent=None):
+            """يسأل عن كلمة السر (3 محاولات). True لو الملف اتفتح (وبعدها بيتطبع طبيعي)."""
+            parent = parent or self
+            name = os.path.basename(path)
+            msg = "This PDF is password-protected:\n%s\n\nEnter its password to open it and print it normally:" % name
+            for _ in range(3):
+                pw = simpledialog.askstring("Password required", msg, show="*", parent=parent)
+                if pw is None:
+                    return False
+                try:
+                    open_doc(path, password=pw).close()
+                    return True
+                except PasswordNeeded:
+                    msg = "Wrong password for:\n%s\n\nTry again:" % name
+                except Exception as e:
+                    messagebox.showerror("Open", str(e), parent=parent)
+                    return False
+            return False
+
+        def _process_passwords(self):
+            if self._pw_busy:
+                return
+            self._pw_busy = True
+            try:
+                while self._pw_queue:
+                    p = self._pw_queue.pop(0)
+                    if p not in self.files:
+                        continue
+                    try:          # ممكن يتفتح لوحده بكلمة سر اتدخلت لملف تاني
+                        open_doc(p).close()
+                        ok = True
+                    except PasswordNeeded:
+                        ok = self._ask_password(p)
+                    except Exception:
+                        ok = False
+                    if ok:
+                        self.locked.discard(p)
+                        self.pages.pop(p, None)
+                        self._count_pages_async([p])
+                        if p == self.doc_path:
+                            self.load_doc(p)
+                    else:
+                        self.locked.add(p)
+                        self.pages[p] = 0
+                        self._refresh_row(p)
+                        self._update_total()
+            finally:
+                self._pw_busy = False
+
+        def _on_file_dblclick(self, event):
+            i = self.lb_files.nearest(event.y)
+            if 0 <= i < len(self.files) and self.files[i] in self.locked:
+                self._pw_queue.append(self.files[i])
+                self._process_passwords()
+
         def _on_delete_key(self, event=None):
             """زرار Delete: يحذف الطابعة اللي الماوس واقف على اسمها (من القائمة بس)."""
             w = self.focus_get()
@@ -2555,7 +2746,10 @@ if tk is not None:
             nb = ttk.Checkbutton(tbar, text="#  Number", variable=v["number"], style="Seg.Toolbutton", width=11)
             nb.pack(side="left")
             self._tip(nb, "Add page numbers (bottom center) to files that are not numbered yet")
-            ttk.Label(tbar, text="  adds numbers only to files that need them").pack(side="left")
+            mb = ttk.Button(tbar, text="Merge", width=8, command=self.open_merge)
+            mb.pack(side="left", padx=(6, 0))
+            self._tip(mb, "Merge PDF / Word / Excel / PowerPoint / photos into ONE PDF, ordered by file number (1, 2, 3 ...)")
+            ttk.Label(tbar, text="  numbers only unnumbered files").pack(side="left")
             lbf = ttk.Frame(fl)
             lbf.grid(row=1, column=0, columnspan=4, sticky="nsew", padx=4, pady=4)
             self.lb_files = tk.Listbox(lbf, height=3, exportselection=False)
@@ -2564,6 +2758,7 @@ if tk is not None:
             sbar.pack(side="right", fill="y")
             self.lb_files.pack(side="left", fill="both", expand=True)
             self.lb_files.bind("<<ListboxSelect>>", self._on_file_select)
+            self.lb_files.bind("<Double-Button-1>", self._on_file_dblclick)
             for i, (t, c) in enumerate((("Add Files", self.add_files), ("Add Folder", self.add_folder),
                                         ("Remove", self.remove_sel), ("Clear", self.clear))):
                 ttk.Button(fl, text=t, command=c, width=10).grid(row=2, column=i, padx=2, pady=(0, 4))
@@ -2943,6 +3138,266 @@ if tk is not None:
             except Exception as e:
                 messagebox.showerror("Properties", str(e))
 
+        # ---------- دمج ملفات في PDF واحد (مرتبة بالرقم: 1 ثم 2 ثم 3 ...)
+        def open_merge(self):
+            if fitz is None:
+                messagebox.showerror("Merge", "PyMuPDF is required to merge files")
+                return
+            P = self.pal
+            win = tk.Toplevel(self)
+            win.title("Merge files into one PDF")
+            win.transient(self)
+            win.configure(bg=P["BG"])
+            win.minsize(600, 460)
+            win.geometry("700x560")
+            win.columnconfigure(0, weight=1)
+            win.rowconfigure(1, weight=1)
+            sel0 = [self.files[i] for i in self.lb_files.curselection() if i < len(self.files)]
+            entries = []                      # الملفات بالترتيب الحالي (مسارات)
+            pc, state = {}, dict(manual=False, busy=False)
+            stop, mq = threading.Event(), queue.Queue()
+            v_fit, v_add = tk.StringVar(value="shape"), tk.BooleanVar(value=True)
+
+            def pages_of(path):
+                if path in pc:
+                    return pc[path]
+                n = None
+                if os.path.splitext(path)[1].lower() in OFFICE:
+                    n = self.pages.get(path)
+                else:
+                    try:
+                        d = open_doc(path)
+                        n = d.page_count
+                        d.close()
+                    except Exception:
+                        n = 0
+                if n is not None:
+                    pc[path] = n
+                return n
+
+            def row_text(i, path):
+                n = pages_of(path)
+                ext = os.path.splitext(path)[1].lower().lstrip(".").upper()
+                return "%3d.   %s      (%s, %s)" % (i + 1, os.path.basename(path), ext,
+                                                  "? pages" if n is None else "%d page%s" % (n, "" if n == 1 else "s"))
+
+            def refresh(select=()):
+                lb.delete(0, "end")
+                for i, pth in enumerate(entries):
+                    lb.insert("end", row_text(i, pth))
+                for i in select:
+                    lb.selection_set(i)
+                total = sum(pages_of(x) or 0 for x in entries)
+                info.config(text="%d file%s   -   %d page%s in the merged PDF" % (
+                    len(entries), "" if len(entries) == 1 else "s", total, "" if total == 1 else "s"))
+
+            def add(paths):
+                have, new = set(entries), []
+                for pth in paths:
+                    pth = os.path.abspath(pth)
+                    if (os.path.isfile(pth) and os.path.splitext(pth)[1].lower() in EXTS
+                            and not os.path.basename(pth).startswith("~$") and pth not in have):
+                        if os.path.splitext(pth)[1].lower() not in OFFICE:
+                            try:
+                                open_doc(pth).close()
+                            except PasswordNeeded:
+                                if not self._ask_password(pth, parent=win):
+                                    continue            # ملف مقفول وما اتدخلتش كلمة سره: نتخطاه
+                            except Exception:
+                                pass
+                        new.append(pth)
+                        have.add(pth)
+                entries.extend(sorted(new, key=natural_key))
+                if not state["manual"]:
+                    entries.sort(key=natural_key)           # الترتيب التلقائي: 1, 2, 3 ... 10
+                refresh()
+
+            def add_files():
+                pats = " ".join("*" + e for e in sorted(EXTS))
+                add(filedialog.askopenfilenames(parent=win, filetypes=[("Supported files", pats)]))
+
+            def add_folder():
+                d = filedialog.askdirectory(parent=win)
+                if d:
+                    add([os.path.join(d, n) for n in os.listdir(d)])
+
+            def remove(_e=None):
+                for i in reversed(lb.curselection()):
+                    del entries[i]
+                refresh()
+
+            def move(delta):
+                idx = list(lb.curselection())
+                if not idx:
+                    return
+                state["manual"] = True
+                sel = set(idx)
+                order = idx if delta < 0 else idx[::-1]
+                for i in order:
+                    j = i + delta
+                    if 0 <= j < len(entries) and j not in sel:
+                        entries[i], entries[j] = entries[j], entries[i]
+                        sel.discard(i)
+                        sel.add(j)
+                refresh(sorted(sel))
+
+            def set_position(event):
+                i = lb.nearest(event.y)
+                if not (0 <= i < len(entries)):
+                    return
+                n = simpledialog.askinteger("Order", "Move this file to position (1 - %d):" % len(entries),
+                                            parent=win, minvalue=1, maxvalue=len(entries), initialvalue=i + 1)
+                if n:
+                    entries.insert(n - 1, entries.pop(i))
+                    state["manual"] = True
+                    refresh([n - 1])
+
+            def sort_numbers():
+                state["manual"] = False
+                entries.sort(key=natural_key)
+                refresh()
+
+            def clear():
+                entries.clear()
+                refresh()
+
+            # ---- الأزرار فوق
+            tb = ttk.Frame(win)
+            tb.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 4))
+            btns = []
+            for text, cmd in (("Add files...", add_files), ("Add folder...", add_folder),
+                              ("From main list", lambda: add(self.files)), ("Remove", remove), ("Clear", clear)):
+                b = ttk.Button(tb, text=text, command=cmd)
+                b.pack(side="left", padx=(0, 4))
+                btns.append(b)
+            # ---- القايمة
+            body = ttk.Frame(win)
+            body.grid(row=1, column=0, sticky="nsew", padx=10, pady=4)
+            body.rowconfigure(0, weight=1)
+            body.columnconfigure(0, weight=1)
+            lb = tk.Listbox(body, selectmode="extended", exportselection=False, activestyle="none",
+                            bg=P["FIELD"], fg=P["FG"], selectbackground=P["SEL"], selectforeground=P["SELFG"],
+                            highlightthickness=0, bd=1, relief="solid")
+            sb = ttk.Scrollbar(body, orient="vertical", command=lb.yview)
+            lb.configure(yscrollcommand=sb.set)
+            lb.grid(row=0, column=0, sticky="nsew")
+            sb.grid(row=0, column=1, sticky="ns")
+            lb.bind("<Double-Button-1>", set_position)
+            lb.bind("<Delete>", remove)
+            side = ttk.Frame(body)
+            side.grid(row=0, column=2, sticky="n", padx=(8, 0))
+            for text, cmd in (("Move up", lambda: move(-1)), ("Move down", lambda: move(1)),
+                              ("Sort by number", sort_numbers)):
+                b = ttk.Button(side, text=text, command=cmd, width=15)
+                b.pack(pady=2)
+                btns.append(b)
+            ttk.Label(side, text="Double-click a file\nto set its position", justify="left").pack(pady=(10, 0))
+            # ---- الخيارات
+            op = ttk.LabelFrame(win, text="Options")
+            op.grid(row=2, column=0, sticky="ew", padx=10, pady=4)
+            ttk.Label(op, text="Photo pages:").grid(row=0, column=0, sticky="w", padx=6, pady=2)
+            ttk.Radiobutton(op, text="Keep the photo's own shape (best with 'Enhance quality')",
+                            variable=v_fit, value="shape").grid(row=0, column=1, sticky="w")
+            ttk.Radiobutton(op, text="Fit on an A4 page", variable=v_fit, value="a4").grid(row=1, column=1, sticky="w")
+            ttk.Checkbutton(op, text="Add the merged file to the main Files list",
+                            variable=v_add).grid(row=2, column=0, columnspan=2, sticky="w", padx=6, pady=2)
+            info = ttk.Label(win, text="")
+            info.grid(row=3, column=0, sticky="w", padx=12)
+            pf = ttk.Frame(win)
+            pf.grid(row=4, column=0, sticky="ew", padx=10, pady=(2, 4))
+            pf.columnconfigure(0, weight=1)
+            pb = ttk.Progressbar(pf, maximum=100, style="Rep.Horizontal.TProgressbar")
+            pb.grid(row=0, column=0, sticky="ew")
+            st = ttk.Label(pf, text="")
+            st.grid(row=1, column=0, sticky="w", pady=(2, 0))
+            bt = ttk.Frame(win)
+            bt.grid(row=5, column=0, sticky="e", padx=10, pady=(0, 10))
+
+            def close():
+                stop.set()
+                win.destroy()
+
+            def set_busy(on):
+                state["busy"] = on
+                for b in btns + [go_btn]:
+                    b.config(state="disabled" if on else "normal")
+
+            def finish(dest, pages, err):
+                set_busy(False)
+                pb.config(value=0 if err else 100)
+                if err:
+                    st.config(text="Failed: " + err)
+                    messagebox.showerror("Merge", err, parent=win)
+                    return
+                st.config(text="Done: %d pages  ->  %s" % (pages, dest))
+                if v_add.get():
+                    self.add_paths([dest])
+                if messagebox.askyesno("Merge", "Merged %d file(s) into one PDF (%d pages):\n%s\n\nOpen the folder?" % (
+                        len(entries), pages, dest), parent=win):
+                    try:
+                        os.startfile(os.path.dirname(dest))
+                    except Exception:
+                        pass
+
+            def go():
+                if not entries:
+                    messagebox.showinfo("Merge", "Add some files first", parent=win)
+                    return
+                first = entries[0]
+                dest = filedialog.asksaveasfilename(
+                    parent=win, defaultextension=".pdf", filetypes=[("PDF", "*.pdf")], initialfile="Merged.pdf",
+                    initialdir=os.path.dirname(first), title="Save the merged PDF as")
+                if not dest:
+                    return
+                paths, fit = list(entries), v_fit.get() == "a4"
+                set_busy(True)
+                pb.config(value=0)
+                st.config(text="Starting...")
+
+                def work():
+                    com = False
+                    try:
+                        if any(os.path.splitext(x)[1].lower() in OFFICE for x in paths) and HAS_COM:
+                            pythoncom.CoInitialize()
+                            com = True
+                        n = merge_to_pdf(paths, dest, office_pdf=self._office_pdf if HAS_COM else None, fit_a4=fit,
+                                         progress=lambda i, t, nm: mq.put(("prog", i, t, nm)), stop=stop)
+                        mq.put(("done", dest, n, None))
+                    except Exception as e:
+                        mq.put(("done", dest, 0, str(e)))
+                    finally:
+                        if com:
+                            try:
+                                pythoncom.CoUninitialize()
+                            except Exception:
+                                pass
+                threading.Thread(target=work, daemon=True).start()
+
+            go_btn = ttk.Button(bt, text="Merge to PDF...", style="Go.TButton", command=go)
+            go_btn.pack(side="left", padx=4)
+            ttk.Button(bt, text="Close", command=close).pack(side="left", padx=4)
+            win.protocol("WM_DELETE_WINDOW", close)
+
+            def poll():
+                try:
+                    while True:
+                        m = mq.get_nowait()
+                        if m[0] == "prog":
+                            pb.config(value=100.0 * m[1] / max(1, m[2]))
+                            st.config(text="%d / %d    %s" % (min(m[1] + 1, m[2]), m[2], m[3]) if m[3] else "Saving...")
+                        elif m[0] == "done":
+                            finish(m[1], m[2], m[3])
+                except queue.Empty:
+                    pass
+                try:
+                    if win.winfo_exists():
+                        win.after(120, poll)
+                except tk.TclError:
+                    pass
+            add(sel0 or self.files)
+            poll()
+            win.focus_set()
+
         # ---------- ملفات
         def add_paths(self, paths):
             added, new = 0, []
@@ -2987,6 +3442,8 @@ if tk is not None:
         def _row_text(self, f):
             name = os.path.basename(f)
             n = self.pages.get(f)
+            if f in self.locked and not n:
+                return name + "   (password required - double-click to enter it)"
             if n is not None:
                 return name + "   (%d page%s)" % (n, "" if n == 1 else "s")
             if os.path.splitext(f)[1].lower() in OFFICE:
@@ -3024,9 +3481,12 @@ if tk is not None:
             def work():
                 for p in todo:
                     try:
-                        d = fitz.open(p)
+                        d = open_doc(p)
                         n = d.page_count
                         d.close()
+                    except PasswordNeeded:
+                        self.q.put(("needpass", p))
+                        continue
                     except Exception:
                         n = 0
                     self.q.put(("pages", p, n))
@@ -3127,9 +3587,13 @@ if tk is not None:
                                  else "Office file: preview isn't available (conversion failed)")
             if src and fitz:
                 try:
-                    self.doc = fitz.open(src)
+                    self.doc = open_doc(src)
                     self.sizes = [(self.doc[i].rect.width, self.doc[i].rect.height)
                                   for i in range(self.doc.page_count)]
+                except PasswordNeeded:
+                    self.doc = None
+                    self.locked.add(path)
+                    self.note = "Password required: double-click the file in the list to enter it"
                 except Exception as e:
                     self.log.insert("end", "Cannot open %s: %s" % (os.path.basename(path), e))
             self.slider.config(from_=1, to=max(1, len(self.sizes)))
@@ -3223,6 +3687,20 @@ if tk is not None:
             if S["range"] in ("view", "page"):
                 sf = self.selected_file()
                 files = [sf] if sf else []
+            for f in files:      # أي PDF مقفول بكلمة سر: نطلبها قبل ما الطباعة تبدأ
+                if os.path.splitext(f)[1].lower() in OFFICE or not (f in self.locked or not self.pages.get(f)):
+                    continue
+                try:
+                    open_doc(f).close()
+                    self.locked.discard(f)
+                except PasswordNeeded:
+                    if not self._ask_password(f):
+                        messagebox.showwarning("Print", "%s is password-protected.\nEnter its password "
+                                               "(double-click the file) or remove it from the list." % os.path.basename(f))
+                        return
+                    self.locked.discard(f)
+                except Exception:
+                    pass
             printers = [p for p in self.printers if p in self.sel]
             if not printers and self.v["printer"].get():
                 printers = [self.v["printer"].get()]
@@ -3402,6 +3880,10 @@ if tk is not None:
                             self._update_total()
                             if m[1] == self.doc_path:
                                 self.load_doc(m[1])
+                        elif m[0] == "needpass":
+                            if m[1] not in self._pw_queue:
+                                self._pw_queue.append(m[1])
+                            self.after_idle(self._process_passwords)
                         elif m[0] == "rep":
                             for ev in self.report.handle(m[1], m[2], m[3]):
                                 self._report_event(ev)
