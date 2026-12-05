@@ -3,7 +3,6 @@
 
 [Setup]
 SetupIconFile=app_icon.ico
-UninstallDisplayIcon={app}\\BatchPrinter.exe
 AppName=الطباعة الجماعية
 AppVersion=1.0
 DefaultDirName={autopf}\BatchPrinter
