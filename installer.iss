@@ -2,6 +2,8 @@
 ; ضع هذا الملف بجانب مجلد dist (الناتج من build.bat)
 
 [Setup]
+SetupIconFile=app_icon.ico
+UninstallDisplayIcon={app}\\BatchPrinter.exe
 AppName=الطباعة الجماعية
 AppVersion=1.0
 DefaultDirName={autopf}\BatchPrinter
