@@ -27,6 +27,13 @@ except Exception:
         fitz = None
 
 try:
+    import cv2
+    import numpy as np
+    HAS_CV = True
+except Exception:
+    HAS_CV = False
+
+try:
     import win32gui
     import win32print
     import win32ui
@@ -298,16 +305,19 @@ def _font(size):
         return ImageFont.load_default()
 
 
+PAGE_NUMBER_PT = 14      # حجم خط رقم الصفحة (بالنقطة)
+
+
 def draw_page_number(tile, number, sc):
     """يكتب رقم الصفحة في منتصف أسفل الصفحة (sc = بكسل لكل point)."""
     d = ImageDraw.Draw(tile)
-    font = _font(max(8, int(10 * sc)))
+    font = _font(max(8, int(PAGE_NUMBER_PT * sc)))
     text = str(number)
     try:
         w = d.textlength(text, font=font)
     except Exception:
         w = len(text) * 6 * sc
-    d.text(((tile.width - w) / 2, tile.height - int(28 * sc)), text, fill=(40, 40, 40), font=font)
+    d.text(((tile.width - w) / 2, tile.height - int((PAGE_NUMBER_PT + 22) * sc)), text, fill=(40, 40, 40), font=font)
 
 
 def detect_numbered(doc):
@@ -384,13 +394,326 @@ def enhance_image(img):
     return out.filter(ImageFilter.UnsharpMask(radius=1.5, percent=130, threshold=2))
 
 
+# ====================================================================
+#  القص التلقائي وتعديل الميل لصور الموبايل (يحتاج opencv + numpy)
+# ====================================================================
+_FIX_CACHE = {}
+_FIX_LOCK = threading.Lock()
+_RATIOS = (297 / 210.0, 11 / 8.5)      # A4 و Letter: لو النسبة قريبة منهم نضبطها بالظبط
+
+
+def _order_quad(pts):
+    pts = np.array(pts, dtype="float32").reshape(4, 2)
+    s, d = pts.sum(axis=1), pts[:, 1] - pts[:, 0]
+    return np.array([pts[np.argmin(s)], pts[np.argmin(d)],
+                     pts[np.argmax(s)], pts[np.argmax(d)]], dtype="float32")   # tl, tr, br, bl
+
+
+def _quad_from_contour(cnt):
+    hull = cv2.convexHull(cnt)
+    peri = cv2.arcLength(hull, True)
+    for eps in (0.01, 0.02, 0.03, 0.04, 0.06, 0.08):
+        ap = cv2.approxPolyDP(hull, eps * peri, True)
+        if len(ap) == 4:
+            return _order_quad(ap)
+        if len(ap) < 4:
+            break
+    return _order_quad(cv2.boxPoints(cv2.minAreaRect(hull)))
+
+
+def _ink_mask(gray):
+    return cv2.adaptiveThreshold(cv2.GaussianBlur(gray, (3, 3), 0), 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                                 cv2.THRESH_BINARY_INV, 25, 12)
+
+
+def _contains_ink(quad, ink):
+    """نسبة الكلام الموجود جوه المستطيل (المستطيل الصح لازم يشمل الكتابة كلها تقريباً)."""
+    total = int(np.count_nonzero(ink))
+    if total < 30:
+        return 1.0
+    m = np.zeros(ink.shape, np.uint8)
+    c = quad.mean(axis=0)
+    cv2.fillConvexPoly(m, (c + (quad - c) * 1.03).astype("int32"), 255)
+    return float(np.count_nonzero(cv2.bitwise_and(ink, m))) / total
+
+
+def _edge_support(quad, edge, shape):
+    """نسبة نقاط أضلاع المستطيل اللي عليها حافة حقيقية (الورقة الصح حوافها واضحة، والمستطيل الغلط لأ)."""
+    h, w = shape
+    hit = tot = 0
+    for i in range(4):
+        a, b = quad[i], quad[(i + 1) % 4]
+        for t in np.linspace(0.04, 0.96, 40):
+            x, y = a + (b - a) * t
+            tot += 1
+            if x < 4 or y < 4 or x > w - 5 or y > h - 5:       # الضلع على حدود الصورة (الورقة مقطوعة)
+                hit += 1
+                continue
+            hit += 1 if edge[int(y), int(x)] else 0
+    return hit / float(max(tot, 1))
+
+
+def _quad_score(quad, shape, cnt_area, ink=None, edge=None):
+    h, w = shape
+    qa = cv2.contourArea(quad)
+    frac = qa / float(w * h)
+    if frac < 0.18 or frac > 0.985:
+        return 0.0
+    for i in range(4):                       # زوايا قريبة من 90° (مع تسامح للمنظور)
+        a, b, c = quad[i - 1], quad[i], quad[(i + 1) % 4]
+        v1, v2 = a - b, c - b
+        den = float(np.linalg.norm(v1) * np.linalg.norm(v2))
+        if den < 1e-6:
+            return 0.0
+        ang = math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(v1, v2)) / den))))
+        if not 55 <= ang <= 125:
+            return 0.0
+    score = (frac ** 0.5) * min(1.0, cnt_area / max(qa, 1.0))
+    if edge is not None:
+        score *= _edge_support(quad, edge, (h, w)) ** 2
+    if ink is not None:
+        keep = _contains_ink(quad, ink)
+        if keep < 0.6:
+            return 0.0
+        score *= keep ** 4
+    return score
+
+
+def _content_quad(ink, shape):
+    """خطة بديلة: لو حدود الورقة مش واضحة نقص حوالين الكتابة نفسها بهامش."""
+    h, w = shape
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, w // 60), max(3, w // 60)))
+    m = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    m = cv2.dilate(m, k)
+    cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cs = [c for c in cs if cv2.contourArea(c) > 0.0004 * w * h]
+    if not cs:
+        return None
+    (cx, cy), (rw, rh), ang = cv2.minAreaRect(np.concatenate(cs))
+    if rw < 0.15 * w and rh < 0.15 * h:
+        return None
+    rw, rh = rw * 1.12 + 0.04 * min(w, h), rh * 1.12 + 0.04 * min(w, h)
+    q = _order_quad(cv2.boxPoints(((cx, cy), (rw, rh), ang)))
+    q[:, 0] = np.clip(q[:, 0], 0, w - 1)
+    q[:, 1] = np.clip(q[:, 1], 0, h - 1)
+    return q
+
+
+def _find_paper_quad(bgr):
+    """يدوّر على حدود الورقة داخل الصورة بعدة طرق ويرجع أحسن مستطيل (4 نقاط) أو None."""
+    h, w = bgr.shape[:2]
+    blur = cv2.GaussianBlur(bgr, (7, 7), 0)
+    gray = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY)
+    masks = []
+    _, m = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)       # ورقة أفتح من الخلفية
+    masks.append(m)
+    bw = max(4, min(h, w) // 25)                                                  # ورقة مختلفة عن لون الحواف
+    border = np.concatenate([blur[:bw].reshape(-1, 3), blur[-bw:].reshape(-1, 3),
+                             blur[:, :bw].reshape(-1, 3), blur[:, -bw:].reshape(-1, 3)])
+    bg = np.median(border, axis=0)
+    dist = np.linalg.norm(blur.astype("float32") - bg.astype("float32"), axis=2)
+    dist = np.clip(dist * 2, 0, 255).astype("uint8")
+    _, m2 = cv2.threshold(dist, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    masks.append(m2)
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, w // 35), max(5, w // 35)))
+    cands = []
+    for m in masks:
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k)
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+        cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cands += sorted(cs, key=cv2.contourArea, reverse=True)[:3]
+    flat = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(4, 4)).apply(gray)       # يظهر حواف الورقة الفاتحة
+    for lo, hi, g in ((30, 110, gray), (12, 40, flat)):
+        edges = cv2.Canny(g, lo, hi)
+        edges = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)), iterations=2)
+        cs, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        cands += sorted(cs, key=cv2.contourArea, reverse=True)[:5]
+    ink = _ink_mask(gray)
+    sob = cv2.GaussianBlur(gray, (5, 5), 0)
+    mag = cv2.magnitude(cv2.Sobel(sob, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(sob, cv2.CV_32F, 0, 1, ksize=3))
+    edge = cv2.dilate((mag > 14).astype("uint8"), np.ones((7, 7), np.uint8))
+    best, best_s = None, 0.0
+    for c in cands:
+        if cv2.contourArea(c) < 0.15 * w * h:
+            continue
+        q = _quad_from_contour(c)
+        sc = _quad_score(q, (h, w), cv2.contourArea(c), ink, edge)
+        if sc > best_s:
+            best, best_s = q, sc
+    if best_s < 0.3:
+        q = _content_quad(ink, (h, w))
+        if q is not None and _quad_score(q, (h, w), cv2.contourArea(q), ink) > 0:
+            return q
+    return best
+
+
+def _estimate_skew(gray):
+    """زاوية ميل سطور الكلام بالدرجات (0 لو مفيش ميل واضح)."""
+    h, w = gray.shape
+    ink = cv2.adaptiveThreshold(cv2.GaussianBlur(gray, (3, 3), 0), 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                                cv2.THRESH_BINARY_INV, 25, 12)
+    if ink.mean() / 255.0 < 0.004:
+        return 0.0
+
+    def score(a):
+        r = cv2.warpAffine(ink, cv2.getRotationMatrix2D((w / 2.0, h / 2.0), a, 1.0), (w, h))
+        return float(r.sum(axis=1).astype("float64").var())
+    best = max(np.arange(-10, 10.01, 1.0), key=score)
+    best = max(np.arange(best - 1, best + 1.01, 0.2), key=score)
+    if score(best) < score(0.0) * 1.04 or abs(best) < 0.4:
+        return 0.0
+    return float(best)
+
+
+def _skew_quad(w, h, ang):
+    """نفس مقاس الصورة لكن مايل بزاوية ang: الصورة كلها بتتعدل من غير ما نقص من الكلام (الأركان بتبقى بيضاء)."""
+    a = math.radians(-ang)
+    ca, sa = math.cos(a), math.sin(a)
+    pts = [(-w / 2.0, -h / 2.0), (w / 2.0, -h / 2.0), (w / 2.0, h / 2.0), (-w / 2.0, h / 2.0)]
+    return np.array([[w / 2.0 + x * ca - y * sa, h / 2.0 + x * sa + y * ca] for x, y in pts], dtype="float32")
+
+
+def _refine_quad(gray, quad):
+    """لو الكلام لسه مايل جوه المستطيل (مثلاً الورقة مقطوعة من الصورة) نلف المستطيل لحد ما يستقيم."""
+    def residual(q):
+        tl, tr, br, bl = q
+        W = int(max(np.linalg.norm(tr - tl), np.linalg.norm(br - bl)))
+        H = int(max(np.linalg.norm(bl - tl), np.linalg.norm(br - tr)))
+        if W < 80 or H < 80:
+            return 0.0
+        dst = np.array([[0, 0], [W - 1, 0], [W - 1, H - 1], [0, H - 1]], dtype="float32")
+        wimg = cv2.warpPerspective(gray, cv2.getPerspectiveTransform(q.astype("float32"), dst),
+                                   (W, H), borderValue=255)
+        return _estimate_skew(wimg)
+    r0 = residual(quad)
+    if abs(r0) < 0.6:
+        return quad
+    c = quad.mean(axis=0)
+    best, best_r = quad, abs(r0)
+    for sgn in (1.0, -1.0):
+        t = math.radians(sgn * r0)
+        rot = np.array([[math.cos(t), -math.sin(t)], [math.sin(t), math.cos(t)]], dtype="float32")
+        q2 = ((quad - c) @ rot.T + c).astype("float32")
+        r = abs(residual(q2))
+        if r < best_r - 0.2:
+            best, best_r = q2, r
+    return best
+
+
+def _is_flat_scan(bgr):
+    """صفحة ممسوحة بالسكانر (الحواف نفس لون الورقة، مفيش خلفية): مفيش داعي للقص، تعديل الميل بس."""
+    h, w = bgr.shape[:2]
+    g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    b = max(3, int(min(h, w) * 0.03))
+    strip = np.concatenate([g[:b].ravel(), g[-b:].ravel(), g[:, :b].ravel(), g[:, -b:].ravel()])
+    centre = g[h // 5:h - h // 5, w // 5:w - w // 5]
+    paper = float(np.percentile(centre, 75))
+    return float(np.median(strip)) >= paper - 6 and float(strip.std()) < 20 and paper > 170
+
+
+def _detect_fix(bgr, pw, ph):
+    """bgr = صورة مصغّرة للصفحة، pw/ph = مقاس الصفحة بالنقاط. يرجع dict(quad, size, kind) أو None."""
+    h, w = bgr.shape[:2]
+    quad = None if _is_flat_scan(bgr) else _find_paper_quad(bgr)
+    kind = "crop"
+    if quad is None:
+        ang = _estimate_skew(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+        if not ang:
+            return None
+        quad, kind = _skew_quad(w, h, ang), "straighten"
+    else:
+        c = quad.mean(axis=0)
+        quad = c + (quad - c) * 0.994                 # نشيل خط ظل حافة الورقة
+        quad = _refine_quad(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), quad.astype("float32"))
+    sx, sy = pw / float(w), ph / float(h)
+    quad = (quad * np.array([sx, sy], dtype="float32")).astype("float32")
+    tl, tr, br, bl = quad
+    cw = (np.linalg.norm(tr - tl) + np.linalg.norm(br - bl)) / 2.0
+    ch = (np.linalg.norm(bl - tl) + np.linalg.norm(br - tr)) / 2.0
+    if cw < 20 or ch < 20:
+        return None
+    lo, hi = min(cw, ch), max(cw, ch)
+    for r in _RATIOS:                                  # نسبة A4/Letter بالظبط لو قريبين
+        if abs(hi / lo - r) / r < 0.05:
+            lo = hi / r
+            cw, ch = (hi, lo) if cw >= ch else (lo, hi)
+            break
+    return dict(quad=quad, size=(float(cw), float(ch)), kind=kind)
+
+
+def scan_fix(doc, index):
+    """يرجع تصحيح القص/الميل لصفحة متصورة (ويتخزّن) أو None."""
+    if not (HAS_CV and fitz):
+        return None
+    try:
+        name = getattr(doc, "name", "") or ""
+        try:
+            stamp = os.path.getmtime(name)
+        except Exception:
+            stamp = 0
+        key = (name, stamp, index)
+        with _FIX_LOCK:
+            if key in _FIX_CACHE:
+                return _FIX_CACHE[key]
+        page = doc[index]
+        fx = None
+        if page_is_scan(page):
+            r = page.rect
+            sc = 800.0 / max(r.width, r.height, 1.0)
+            pix = page.get_pixmap(matrix=fitz.Matrix(sc, sc), alpha=False)
+            rgb = np.array(Image.frombytes("RGB", (pix.width, pix.height), pix.samples))
+            fx = _detect_fix(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), r.width, r.height)
+        with _FIX_LOCK:
+            if len(_FIX_CACHE) > 400:
+                _FIX_CACHE.clear()
+            _FIX_CACHE[key] = fx
+        return fx
+    except Exception:
+        return None
+
+
+def effective_sizes(doc, sizes, pages, S):
+    """مقاسات الصفحات بعد القص (للصفحات المتصورة فقط ولو التحسين شغال)."""
+    if not (S.get("enhance") and HAS_CV):
+        return sizes
+    out = list(sizes)
+    for p in pages:
+        if p is None:
+            continue
+        fx = scan_fix(doc, p)
+        if fx:
+            out[p] = fx["size"]
+    return out
+
+
+def warp_page(img, fx, sc):
+    """يقص الورقة من صورة الصفحة الكاملة ويعدّل المنظور لمستطيل مستقيم."""
+    cw, ch = fx["size"]
+    W, H = max(1, int(round(cw * sc))), max(1, int(round(ch * sc)))
+    src = (fx["quad"] * sc).astype("float32")
+    dst = np.array([[0, 0], [W - 1, 0], [W - 1, H - 1], [0, H - 1]], dtype="float32")
+    M = cv2.getPerspectiveTransform(src, dst)
+    arr = cv2.warpPerspective(np.array(img.convert("RGB")), M, (W, H),
+                              flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT,
+                              borderValue=(255, 255, 255))
+    return Image.fromarray(arr)
+
+
 def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=None):
     page_renderer = page_renderer or render_page
     img = Image.new("RGB", (max(1, int(geo.W)), max(1, int(geo.H))), "white")
     draw = ImageDraw.Draw(img)
     for pl in sheet:
         page = doc[pl["page"]]
-        tile = page_renderer(page, pl["sc"], pl["clip"], S["markups"])
+        fx = scan_fix(doc, pl["page"]) if S.get("enhance") else None
+        if fx:      # صورة موبايل: قص الورقة + تعديل الميل، وبعدين التحسين
+            tile = warp_page(page_renderer(page, pl["sc"], None, S["markups"]), fx, pl["sc"])
+            if pl["clip"]:
+                tile = tile.crop(tuple(int(round(v * pl["sc"])) for v in pl["clip"]))
+            if stats is not None:
+                stats.setdefault("crop", set()).add(pl["page"])
+        else:
+            tile = page_renderer(page, pl["sc"], pl["clip"], S["markups"])
         if S.get("enhance") and page_is_scan(page):
             tile = enhance_image(tile)
             if stats is not None:
@@ -560,6 +883,7 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
             pages = select_pages(S, n, cur_page)
         if not pages:
             raise ValueError("no pages selected")
+        sizes = effective_sizes(doc, sizes, pages, S)
         landscape = decide_landscape(sizes, pages, S)
         info, stats, number = [], {}, False
         if S.get("number"):
@@ -629,7 +953,8 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
     if wait:
         wait_job(printer, jid if isinstance(jid, int) and jid > 0 else None, stop, check)
     if stats.get("enh"):
-        info.append("enhanced %d page(s)" % len(stats["enh"]))
+        info.append("enhanced %d page(s)" % len(stats["enh"])
+                    + (", auto-cropped/straightened %d" % len(stats["crop"]) if stats.get("crop") else ""))
     return ", ".join(info)
 
 
@@ -956,10 +1281,36 @@ def format_plan(S, own, printers, count_of, notes=()):
 if tk is not None:
     BaseTk = TkinterDnD.Tk if HAS_DND else tk.Tk
     THEMES = {
-        "White": dict(BG="#ffffff", FIELD="#ffffff", BORDER="#c4c4c4", BTN="#efefef", FG="#111111", FG2="#555555",
-                      SEL="#000000", SELFG="#ffffff", CANVAS="#e6e6e6", TROUGH="#e3e3e3", ACTIVE="#dcdcdc",
-                      PRESSED="#c9c9c9", TILE="#ffffff", TILEBORDER="#b5b5b5", TILESUB="#d0d0d0",
-                      GO="#000000", GOACTIVE="#333333", DARK=0),
+        # فاتح هادي (أوف-وايت دافي بدل الأبيض الصريح)
+        "White": dict(BG="#f2f0ea", FIELD="#faf9f5", BORDER="#c9c5b9", BTN="#e6e3da", FG="#26241f", FG2="#625e55",
+                      SEL="#3d5a80", SELFG="#ffffff", CANVAS="#dcd8cc", TROUGH="#dad6ca", ACTIVE="#d8d4c8",
+                      PRESSED="#c8c3b4", TILE="#faf9f5", TILEBORDER="#bab5a7", TILESUB="#d0d0d0",
+                      GO="#3d5a80", GOACTIVE="#4f6f9a", DARK=0),
+        # رمادي فاتح محايد
+        "Soft Gray": dict(BG="#dcdfe3", FIELD="#eceef1", BORDER="#aeb3ba", BTN="#cfd3d9", FG="#1f2328", FG2="#4f5660",
+                          SEL="#40576f", SELFG="#ffffff", CANVAS="#c6cad0", TROUGH="#c4c8ce", ACTIVE="#c0c5cc",
+                          PRESSED="#b0b6be", TILE="#eceef1", TILEBORDER="#9aa0a8", TILESUB="#d0d0d0",
+                          GO="#40576f", GOACTIVE="#566f8a", DARK=0),
+        # لون ورق القراءة (Sepia)
+        "Sepia": dict(BG="#f1e7d0", FIELD="#f9f2e1", BORDER="#cdbf9f", BTN="#e4d8bb", FG="#3a3023", FG2="#6f604a",
+                      SEL="#8a5a2b", SELFG="#ffffff", CANVAS="#dccfae", TROUGH="#dacdab", ACTIVE="#d9cca9",
+                      PRESSED="#c9bb94", TILE="#f9f2e1", TILEBORDER="#bfb08c", TILESUB="#d0d0d0",
+                      GO="#8a5a2b", GOACTIVE="#a06c38", DARK=0),
+        # أخضر هادي (مريح للعين في الشغل الطويل)
+        "Soft Green": dict(BG="#d3e6d5", FIELD="#e6f2e7", BORDER="#9cbb9f", BTN="#c3dac6", FG="#1c2b1f", FG2="#46604a",
+                           SEL="#2f6b45", SELFG="#ffffff", CANVAS="#bcd3bf", TROUGH="#bbd2be", ACTIVE="#b5cfb9",
+                           PRESSED="#a5c2a9", TILE="#e6f2e7", TILEBORDER="#8fb094", TILESUB="#d0d0d0",
+                           GO="#2f6b45", GOACTIVE="#3f8159", DARK=0),
+        # داكن رمادي (مش أسود صريح)
+        "Slate": dict(BG="#2b2e33", FIELD="#363a41", BORDER="#4b5059", BTN="#3a3e46", FG="#dfe2e6", FG2="#a3a9b2",
+                      SEL="#3f6cb4", SELFG="#ffffff", CANVAS="#202226", TROUGH="#363a41", ACTIVE="#464b54",
+                      PRESSED="#535963", TILE="#363a41", TILEBORDER="#5a606b", TILESUB="#d0d0d0",
+                      GO="#3f6cb4", GOACTIVE="#5580c8", DARK=1),
+        # داكن مائل للأزرق
+        "Midnight": dict(BG="#111827", FIELD="#1b2536", BORDER="#33415a", BTN="#243049", FG="#d9e3f2", FG2="#93a4bf",
+                         SEL="#2563eb", SELFG="#ffffff", CANVAS="#0a0f1a", TROUGH="#1b2536", ACTIVE="#2f3d5a",
+                         PRESSED="#3a4a6b", TILE="#1b2536", TILEBORDER="#42536f", TILESUB="#d0d0d0",
+                         GO="#2563eb", GOACTIVE="#4a7df0", DARK=1),
         "Black": dict(BG="#121212", FIELD="#262626", BORDER="#3d3d3d", BTN="#2d2d2d", FG="#ececec", FG2="#9aa0a6",
                       SEL="#2f6fdb", SELFG="#ffffff", CANVAS="#0a0a0a", TROUGH="#262626", ACTIVE="#3a3a3a",
                       PRESSED="#454545", TILE="#1e1e1e", TILEBORDER="#4a4a4a", TILESUB="#d0d0d0",
@@ -1021,6 +1372,7 @@ if tk is not None:
             self.groups = {str(k): [x for x in v if isinstance(x, str)]
                            for k, v in (g.items() if isinstance(g, dict) else []) if isinstance(v, list)}
             self.tiles, self.printers, self._cols = {}, [], 0
+            self._hover_tile = None
             self.all_printers = []
             self.hidden = set(x for x in (self.cfg.get("hidden") or []) if isinstance(x, str))
             self.labels = {str(k): str(v) for k, v in (self.cfg.get("labels") or {}).items()} \
@@ -1058,6 +1410,8 @@ if tk is not None:
                 problems.append("PyMuPDF is missing")
             if not HAS_WIN:
                 problems.append("pywin32 failed to load: " + WIN_ERR)
+            if not HAS_CV:
+                self.log.insert("end", "OpenCV/numpy missing: Enhance quality works without auto-crop/straighten")
             if problems:
                 self.log.insert("end", "; ".join(problems))
                 messagebox.showwarning("Printing unavailable", "\n".join(problems))
@@ -1175,7 +1529,8 @@ if tk is not None:
             w.bind("<Button-1>", hide, add="+")
 
         def toggle_theme(self):
-            new = "Black" if self.theme == "White" else "White"
+            names = list(THEMES)
+            new = names[(names.index(self.theme) + 1) % len(names)] if self.theme in names else names[0]
             self.v_theme.set(new)
             self.set_theme(new)
 
@@ -1201,10 +1556,11 @@ if tk is not None:
             ttk.Label(f, text="Theme").grid(row=0, column=0, sticky="w")
             tf = ttk.Frame(f)
             tf.grid(row=0, column=1, sticky="w", padx=10)
-            for name in THEMES:
+            for i, name in enumerate(THEMES):
                 ttk.Radiobutton(tf, text=name, variable=self.v_theme, value=name,
                                 command=lambda: (self.set_theme(self.v_theme.get()),
-                                                 d.configure(bg=self.pal["BG"]))).pack(side="left", padx=6)
+                                                 d.configure(bg=self.pal["BG"]))).grid(
+                    row=i // 4, column=i % 4, sticky="w", padx=6, pady=1)
             ttk.Label(f, text="UI size").grid(row=1, column=0, sticky="w", pady=(10, 0))
             sf = ttk.Frame(f)
             sf.grid(row=1, column=1, sticky="w", padx=10, pady=(10, 0))
@@ -1343,7 +1699,18 @@ if tk is not None:
             for k in ("<Control-minus>", "<Control-KP_Subtract>"):
                 self.bind(k, lambda e: self._size_step(-1))
             self.bind("<Control-0>", lambda e: self.set_size("Normal"))
+            self.bind("<Delete>", self._on_delete_key)
             self.bind("<Control-MouseWheel>", lambda e: self._size_step(1 if e.delta > 0 else -1))
+
+        def _on_delete_key(self, event=None):
+            """زرار Delete: يحذف الطابعة اللي الماوس واقف على اسمها (من القائمة بس)."""
+            w = self.focus_get()
+            if isinstance(w, (tk.Entry, tk.Text, tk.Listbox, ttk.Entry, ttk.Spinbox)):
+                return      # المستخدم بيكتب أو بيمسح في خانة تانية
+            n = self._hover_tile
+            if n and n in self.printers:
+                self._hover_tile = None
+                self._remove_printers([n])
 
         # ---------- المتغيرات
         def _make_vars(self):
@@ -1361,7 +1728,7 @@ if tk is not None:
                 duplex=B(value=True), flip=S(value="long"), autorotate=B(value=True),
                 autocenter=B(value=True), orient=S(value="Auto portrait/landscape"),
                 what=S(value="Document"),
-                split=S(value="files"), dist_mode=S(value="rr"))
+                split=S(value="files"), dist_mode=S(value="chunk"))
 
         def settings(self):
             g = lambda k: self.v[k].get()
@@ -1386,7 +1753,7 @@ if tk is not None:
                 multi_border=g("multi_border"), booklet_sub=BOOKS[g("booklet_sub")],
                 duplex=g("duplex"), flip=g("flip"), autorotate=g("autorotate"), autocenter=g("autocenter"),
                 orient=ORIENTS[g("orient")], markups=WHATS[g("what")],
-                split=g("split"), dist_mode=g("dist_mode"), smart=False, failover=False)
+                split=g("split"), dist_mode="chunk", smart=False, failover=False)
 
         # ---------- البناء
         def _build(self):
@@ -1404,7 +1771,7 @@ if tk is not None:
             ttk.Checkbutton(top, text="Print as grayscale", variable=v["gray"]).grid(row=0, column=4, padx=10)
             ce = ttk.Checkbutton(top, text="Enhance quality (تحسين جودة)", variable=v["enhance"])
             ce.grid(row=0, column=5, padx=6)
-            self._tip(ce, "Scanner-style cleanup for photographed / scanned pages: white background, sharper text")
+            self._tip(ce, "Scanner-style cleanup for photographed / scanned pages: auto-crop to the paper, straighten tilt / perspective, white background, sharper text")
             ttk.Label(top, text="Copies:").grid(row=1, column=0, sticky="e", padx=4, pady=3)
             ttk.Spinbox(top, from_=1, to=999, textvariable=v["copies"], width=6).grid(row=1, column=1, sticky="w")
             ttk.Checkbutton(top, text="Collate", variable=v["collate"]).grid(row=1, column=2)
@@ -1570,10 +1937,8 @@ if tk is not None:
             pr.columnconfigure(0, weight=1)
             h1 = ttk.Frame(pr)
             h1.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 0))
-            ttk.Label(h1, text="Click = select   |   double-click = properties   |   right-click = menu").pack(side="left")
+            ttk.Label(h1, text="Click = select   |   double-click = properties   |   right-click = menu (Delete)   |   hover + Delete key = remove").pack(side="left")
             ttk.Button(h1, text="Add printer...", command=self._add_printers).pack(side="right", padx=2)
-            ttk.Button(h1, text="Remove selected", command=lambda: self._remove_printers(
-                [p for p in self.printers if p in self.sel])).pack(side="right", padx=2)
             ttk.Button(h1, text="Clear selection", command=self._clear_tiles).pack(side="right", padx=2)
             ttk.Button(h1, text="Select all printers", command=self._select_all_tiles).pack(side="right", padx=2)
             h2 = ttk.Frame(pr)
@@ -1582,9 +1947,6 @@ if tk is not None:
             ttk.Radiobutton(h2, text="Files (each file to one printer)", variable=v["split"], value="files").pack(side="left", padx=4)
             ttk.Radiobutton(h2, text="Pages (split each file across the printers)", variable=v["split"], value="pages").pack(side="left", padx=4)
             ttk.Radiobutton(h2, text="Full copy on every printer", variable=v["split"], value="all").pack(side="left", padx=4)
-            ttk.Label(h2, text="    Order:").pack(side="left")
-            ttk.Radiobutton(h2, text="Round-robin", variable=v["dist_mode"], value="rr").pack(side="left", padx=4)
-            ttk.Radiobutton(h2, text="Equal chunks", variable=v["dist_mode"], value="chunk").pack(side="left", padx=4)
             h3 = ttk.Frame(pr)
             h3.grid(row=2, column=0, sticky="ew", padx=4, pady=(2, 0))
             ttk.Label(h3, text="Group:").pack(side="left")
@@ -1643,6 +2005,7 @@ if tk is not None:
 
         def _build_tiles(self):
             P = self.pal
+            self._hover_tile = None
             for t in self.tiles.values():
                 t["f"].destroy()
             self.tiles = {}
@@ -1657,7 +2020,9 @@ if tk is not None:
                 self.tiles[name] = dict(f=f, cv=cv, lb=lb, status="")
                 lb.config(text=self._tile_text(name))
                 for w in (f, cv, lb):
-                    w.bind("<Button-1>", lambda e, n=name: self.toggle_tile(n))
+                    w.bind("<Enter>", lambda e, n=name: setattr(self, "_hover_tile", n))
+                    w.bind("<Leave>", lambda e: setattr(self, "_hover_tile", None))
+                    w.bind("<Button-1>", lambda e, n=name: (self.focus_set(), self.toggle_tile(n)))
                     w.bind("<Double-Button-1>", lambda e, n=name: self.open_props(n))
                     w.bind("<Button-3>", lambda e, n=name: self._tile_menu(e, n))
                     self._tip(w, name if name not in self.aliases else "%s   (%s)" % (self.aliases[name], name))
@@ -1788,7 +2153,7 @@ if tk is not None:
             if n in self.aliases:
                 m.add_command(label="Reset name", command=lambda: self._reset_printer_name(n))
             m.add_separator()
-            m.add_command(label="Remove from my list", command=lambda: self._remove_printers([n]))
+            m.add_command(label="Delete", command=lambda: self._remove_printers([n]))
             try:
                 m.tk_popup(e.x_root, e.y_root)
             finally:
@@ -2132,7 +2497,8 @@ if tk is not None:
                     pages = select_pages(S, n, min(self.cur, n) - 1)
                 except ValueError:
                     pages = []
-            land = decide_landscape(self.sizes, pages, S) if pages else False
+            sizes = effective_sizes(self.doc, self.sizes, pages, S) if (pages and self.doc) else self.sizes
+            land = decide_landscape(sizes, pages, S) if pages else False
             Wmm, Hmm = (297, 210) if land else (210, 297)
             cw, ch = max(120, self.canvas.winfo_width()), max(160, self.canvas.winfo_height())
             dpi = min((cw - 12) / (Wmm / MM), (ch - 12) / (Hmm / MM))
@@ -2140,7 +2506,7 @@ if tk is not None:
             img, zoom = Image.new("RGB", (int(geo.W), int(geo.H)), "white"), ""
             if pages and self.doc:
                 cur = min(self.cur, n) - 1
-                for sh in build_sheets(self.sizes, pages, geo, S):
+                for sh in build_sheets(sizes, pages, geo, S):
                     if any(p["page"] == cur for p in sh):
                         try:
                             img = render_sheet(self.doc, sh, geo, S, number=self._needs_numbers(S)).convert("RGB")
@@ -2157,7 +2523,7 @@ if tk is not None:
                 self.canvas.create_text(cw // 2, ch // 2, text=self.note, fill=self.pal["FG"], width=cw - 40, justify="center")
             self.lb_zoom.config(text="Zoom:   " + zoom)
             if n:
-                w, h = self.sizes[min(self.cur, n) - 1]
+                w, h = sizes[min(self.cur, n) - 1]
                 self.lb_doc.config(text="Document:   %.1f x %.1f cm" % (w / 72 * 2.54, h / 72 * 2.54))
             else:
                 self.lb_doc.config(text="Document:")
