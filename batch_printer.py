@@ -230,6 +230,16 @@ def build_sheets(sizes, pages, geo, S):
             return max(a, b)
         c, r = max([(c, n // c) for c in range(1, n + 1) if n % c == 0], key=score)
         cw, ch = aw / c, ah / r
+        # الفاصل بين السلايدات بالمليمتر (0 = لازقين في بعض). بنرتّب بمقاس السلايد نفسه
+        # مش بمقاس الخلية، عشان الفواصل الكبيرة بين الصفوف تختفي.
+        gap = max(0.0, S.get("multi_gap_mm", 0) or 0) / MM * geo.dpi
+        cell = (0.0, 0.0, max(1.0, cw - gap), max(1.0, ch - gap))
+        probe = [fit_in(sizes[p], cell, f, S["autorotate"]) for p in pages]
+        mw = max(1.0, max(x["w"] for x in probe))
+        mh = max(1.0, max(x["h"] for x in probe))
+        px, py = mw + gap, mh + gap
+        ox = geo.l + (aw - (c * px - gap)) / 2.0
+        oy = geo.t + (ah - (r * py - gap)) / 2.0
         for i in range(0, len(pages), n):
             sh = []
             for k, p in enumerate(pages[i:i + n]):
@@ -239,9 +249,9 @@ def build_sheets(sizes, pages, geo, S):
                     col, row = divmod(k, r)
                 if S["multi_order"] in ("hr", "vr"):
                     col = c - 1 - col
-                rect = (geo.l + col * cw, geo.t + row * ch,
-                        geo.l + (col + 1) * cw, geo.t + (row + 1) * ch)
-                pl = fit_in(sizes[p], rect, f, S["autorotate"])
+                x0 = ox + col * px
+                y0 = oy + row * py
+                pl = fit_in(sizes[p], (x0, y0, x0 + mw, y0 + mh), f, S["autorotate"])
                 pl["page"] = p
                 sh.append(pl)
             sheets.append(sh)
@@ -328,6 +338,46 @@ def draw_page_number(tile, number, sc):
     d.text(((tile.width - w) / 2, tile.height - int((PAGE_NUMBER_PT + 22) * sc)), text, fill=(40, 40, 40), font=font)
 
 
+PRICE_STAMP_PT = 12      # حجم خط السعر المطبوع على أول ورقة
+
+
+def draw_price_box(img, text, geo):
+    """مربع صغير بالسعر في أعلى يمين أول ورقة (geo.dpi = بكسل لكل بوصة)."""
+    d = ImageDraw.Draw(img)
+    k = geo.dpi / 72.0
+    font = _font(max(9, int(PRICE_STAMP_PT * k)))
+    pad_x, pad_y = max(6, int(5 * k)), max(3, int(2 * k))
+    try:
+        l, t, r, b = d.textbbox((0, 0), text, font=font)
+        tw, th, ty = r - l, b - t, t
+    except Exception:
+        tw, th, ty = len(text) * 6 * k, PRICE_STAMP_PT * k, 0
+    bw, bh = tw + 2 * pad_x, th + 2 * pad_y
+    x0 = geo.r - bw
+    y0 = geo.t
+    d.rectangle([x0, y0, x0 + bw, y0 + bh], fill="white",
+                outline=(70, 70, 70), width=max(1, int(geo.dpi / 300)))
+    d.text((x0 + pad_x, y0 + pad_y - ty), text, fill=(30, 30, 30), font=font)
+
+
+def price_for(path, S):
+    """سعر الملف من خريطة الأسعار اللي حسبتها نافذة حساب السعر (يقبل اختلاف المسار/الامتداد)."""
+    m = S.get("price_map") or {}
+    if not m:
+        return None
+    if path in m:
+        return m[path]
+    base = os.path.basename(path)
+    for k, v in m.items():
+        if os.path.basename(k) == base:
+            return v
+    stem = os.path.splitext(base)[0]
+    for k, v in m.items():
+        if os.path.splitext(os.path.basename(k))[0] == stem:
+            return v
+    return None
+
+
 def detect_numbered(doc):
     """'yes' لو الملف مترقّم، 'no' لو مش مترقّم، 'unknown' لو مفيش طبقة نص (صور/سكانر)."""
     n = doc.page_count
@@ -375,8 +425,8 @@ _GAIN = [min(255, int(21675 / max(i, 85))) for i in range(256)]   # 85*255 / ل�
 _X3 = [min(255, i * 3) for i in range(256)]
 
 
-def enhance_image(img):
-    """تحسين صور الموبايل: خلفية بيضاء + إزالة الظلال واللون الأصفر + وضوح الكلام (زي CamScanner)."""
+def _enhance_pil(img):
+    """النسخة الاحتياطية (من غير OpenCV): خلفية بيضاء + إزالة الظلال واللون الأصفر."""
     img = img.convert("RGB")
     w, h = img.size
     sw, sh = max(8, w // 8), max(8, h // 8)
@@ -400,6 +450,78 @@ def enhance_image(img):
     lut = [255 if i >= 225 else int(255 * (i / 225.0) ** 1.6) for i in range(256)]
     out = out.point(lut * 3)
     return out.filter(ImageFilter.UnsharpMask(radius=1.5, percent=130, threshold=2))
+
+
+def _enhance_cv(img, dpi=None):
+    """تحسين صور الموبايل بأسلوب السكانر الاحترافي:
+    1) نقدّر إضاءة الورقة في كل نقطة (من نسخة مصغرة) ونشيل الظلال والإضاءة المش متساوية،
+    2) نوازن لون الورقة (المصفر) مرة واحدة على الصفحة كلها من غير ما نبوّظ ألوان الصور والمربعات الغامقة،
+    3) نضبط المستويات: الورقة أبيض صريح والحبر أغمق، 4) نوضّح حواف الحروف حسب دقة الصورة."""
+    rgb = np.array(img.convert("RGB"))
+    h, w = rgb.shape[:2]
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    del rgb
+    # ---- 1) إضاءة الورقة: closing (يمسح الحروف الرفيعة) على نسخة صغيرة
+    k = min(1.0, 900.0 / max(h, w))
+    small = cv2.resize(bgr, (max(16, int(w * k)), max(16, int(h * k))), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    p92 = float(np.percentile(gray, 92))
+    if p92 < 100 or float(np.mean(gray > 0.85 * p92)) < 0.15:
+        return img.convert("RGB")                  # مفيش ورقة فاتحة واضحة (صورة فوتوغرافية/غامقة): ما نبوّظهاش
+    ks = max(9, int(max(small.shape[:2]) * 0.03)) | 1
+    se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ks, ks))
+    med = cv2.medianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, se), ks | 1)
+    bgl = cv2.GaussianBlur(med, (0, 0), ks / 2.5)
+    paper = max(60.0, float(np.percentile(bgl, 92)))
+    # مربعات/صور غامقة بحواف حادة: مش ظل، فنسيبها زي ما هي (الظل بيتدرج بنعومة، والمربع له حافة حادة)
+    # مربعات/صور غامقة جدًا (أغمق بكتير من أي ظل): نسيبها زي ما هي بدل ما تتحول لأزرق/رمادي فاتح
+    cand = (med < paper * 0.30).astype(np.uint8)
+    cnt, lab, stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
+    keep = np.zeros_like(cand)
+    tiny = max(30, int(0.002 * cand.size))
+    for i in range(1, cnt):
+        if stats[i, cv2.CC_STAT_AREA] >= tiny:
+            keep[lab == i] = 1
+    if keep.any():       # الإضاءة جوه المربع الغامق نقدّرها من الورق حواليه، فيطلع بلونه الحقيقي والكلام فيه أبيض
+        hole = cv2.dilate(keep, se) * 255
+        if int(np.count_nonzero(hole)) < hole.size * 0.9:
+            bgl = cv2.GaussianBlur(cv2.inpaint(bgl, hole, 5, cv2.INPAINT_TELEA), (0, 0), ks / 2.5)
+        else:
+            bgl[:] = int(paper)
+    bgl = np.maximum(bgl, int(paper * 0.42))        # حد أدنى للمناطق الغامقة الباقية
+    bgl = cv2.resize(bgl, (w, h), interpolation=cv2.INTER_CUBIC)
+    # ---- 2) توازن لون الورقة (مرة واحدة للصفحة كلها)
+    pc = [max(40.0, float(np.percentile(c, 92))) for c in cv2.split(cv2.GaussianBlur(small, (0, 0), 3))]
+    chans = [cv2.divide(c, bgl, scale=min(400.0, 255.0 * paper / pcv)) for c, pcv in zip(cv2.split(bgr), pc)]
+    del bgr, bgl
+    out = cv2.merge(chans)
+    del chans
+    # ---- 3) مستويات: الورقة أبيض والحبر أغمق (gamma خفيف يغمّق أنصاف الدرجات فيبان الكلام)
+    g2 = cv2.cvtColor(cv2.resize(out, (max(16, int(w * k)), max(16, int(h * k))), interpolation=cv2.INTER_AREA),
+                      cv2.COLOR_BGR2GRAY)
+    black = float(np.clip(np.percentile(g2, 0.4), 0, 110))
+    white = 236.0
+    x = np.arange(256, dtype=np.float32)
+    lut = (255.0 * np.clip((x - black) / (white - black), 0, 1) ** 1.35).astype(np.uint8)
+    cv2.LUT(out, lut, dst=out)
+    # ---- 4) توضيح الحواف بقوة تناسب دقة الصورة
+    est = float(dpi) if dpi else max(h, w) / 11.7
+    sigma = float(np.clip(est / 200.0, 0.8, 3.0))
+    soft = cv2.GaussianBlur(out, (0, 0), sigma)
+    cv2.addWeighted(out, 1.9, soft, -0.9, 0, dst=out)
+    del soft
+    cv2.cvtColor(out, cv2.COLOR_BGR2RGB, dst=out)
+    return Image.fromarray(out)
+
+
+def enhance_image(img, dpi=None):
+    """تحسين الصور المتصورة: OpenCV لو موجود (أحسن بكتير)، وإلا النسخة الاحتياطية."""
+    if HAS_CV:
+        try:
+            return _enhance_cv(img, dpi)
+        except Exception:
+            pass
+    return _enhance_pil(img)
 
 
 # ====================================================================
@@ -723,7 +845,7 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=Non
         else:
             tile = page_renderer(page, pl["sc"], pl["clip"], S["markups"])
         if S.get("enhance") and page_is_scan(page):
-            tile = enhance_image(tile)
+            tile = enhance_image(tile, dpi=pl["sc"] * 72.0)
             if stats is not None:
                 stats.setdefault("enh", set()).add(pl["page"])
         if number and not pl["clip"]:
@@ -900,11 +1022,108 @@ def wait_job(printer, jid, stop, failover, grace=25):
         win32print.ClosePrinter(hp)
 
 
+def _doc_is_slides(doc):
+    """سلايدات بوربوينت لو أغلب الصفحات نسبة 4:3 أو 16:9."""
+    try:
+        n = doc.page_count
+        if not n:
+            return False
+        idx = list(range(n)) if n <= 6 else sorted({round(i * (n - 1) / 5) for i in range(6)})
+        sl = dc = 0
+        for i in idx:
+            r = doc[i].rect
+            w, h = float(r.width), float(r.height)
+            if not w or not h:
+                continue
+            a = max(w, h) / min(w, h)
+            if abs(a - 4 / 3.0) <= 0.02 or abs(a - 16 / 9.0) <= 0.03:
+                sl += 1
+            else:
+                dc += 1
+        return sl > dc
+    except Exception:
+        return False
+
+
+AR_MIN, AR_MAX = "\u0600", "\u06ff"
+AR_EXT_MIN, AR_EXT_MAX = "\u0750", "\u077f"
+AR_PRES_MIN, AR_PRES_MAX = "\ufb50", "\ufdff"
+
+
+def _text_is_arabic(txt):
+    """عربي ولا إنجليزي: بيعد حروف كل لغة في الكلام."""
+    ar = la = 0
+    for ch in txt:
+        o = ord(ch)
+        if (0x0600 <= o <= 0x06FF) or (0x0750 <= o <= 0x077F) or (0xFB50 <= o <= 0xFDFF) or (0xFE70 <= o <= 0xFEFF):
+            ar += 1
+        elif ("a" <= ch.lower() <= "z"):
+            la += 1
+    if ar == 0 and la == 0:
+        return None
+    return ar > la
+
+
+def _doc_lang(doc):
+    """لغة الملف من الكلام اللي جواه: ar أو en، أو None لو مفيش كلام."""
+    try:
+        txt = []
+        for i in range(min(doc.page_count, 8)):
+            txt.append(doc[i].get_text("text") or "")
+            if sum(len(t) for t in txt) > 6000:
+                break
+        txt = "".join(txt)
+    except Exception:
+        return None
+    r = _text_is_arabic(txt)
+    if r is None:
+        return None
+    return "ar" if r else "en"
+
+
+def smart_settings(S, doc):
+    """الطباعة الذكية: كل ملف بيتطبع بإعداداته بالظبط، والترتيب العربي/الإنجليزي بيتحدد من الملف نفسه."""
+    if not S.get("smart"):
+        return S
+    out = dict(S)
+    out["range"] = "all"
+    out["reverse"] = False
+    out["scale_mode"] = "fit"
+    out["autorotate"] = True
+    out["autocenter"] = True
+    out["duplex"] = True
+    if _doc_is_slides(doc):
+        cfg = S.get("smart_slides") or {}
+        try:
+            n = int(cfg.get("n") or 4)
+        except Exception:
+            n = 4
+        lang = _doc_lang(doc) or cfg.get("lang") or "ar"
+        out["handling"] = "multi"
+        out["multi_n"] = n
+        out["multi_border"] = True
+        out["multi_gap_mm"] = 0
+        if n == 2:
+            out["multi_order"] = "h"
+            out["flip"] = "long"
+            out["orient"] = "portrait"
+        else:
+            out["multi_order"] = "hr" if lang == "ar" else "h"
+            out["flip"] = "short"
+            out["orient"] = "landscape"
+    else:
+        out["handling"] = "scale"
+        out["orient"] = "portrait"
+        out["flip"] = "long"
+    return out
+
+
 def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop=None, check=False,
               progress=None):
     if check:
         check_printer_ready(printer)
     doc = open_doc(path)
+    S = smart_settings(S, doc)
     dc = None
     try:
         n = doc.page_count
@@ -963,6 +1182,12 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
         else:
             seq = [s for s in sheets for _ in range(copies)]
 
+        price_text = None
+        if S.get("price_stamp"):
+            amt = price_for(path, S)
+            if amt is not None:
+                price_text = "EGP " + fmt_money(amt)
+
         total, together, t_last = len(seq), bool(S["collate"] or S["duplex"]), [0.0]
 
         def report(i, force=False):
@@ -992,12 +1217,15 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
                 pass
         prev, dib, sent = None, None, 0
         report(0, force=True)
-        for sh in seq:
+        for idx, sh in enumerate(seq):
             if stop is not None and stop.is_set():
                 break
             report(sent)
             if sh is not prev:
-                dib = ImageWin.Dib(render_sheet(doc, sh, geo, S, number=number, stats=stats))
+                img = render_sheet(doc, sh, geo, S, number=number, stats=stats)
+                if price_text and idx == 0:
+                    draw_price_box(img, price_text, geo)
+                dib = ImageWin.Dib(img)
                 prev = sh
             _dev(dc.StartPage)
             dib.draw(dc.GetHandleOutput(), (-ox, -oy, pw - ox, ph - oy))
@@ -2027,7 +2255,7 @@ if tk is not None:
     class App(BaseTk):
         def __init__(self):
             super().__init__()
-            self.title("Print")
+            self.title("Print   -   v13")
             self._set_app_icon()
             self.cfg = load_settings()
             self.theme = self.cfg.get("theme") if self.cfg.get("theme") in THEMES else "White"
@@ -2051,6 +2279,9 @@ if tk is not None:
             self._toasts = []
             self.locked, self._pw_queue, self._pw_busy = set(), [], False
             self.sheet_price = tk.StringVar(value=str(self.cfg.get("sheet_price", "0.50")))
+            self._slide_cfg = self.cfg.get("slide_cfg") if isinstance(self.cfg.get("slide_cfg"), dict) else None
+            self.price_stamp = tk.BooleanVar(value=bool(self.cfg.get("price_stamp", False)))
+            self.price_map = {}
             self._price_win = None
             self.all_printers = []
             self.hidden = set(x for x in (self.cfg.get("hidden") or []) if isinstance(x, str))
@@ -2321,7 +2552,8 @@ if tk is not None:
                 except Exception:
                     pass
             return {"vars": vars_, "ui_size": self.size_name, "theme": self.theme,
-                    "sheet_price": self.sheet_price.get(),
+                    "sheet_price": self.sheet_price.get(), "price_stamp": bool(self.price_stamp.get()),
+                    "slide_cfg": self._slide_cfg,
                     "sel": sorted(self.sel), "geometry": self.geometry(), "groups": self.groups, "hidden": sorted(self.hidden),
                     "labels": self.labels, "aliases": self.aliases}
 
@@ -2598,6 +2830,7 @@ if tk is not None:
                 handling=S(value="scale"), scale_mode=S(value="fit"), custom_pct=S(value="100"),
                 paper_by_pdf=B(), tile_pct=S(value="100"), tile_overlap=S(value="5"),
                 multi_n=S(value="2"), multi_order=S(value="Horizontal"), multi_border=B(value=True),
+                multi_gap=S(value="0"), smart=B(),
                 booklet_sub=S(value="Both sides"),
                 duplex=B(value=True), flip=S(value="long"), autorotate=B(value=True),
                 autocenter=B(value=True), orient=S(value="Auto portrait/landscape"),
@@ -2624,10 +2857,13 @@ if tk is not None:
                 paper_by_pdf=g("paper_by_pdf"), tile_pct=num("tile_pct", 100),
                 tile_overlap_mm=max(0, num("tile_overlap", 5)),
                 multi_n=int(num("multi_n", 2)), multi_order=ORDERS[g("multi_order")],
-                multi_border=g("multi_border"), booklet_sub=BOOKS[g("booklet_sub")],
+                multi_border=g("multi_border"), multi_gap_mm=max(0, num("multi_gap", 0)),
+                booklet_sub=BOOKS[g("booklet_sub")],
                 duplex=g("duplex"), flip=g("flip"), autorotate=g("autorotate"), autocenter=g("autocenter"),
                 orient=ORIENTS[g("orient")], markups=WHATS[g("what")],
-                split=g("split"), dist_mode="chunk", smart=False, failover=False)
+                split=g("split"), dist_mode="chunk", smart=g("smart"),
+                smart_slides=self._slide_cfg, failover=False,
+                price_stamp=bool(self.price_stamp.get()), price_map=dict(self.price_map))
 
         # ---------- البناء
         def _build(self):
@@ -2760,7 +2996,10 @@ if tk is not None:
             ttk.Label(f, text="Page Order:").grid(row=1, column=0, sticky="e", pady=3)
             ttk.Combobox(f, textvariable=v["multi_order"], values=list(ORDERS), state="readonly",
                          width=20).grid(row=1, column=1, sticky="w")
-            ttk.Checkbutton(f, text="Print Page Border", variable=v["multi_border"]).grid(row=2, column=0, columnspan=2, sticky="w")
+            ttk.Label(f, text="Gap:").grid(row=2, column=0, sticky="e", pady=3)
+            ttk.Entry(f, textvariable=v["multi_gap"], width=6).grid(row=2, column=1, sticky="w")
+            ttk.Label(f, text="mm").grid(row=2, column=2, sticky="w")
+            ttk.Checkbutton(f, text="Print Page Border", variable=v["multi_border"]).grid(row=3, column=0, columnspan=2, sticky="w")
             self.panels["multi"] = f
             f = ttk.Frame(self.hf)
             ttk.Label(f, text="Booklet subset:").grid(row=0, column=0, sticky="e", pady=3)
@@ -2786,11 +3025,19 @@ if tk is not None:
             nb = ttk.Checkbutton(tbar, text="#  Number", variable=v["number"], style="Seg.Toolbutton", width=11)
             nb.pack(side="left")
             self._tip(nb, "Add page numbers (bottom center) to files that are not numbered yet")
+            smb = ttk.Checkbutton(tbar, text="\u26a1  Smart", variable=v["smart"], style="Seg.Toolbutton", width=11)
+            smb.pack(side="left", padx=(6, 0))
+            self._tip(smb, "Smart print - شغّلها وإطفيها من هنا. وهي شغالة: السلايدات ٢ أو ٤ في الصفحة، "
+                           "والمستندات طول ووش وضهر، والكل بيطبع من دوسة Print واحدة")
             mb = ttk.Button(tbar, text="Merge", width=8, command=self.open_merge)
             mb.pack(side="left", padx=(6, 0))
             pb_ = ttk.Button(tbar, text="Price", width=7, command=self.open_price)
             pb_.pack(side="left", padx=(6, 0))
             self._tip(pb_, "Price calculator: sheet price x pages (single / double sides / 2 slides / 4 slides)")
+            sb_ = ttk.Button(tbar, text="Smart print", width=11, command=self.open_smart)
+            sb_.pack(side="left", padx=(6, 0))
+            self._tip(sb_, "Smart print: reads the files and sets duplex + paper by itself. "
+                           "PowerPoint slides ask 2 or 4 per page, Arabic or English order. You still press Print.")
             self._tip(mb, "Merge PDF / Word / Excel / PowerPoint / photos into ONE PDF, ordered by file number (1, 2, 3 ...)")
             lbf = ttk.Frame(fl)
             lbf.grid(row=1, column=0, columnspan=4, sticky="nsew", padx=4, pady=4)
@@ -3220,6 +3467,9 @@ if tk is not None:
             e_cop = ttk.Entry(top, textvariable=v_copies, width=5, justify="center")
             e_cop.pack(side="right", padx=(4, 16))
             ttk.Label(top, text="Copies:").pack(side="right")
+            ttk.Checkbutton(top, text="Print price on 1st page  (\u0627\u0644\u0633\u0639\u0631 \u0639\u0644\u0649 \u0623\u0648\u0644 \u0648\u0631\u0642\u0629)",
+                            variable=self.price_stamp,
+                            command=lambda: (recalc(), self.save_now())).pack(side="right", padx=(0, 18))
 
             # ---- رأس الجدول: خانات بتختار الطريقة لكل الملفات مرة واحدة
             hdr = ttk.Frame(win)
@@ -3277,6 +3527,7 @@ if tk is not None:
                 copies = int(cps) if (cps is not None and cps >= 1) else 1
                 whole = v_whole.get()
                 total, n_pages, n_sheets, n_files, pending = Decimal("0"), 0, Decimal("0"), 0, 0
+                new_map = {}
                 for f, w in cells.items():
                     pages = self.pages.get(f)
                     if not pages or price is None:
@@ -3289,13 +3540,16 @@ if tk is not None:
                         w["radios"][i].config(text=fmt_money(calc_price(pages, div, price, copies, whole)[1]))
                     sheets, amt = calc_price(pages, PRICE_MODES[rowvars[f].get()][1], price, copies, whole)
                     w["price"].config(text=fmt_money(amt))
+                    new_map[f] = amt
                     total += amt
                     n_pages += pages
                     n_sheets += sheets
                     n_files += 1
+                self.price_map = new_map
                 modes = {rowvars[f].get() for f in cells}
                 v_all.set(modes.pop() if len(modes) == 1 else -1)
                 if price is None:
+                    self.price_map = {}
                     lb_total.config(text="-")
                     lb_note.config(text="Enter a valid sheet price, e.g. 0.50")
                     lb_info.config(text="")
@@ -3356,6 +3610,165 @@ if tk is not None:
             ttk.Button(bt, text="Close", command=close).pack()
             poll()
             e_price.focus_set()
+
+        # ---------- الطباعة الذكية: يقرا نوع الملفات ويظبط الإعدادات لوحده
+        def _file_kind(self, path):
+            """'slides' لو الصفحات نسبة بوربوينت (4:3 أو 16:9)، و'doc' غير كده."""
+            try:
+                d = open_doc(path)
+            except Exception:
+                return "doc"
+            try:
+                n = d.page_count
+                if not n:
+                    return "doc"
+                idx = list(range(n)) if n <= 6 else sorted({round(i * (n - 1) / 5) for i in range(6)})
+                votes = collections.Counter()
+                for i in idx:
+                    r = d[i].rect
+                    w, h = float(r.width), float(r.height)
+                    if not w or not h:
+                        continue
+                    a = max(w, h) / min(w, h)
+                    if abs(a - 4 / 3.0) <= 0.02 or abs(a - 16 / 9.0) <= 0.03:
+                        votes["slides"] += 1
+                    else:
+                        votes["doc"] += 1
+                return "slides" if votes["slides"] > votes["doc"] else "doc"
+            except Exception:
+                return "doc"
+            finally:
+                try:
+                    d.close()
+                except Exception:
+                    pass
+
+        def _slide_dialog(self, head, lang0=None):
+            """نافذة السلايدات: ٢ ولا ٤، وعربي ولا إنجليزي. ترجع {"n": "2"|"4", "lang": "ar"|"en"} أو None."""
+            P = self.pal
+            win = tk.Toplevel(self)
+            win.title("Smart print  (طباعة ذكية)")
+            win.transient(self)
+            win.configure(bg=P["BG"])
+            win.resizable(False, False)
+            res = {"cfg": None}
+            old = self._slide_cfg or {}
+            frm = ttk.Frame(win)
+            frm.pack(fill="both", expand=True, padx=14, pady=12)
+            ttk.Label(frm, text=head, font=self.f_bold).pack(anchor="w")
+            g = ttk.LabelFrame(frm, text="السلايدات")
+            g.pack(fill="x", pady=(10, 0))
+            v_n = tk.StringVar(value=str(old.get("n", "4")))
+            v_lang = tk.StringVar(value=old.get("lang") or lang0 or "ar")
+            row = ttk.Frame(g)
+            row.pack(anchor="w", pady=(4, 2))
+            ttk.Label(row, text="كام سلايد في الصفحة:").pack(side="left")
+            ttk.Radiobutton(row, text="2", variable=v_n, value="2").pack(side="left", padx=(10, 4))
+            ttk.Radiobutton(row, text="4", variable=v_n, value="4").pack(side="left", padx=4)
+            row2 = ttk.Frame(g)
+            row2.pack(anchor="w", pady=(2, 6))
+            ttk.Label(row2, text="الترتيب:").pack(side="left")
+            ttk.Radiobutton(row2, text="عربي (يبدأ من اليمين)", variable=v_lang,
+                            value="ar").pack(side="left", padx=(10, 4))
+            ttk.Radiobutton(row2, text="English (starts left)", variable=v_lang,
+                            value="en").pack(side="left", padx=4)
+            ttk.Label(frm, text="الترتيب بيتحدد لكل ملف لوحده من كلامه، والاختيار ده للحالة اللي مفيش فيها كلام. "
+                                "وبعد ما تدوس OK هيكمل لوحده، مش هيسألك تاني.",
+                      wraplength=430, justify="left").pack(anchor="w", pady=(8, 0))
+
+            def ok():
+                res["cfg"] = {"n": v_n.get(), "lang": v_lang.get()}
+                win.destroy()
+
+            btns = ttk.Frame(frm)
+            btns.pack(anchor="e", pady=(12, 0))
+            ttk.Button(btns, text="OK", command=ok).pack(side="right")
+            ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="right", padx=(0, 6))
+            win.bind("<Return>", lambda e: ok())
+            win.bind("<Escape>", lambda e: win.destroy())
+            try:
+                win.grab_set()
+            except tk.TclError:
+                pass
+            self.wait_window(win)
+            return res["cfg"]
+
+        def _apply_smart_panel(self, cfg):
+            """يظبط لوحة الإعدادات على الحالة المختارة (للعرض)، والطباعة بتقرر لكل ملف لوحده."""
+            v = self.v
+            cfg = cfg or {}
+            n = str(cfg.get("n", "4"))
+            v["handling"].set("multi")
+            v["multi_n"].set(n)
+            if n == "2":
+                v["multi_order"].set("Horizontal")
+                v["flip"].set("long")
+                v["orient"].set("Portrait")
+            else:
+                v["multi_order"].set("Horizontal Reversed" if cfg.get("lang", "ar") == "ar" else "Horizontal")
+                v["flip"].set("short")
+                v["orient"].set("Landscape")
+            v["multi_border"].set(True)
+            v["multi_gap"].set("0")
+            v["scale_mode"].set("fit")
+            v["duplex"].set(True)
+            v["autorotate"].set(True)
+            v["autocenter"].set(True)
+            v["paper_by_pdf"].set(False)
+            v["range"].set("all")
+            v["subset"].set("All pages in range")
+            v["reverse"].set(False)
+            v["smart"].set(True)
+            try:
+                self._show_handling()
+            except Exception:
+                pass
+
+        def _first_slide_lang(self, files):
+            for f in files:
+                try:
+                    if self._file_kind(f) != "slides":
+                        continue
+                    return _doc_lang(open_doc(f))
+                except Exception:
+                    continue
+            return None
+
+        def _scan_kinds(self, files):
+            self.config(cursor="watch")
+            self.update_idletasks()
+            try:
+                kinds = {f: self._file_kind(f) for f in files}
+            finally:
+                self.config(cursor="")
+            n_slides = sum(1 for k in kinds.values() if k == "slides")
+            return n_slides, len(kinds) - n_slides
+
+        def open_smart(self):
+            """يظبط الطباعة الذكية من غير ما يطبع."""
+            if not self.files:
+                messagebox.showinfo("Smart print", "Add the files first.")
+                return
+            n_slides, n_docs = self._scan_kinds(self.files)
+            head = "%d ملف:  %d سلايد  و  %d مستند" % (len(self.files), n_slides, n_docs)
+            if n_slides:
+                cfg = self._slide_dialog(head, self._first_slide_lang(self.files))
+                if cfg is None:
+                    return
+                self._slide_cfg = cfg
+                self._apply_smart_panel(cfg)
+                msg = ("Smart print: %s سلايد في الصفحة، والترتيب بيتحدد من لغة كل ملف."
+                       % cfg["n"])
+            else:
+                self.v["smart"].set(True)
+                msg = "Smart print: مفيش سلايدات، كل الملفات هتطبع طول ووش وضهر."
+            self.save_now()
+            try:
+                self.log.insert("end", msg + "   دوس Print.\n")
+                self.log.yview_moveto(1)
+            except Exception:
+                pass
+            self._toast("Smart print", msg + "  دوس Print.")
 
         # ---------- دمج ملفات في PDF واحد (مرتبة بالرقم: 1 ثم 2 ثم 3 ...)
         def open_merge(self):
@@ -3929,6 +4342,18 @@ if tk is not None:
             if S["range"] in ("view", "page"):
                 sf = self.selected_file()
                 files = [sf] if sf else []
+            if S.get("smart") and not self._slide_cfg and files:
+                n_slides, n_docs = self._scan_kinds(files)
+                if n_slides:
+                    cfg = self._slide_dialog("%d ملف:  %d سلايد  و  %d مستند" % (len(files), n_slides, n_docs),
+                                             self._first_slide_lang(files))
+                    if cfg:
+                        self._slide_cfg = cfg
+                        self._apply_smart_panel(cfg)
+                        self.save_now()
+                        S = self.settings()
+                    else:
+                        S = dict(S, smart=False)
             for f in files:      # أي PDF مقفول بكلمة سر: نطلبها قبل ما الطباعة تبدأ
                 if os.path.splitext(f)[1].lower() in OFFICE or not (f in self.locked or not self.pages.get(f)):
                     continue
