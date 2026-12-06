@@ -1388,6 +1388,12 @@ class PasswordNeeded(Exception):
 
 
 _PW_LOCK = threading.Lock()
+_PRN_LOCKS = {}
+
+
+def _printer_lock(name):
+    with _PW_LOCK:
+        return _PRN_LOCKS.setdefault(name, threading.Lock())
 _PW_BY_FILE, _PW_KNOWN = {}, []
 
 
@@ -1946,6 +1952,87 @@ def resource_path(name):
     return os.path.join(base, name)
 
 
+_BUILTIN_SIZES = {
+    "A3  (297 x 420 mm)": (297, 420), "A4  (210 x 297 mm)": (210, 297), "A5  (148 x 210 mm)": (148, 210),
+    "A6  (105 x 148 mm)": (105, 148), "B5  (176 x 250 mm)": (176, 250), "Letter  (216 x 279 mm)": (215.9, 279.4),
+    "Legal  (216 x 356 mm)": (215.9, 355.6),
+}
+
+
+def _sizes_path():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "BatchPrinter", "page_sizes.json")
+
+
+def _load_custom_sizes():
+    try:
+        with open(_sizes_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return {str(k): (float(v[0]), float(v[1])) for k, v in d.items()}
+    except Exception:
+        return {}
+
+
+def _save_custom_sizes(d):
+    try:
+        os.makedirs(os.path.dirname(_sizes_path()), exist_ok=True)
+        with open(_sizes_path(), "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def resize_pdf(src_path, dest, wh_mm):
+    """كل صفحة تتحط في صفحة جديدة بالمقاس المطلوب (نفس الاتجاه، من غير قص ولا تشويه، متوسطة)."""
+    ext = os.path.splitext(src_path)[1].lower()
+    if ext in (".png", ".jpg", ".jpeg"):
+        im = fitz.open(src_path)
+        src = fitz.open("pdf", im.convert_to_pdf())
+        im.close()
+    else:
+        src = open_doc(src_path)
+    out = fitz.open()
+    try:
+        for i in range(src.page_count):
+            r = src[i].rect
+            w, h = wh_mm[0] * 72 / 25.4, wh_mm[1] * 72 / 25.4
+            if r.width > r.height:
+                w, h = h, w
+            np_ = out.new_page(width=w, height=h)
+            np_.show_pdf_page(np_.rect, src, i, keep_proportion=True)
+        out.save(dest, garbage=3, deflate=True)
+    finally:
+        out.close()
+        src.close()
+
+
+def add_space_pdf(src_path, dest, pts, which="all"):
+    """يزوّد مساحة بيضا حوالين الصفحات (الورقة بتكبر، والمحتوى زي ما هو). which: all / odd / even (برقم الصفحة)."""
+    ext = os.path.splitext(src_path)[1].lower()
+    if ext in (".png", ".jpg", ".jpeg"):
+        im = fitz.open(src_path)
+        src = fitz.open("pdf", im.convert_to_pdf())
+        im.close()
+    else:
+        src = open_doc(src_path)
+    out = fitz.open()
+    try:
+        for i in range(src.page_count):
+            n = i + 1
+            hit = which == "all" or (which == "odd" and n % 2 == 1) or (which == "even" and n % 2 == 0)
+            if not hit:
+                out.insert_pdf(src, from_page=i, to_page=i)
+                continue
+            r = src[i].rect
+            L, R, T, B = pts["left"], pts["right"], pts["top"], pts["bottom"]
+            np_ = out.new_page(width=r.width + L + R, height=r.height + T + B)
+            np_.show_pdf_page(fitz.Rect(L, T, L + r.width, T + r.height), src, i)
+        out.save(dest, garbage=3, deflate=True)
+    finally:
+        out.close()
+        src.close()
+
+
 def settings_path():
     base = os.environ.get("APPDATA") or os.path.expanduser("~")
     return os.path.join(base, "BatchPrinter", "settings.json")
@@ -2255,7 +2342,7 @@ if tk is not None:
     class App(BaseTk):
         def __init__(self):
             super().__init__()
-            self.title("Print   -   v13")
+            self.title("Print   -   v20")
             self._set_app_icon()
             self.cfg = load_settings()
             self.theme = self.cfg.get("theme") if self.cfg.get("theme") in THEMES else "White"
@@ -3029,15 +3116,17 @@ if tk is not None:
             smb.pack(side="left", padx=(6, 0))
             self._tip(smb, "Smart print - شغّلها وإطفيها من هنا. وهي شغالة: السلايدات ٢ أو ٤ في الصفحة، "
                            "والمستندات طول ووش وضهر، والكل بيطبع من دوسة Print واحدة")
+            szb = ttk.Button(tbar, text="Page sizes", width=10, command=self.open_sizes)
+            szb.pack(side="left", padx=(6, 0))
+            self._tip(szb, "غيّر مقاس صفحات الملفات لمقاس تختاره (أو تضيف مقاس جديد) واحفظها كملفات جديدة")
+            crb = ttk.Button(tbar, text="Crop", width=7, command=self.open_margins)
+            crb.pack(side="left", padx=(6, 0))
+            self._tip(crb, "زوّد مساحة فاضية حوالين الصفحات: فوق / تحت / شمال / يمين، لكل الصفحات أو الفردية أو الزوجية")
             mb = ttk.Button(tbar, text="Merge", width=8, command=self.open_merge)
             mb.pack(side="left", padx=(6, 0))
             pb_ = ttk.Button(tbar, text="Price", width=7, command=self.open_price)
             pb_.pack(side="left", padx=(6, 0))
             self._tip(pb_, "Price calculator: sheet price x pages (single / double sides / 2 slides / 4 slides)")
-            sb_ = ttk.Button(tbar, text="Smart print", width=11, command=self.open_smart)
-            sb_.pack(side="left", padx=(6, 0))
-            self._tip(sb_, "Smart print: reads the files and sets duplex + paper by itself. "
-                           "PowerPoint slides ask 2 or 4 per page, Arabic or English order. You still press Print.")
             self._tip(mb, "Merge PDF / Word / Excel / PowerPoint / photos into ONE PDF, ordered by file number (1, 2, 3 ...)")
             lbf = ttk.Frame(fl)
             lbf.grid(row=1, column=0, columnspan=4, sticky="nsew", padx=4, pady=4)
@@ -3167,14 +3256,18 @@ if tk is not None:
             for t in self.tiles.values():
                 t["f"].destroy()
             self.tiles = {}
-            isz = max(14, int(16 * SIZES[self.size_name] / 9.0))
+            isz = max(22, int(26 * SIZES[self.size_name] / 9.0))
+            import tkinter.font as _tkf
+            tfont = _tkf.nametofont("TkDefaultFont").copy()
+            tfont.configure(size=abs(int(tfont.cget("size") or 9)) + 3, weight="bold")
+            self._tile_font = tfont
             for name in self.printers:
                 f = tk.Frame(self.tile_area, bg=P["TILE"], cursor="hand2", highlightthickness=1,
                              highlightbackground=P["TILEBORDER"], highlightcolor=P["TILEBORDER"])
                 cv = tk.Canvas(f, width=isz, height=int(isz * 0.75), bg=P["TILE"], highlightthickness=0)
-                cv.pack(side="left", padx=(6, 3), pady=3)
-                lb = tk.Label(f, text="", bg=P["TILE"], fg=P["FG"], padx=0, pady=2)
-                lb.pack(side="left", padx=(0, 8))
+                cv.pack(side="left", padx=(10, 5), pady=7)
+                lb = tk.Label(f, text="", bg=P["TILE"], fg=P["FG"], padx=0, pady=6, font=tfont)
+                lb.pack(side="left", padx=(0, 14))
                 self.tiles[name] = dict(f=f, cv=cv, lb=lb, status="")
                 lb.config(text=self._tile_text(name))
                 for w in (f, cv, lb):
@@ -3208,6 +3301,18 @@ if tk is not None:
                 self.tiles[n]["status"] = text
                 self.tiles[n]["lb"].config(text=self._tile_text(n))
                 self.relayout_tiles()
+                if text:
+                    self.after(4000, lambda n=n, text=text: self._expire_status(n, text))
+
+        def _expire_status(self, n, text):
+            """النص اللي جنب اسم المكنة يختفي لوحده بعد ثواني، ولو لسه في طباعة شغالة يستنى لحد ما تخلص."""
+            t = self.tiles.get(n)
+            if not t or t.get("status") != text:
+                return
+            if getattr(self, "_jobs", 0):
+                self.after(2000, lambda: self._expire_status(n, text))
+                return
+            self.set_tile_status(n, "")
 
         # ---------- إعادة تسمية الزراير والخانات (كليك يمين)
         def _setup_renaming(self):
@@ -3381,6 +3486,8 @@ if tk is not None:
             self.sel = set()
             for n in self.tiles:
                 self.paint_tile(n)
+                if self.tiles[n].get("status"):
+                    self.set_tile_status(n, "")
 
         def relayout_tiles(self, force=False):
             """يرصّ أزرار الطابعات جنب بعض وينزل لسطر جديد لما العرض يخلص."""
@@ -3401,7 +3508,7 @@ if tk is not None:
                 if key == getattr(self, "_tw", None) and not force:
                     return
                 self._tw = key
-                gap, x, y, rowh = 6, 0, 0, 0
+                gap, x, y, rowh = 10, 0, 0, 0
                 for n, (w, h) in zip(names, sizes):
                     if x and x + w > W:
                         x, y, rowh = 0, y + rowh + gap, 0
@@ -4088,10 +4195,19 @@ if tk is not None:
             for i in reversed(self.lb_files.curselection()):
                 del self.files[i]
             self._refresh_files()
+            if not self.files:
+                self._reset_slide_cfg()
 
         def clear(self):
             self.files = []
+            self._reset_slide_cfg()
             self._refresh_files()
+
+        def _reset_slide_cfg(self):
+            """مسح الملفات = دفعة جديدة، فالاختيار القديم يتمسح ويسأل تاني."""
+            if self._slide_cfg is not None:
+                self._slide_cfg = None
+                self.save_now()
 
         # ---------- عدد صفحات كل ملف + الإجمالي
         def _row_text(self, f):
@@ -4328,7 +4444,7 @@ if tk is not None:
 
         # ---------- الطباعة
         def on_print(self):
-            if self.running:
+            if getattr(self, "_sending", False):
                 return
             if not (fitz and HAS_WIN):
                 messagebox.showwarning("Print", "pymupdf / pywin32 not installed")
@@ -4374,19 +4490,353 @@ if tk is not None:
             if not printers:
                 messagebox.showwarning("Print", "Choose a printer")
                 return
-            self.log.delete(0, "end")
-            for n in list(self.tiles):
-                self.set_tile_status(n, "")
-            self.report.reset(printers)
+            if not getattr(self, "_jobs", 0):
+                self.log.delete(0, "end")
+                for n in list(self.tiles):
+                    self.set_tile_status(n, "")
+                self.report.reset(printers)
+                self._stops = []
             self.nb.select(self.report)
-            self.stop, self.running = threading.Event(), True
-            self.btn_print.config(state="disabled")
+            stop = threading.Event()
+            self.stop = stop
+            self._stops = [e for e in getattr(self, "_stops", []) if not e.is_set()] + [stop]
+            self._jobs = getattr(self, "_jobs", 0) + 1
+            self.running = True
             cur = min(self.cur, max(1, len(self.sizes))) - 1
-            threading.Thread(target=self._run, args=(S, files, printers, cur, self.stop), daemon=True).start()
+            self.log.insert("end", "Batch sent: %d file(s) -> %s" % (len(files), ", ".join(printers)))
+            threading.Thread(target=self._run, args=(dict(S), list(files), list(printers), cur, stop), daemon=True).start()
+            # القفل ٥ ثواني بس، وبعدها النافذة تتفضى لدفعة جديدة
+            self._sending = True
+            self.btn_print.config(state="disabled", text="جاري الإرسال")
+            self.after(5000, self._after_send)
+
+        def _after_send(self):
+            self._sending = False
+            self.files = []
+            self._reset_slide_cfg()
+            self._refresh_files()
+            self.btn_print.config(state="normal", text="OK  (Print)")
+
+        # ---------- Crop: إضافة مساحة حوالين الصفحات
+        def open_margins(self):
+            P = self.pal
+            win = tk.Toplevel(self)
+            win.title("Crop  -  add space around pages")
+            win.configure(bg=P["BG"])
+            win.transient(self)
+            win.geometry("560x480")
+            win.columnconfigure(0, weight=1)
+            win.rowconfigure(0, weight=1)
+            paths = []
+            lb = tk.Listbox(win, exportselection=False, selectmode="extended")
+            lb.grid(row=0, column=0, sticky="nsew", padx=10, pady=(10, 4))
+            hint = ttk.Label(win, text="اسحب الملفات هنا، أو دوس Add files")
+            hint.grid(row=1, column=0, sticky="w", padx=12)
+
+            def add(fs):
+                for f in fs:
+                    if os.path.isdir(f):
+                        sub = [os.path.join(f, n) for n in sorted(os.listdir(f), key=str.casefold)]
+                        add([x for x in sub if os.path.isfile(x)])
+                    elif f not in paths and (os.path.splitext(f)[1].lower() in (".pdf", ".png", ".jpg", ".jpeg") or os.path.splitext(f)[1].lower() in OFFICE):
+                        paths.append(f)
+                        lb.insert("end", os.path.basename(f))
+
+            def add_files():
+                add(filedialog.askopenfilenames(parent=win, filetypes=[("Supported files", "*.pdf *.png *.jpg *.jpeg *.doc *.docx *.xls *.xlsx *.ppt *.pptx")]))
+
+            def remove():
+                for i in reversed(lb.curselection()):
+                    lb.delete(i)
+                    del paths[i]
+            bt = ttk.Frame(win)
+            bt.grid(row=2, column=0, sticky="w", padx=10, pady=4)
+            ttk.Button(bt, text="Add files...", command=add_files).pack(side="left", padx=2)
+            ttk.Button(bt, text="From main list", command=lambda: add(self.files)).pack(side="left", padx=2)
+            ttk.Button(bt, text="Remove", command=remove).pack(side="left", padx=2)
+            op = ttk.LabelFrame(win, text="Add space on")
+            op.grid(row=3, column=0, sticky="ew", padx=10, pady=4)
+            sides = {k: tk.BooleanVar(value=False) for k in ("top", "bottom", "left", "right")}
+            pad = ttk.Frame(op)
+            pad.pack(side="left", padx=10, pady=6)
+            for text, key, r, c in (("Top", "top", 0, 1), ("Left", "left", 1, 0), ("Right", "right", 1, 2), ("Bottom", "bottom", 2, 1)):
+                ttk.Checkbutton(pad, text=text, variable=sides[key], style="Seg.Toolbutton", width=8).grid(row=r, column=c, padx=2, pady=2)
+            side_r = ttk.Frame(op)
+            side_r.pack(side="left", padx=20)
+            v_amt = tk.StringVar(value="1")
+            v_unit = tk.StringVar(value="cm")
+            ar = ttk.Frame(side_r)
+            ar.pack(anchor="w", pady=2)
+            ttk.Label(ar, text="Amount:").pack(side="left")
+            ttk.Entry(ar, textvariable=v_amt, width=6).pack(side="left", padx=4)
+            ttk.Combobox(ar, textvariable=v_unit, values=["cm", "mm"], state="readonly", width=4).pack(side="left")
+            v_pages = tk.StringVar(value="all")
+            for text, val in (("All pages", "all"), ("Odd pages only", "odd"), ("Even pages only", "even")):
+                ttk.Radiobutton(side_r, text=text, variable=v_pages, value=val).pack(anchor="w")
+            st = ttk.Label(win, text="")
+            st.grid(row=4, column=0, sticky="w", padx=12)
+            q = queue.Queue()
+
+            def poll():
+                try:
+                    while True:
+                        m = q.get_nowait()
+                        st.config(text=m[1])
+                        if m[0] == "done":
+                            go_btn.config(state="normal")
+                            messagebox.showinfo("Crop", m[1], parent=win)
+                except queue.Empty:
+                    pass
+                if win.winfo_exists():
+                    win.after(200, poll)
+
+            def go():
+                if not paths:
+                    messagebox.showinfo("Crop", "Add files first", parent=win)
+                    return
+                chosen = [k for k, v in sides.items() if v.get()]
+                if not chosen:
+                    messagebox.showinfo("Crop", "Choose at least one side (Top / Bottom / Left / Right)", parent=win)
+                    return
+                try:
+                    amt = float(v_amt.get().replace(",", "."))
+                    if amt <= 0:
+                        raise ValueError
+                except ValueError:
+                    messagebox.showinfo("Crop", "Enter the amount as a number, like 1 or 2.5", parent=win)
+                    return
+                mm = amt * (10.0 if v_unit.get() == "cm" else 1.0)
+                pts = {k: (mm * 72 / 25.4 if k in chosen else 0.0) for k in sides}
+                which = v_pages.get()
+                if len(paths) == 1:
+                    base = os.path.splitext(os.path.basename(paths[0]))[0]
+                    d = filedialog.asksaveasfilename(parent=win, defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
+                                                     initialfile="%s_space.pdf" % base,
+                                                     initialdir=os.path.dirname(paths[0]), title="Save as")
+                    if not d:
+                        return
+                    outs = [(paths[0], d)]
+                else:
+                    folder = filedialog.askdirectory(parent=win, title="Choose where to save the new files",
+                                                     initialdir=os.path.dirname(paths[0]))
+                    if not folder:
+                        return
+                    outs, used = [], set()
+                    for f in paths:
+                        base = os.path.splitext(os.path.basename(f))[0]
+                        d = os.path.join(folder, "%s_space.pdf" % base)
+                        k = 2
+                        while d in used or os.path.exists(d):
+                            d = os.path.join(folder, "%s_space_%d.pdf" % (base, k))
+                            k += 1
+                        used.add(d)
+                        outs.append((f, d))
+                go_btn.config(state="disabled")
+                st.config(text="Working...")
+
+                def work():
+                    com = False
+                    done, fails = [], []
+                    try:
+                        for f, d in outs:
+                            q.put(("msg", "Working: " + os.path.basename(f)))
+                            try:
+                                ext = os.path.splitext(f)[1].lower()
+                                src_path = f
+                                if ext in OFFICE:
+                                    if not HAS_COM:
+                                        raise RuntimeError("Office conversion needs pywin32 (COM)")
+                                    src_path = self._cached_office(f)
+                                    if src_path is None:
+                                        if not com:
+                                            pythoncom.CoInitialize()
+                                            com = True
+                                        src_path = self._office_pdf(f)
+                                add_space_pdf(src_path, d, pts, which)
+                                done.append(d)
+                            except Exception as e:
+                                fails.append("%s: %s" % (os.path.basename(f), e))
+                    finally:
+                        if com:
+                            try:
+                                pythoncom.CoUninitialize()
+                            except Exception:
+                                pass
+                    q.put(("done", "Saved %d file(s)." % len(done) + ("  Failed: " + "; ".join(fails) if fails else "")))
+                threading.Thread(target=work, daemon=True).start()
+            go_btn = ttk.Button(win, text="Add space and save...", style="Go.TButton", command=go)
+            go_btn.grid(row=5, column=0, sticky="e", padx=10, pady=(4, 10))
+
+            def on_drop(event):
+                add(list(self.tk.splitlist(event.data)))
+                return event.action
+            if HAS_DND:
+                for w in (win, lb):
+                    try:
+                        w.drop_target_register(DND_FILES)
+                        w.dnd_bind("<<Drop>>", on_drop)
+                    except Exception:
+                        pass
+            add(self.files)
+            win.after(200, poll)
+
+        # ---------- Page sizes: تغيير مقاس الصفحات وحفظ ملف جديد
+        def open_sizes(self):
+            P = self.pal
+            win = tk.Toplevel(self)
+            win.title("Page sizes")
+            win.configure(bg=P["BG"])
+            win.transient(self)
+            win.geometry("560x430")
+            win.columnconfigure(0, weight=1)
+            win.rowconfigure(1, weight=1)
+            paths = []
+            sizes = dict(_BUILTIN_SIZES)
+            sizes.update(_load_custom_sizes())
+            v_size = tk.StringVar(value="A4  (210 x 297 mm)")
+            top = ttk.Frame(win)
+            top.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 4))
+            ttk.Label(top, text="Page size:").pack(side="left")
+            cb = ttk.Combobox(top, textvariable=v_size, state="readonly", width=26)
+            cb.pack(side="left", padx=6)
+
+            def fill():
+                cb["values"] = ["%s" % k for k in sizes]
+            fill()
+
+            def add_size():
+                name = simpledialog.askstring("New size", "Name:", parent=win)
+                if not name or not name.strip():
+                    return
+                w = simpledialog.askfloat("New size", "Width (mm):", parent=win, minvalue=20, maxvalue=2000)
+                h = simpledialog.askfloat("New size", "Height (mm):", parent=win, minvalue=20, maxvalue=2000)
+                if not w or not h:
+                    return
+                label = "%s  (%g x %g mm)" % (name.strip(), w, h)
+                sizes[label] = (w, h)
+                custom = _load_custom_sizes()
+                custom[label] = (w, h)
+                _save_custom_sizes(custom)
+                fill()
+                v_size.set(label)
+            ttk.Button(top, text="Add size...", command=add_size).pack(side="left", padx=4)
+            lb = tk.Listbox(win, exportselection=False, selectmode="extended")
+            lb.grid(row=1, column=0, sticky="nsew", padx=10, pady=4)
+            st = ttk.Label(win, text="")
+            st.grid(row=2, column=0, sticky="w", padx=12)
+
+            def add_files():
+                fs = filedialog.askopenfilenames(parent=win, filetypes=[("Supported files", "*.pdf *.png *.jpg *.jpeg *.doc *.docx *.xls *.xlsx *.ppt *.pptx")])
+                for f in fs:
+                    if f not in paths:
+                        paths.append(f)
+                        lb.insert("end", os.path.basename(f))
+
+            def from_main():
+                for f in self.files:
+                    if f not in paths:
+                        paths.append(f)
+                        lb.insert("end", os.path.basename(f))
+
+            def remove():
+                for i in reversed(lb.curselection()):
+                    lb.delete(i)
+                    del paths[i]
+            bt = ttk.Frame(win)
+            bt.grid(row=3, column=0, sticky="ew", padx=10, pady=(4, 10))
+            ttk.Button(bt, text="Add files...", command=add_files).pack(side="left", padx=2)
+            ttk.Button(bt, text="From main list", command=from_main).pack(side="left", padx=2)
+            ttk.Button(bt, text="Remove", command=remove).pack(side="left", padx=2)
+            q = queue.Queue()
+
+            def poll():
+                try:
+                    while True:
+                        m = q.get_nowait()
+                        if m[0] == "msg":
+                            st.config(text=m[1])
+                        else:
+                            go_btn.config(state="normal")
+                            st.config(text=m[1])
+                            if m[2]:
+                                messagebox.showinfo("Page sizes", m[1], parent=win)
+                except queue.Empty:
+                    pass
+                if win.winfo_exists():
+                    win.after(200, poll)
+
+            def go():
+                if not paths:
+                    messagebox.showinfo("Page sizes", "Add files first", parent=win)
+                    return
+                wh = sizes[v_size.get()]
+                tag = re.sub(r"[^A-Za-z0-9._-]+", "_", v_size.get().split("(")[0].strip()) or "size"
+                outs = []
+                if len(paths) == 1:
+                    base = os.path.splitext(os.path.basename(paths[0]))[0]
+                    d = filedialog.asksaveasfilename(parent=win, defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
+                                                     initialfile="%s_%s.pdf" % (base, tag),
+                                                     initialdir=os.path.dirname(paths[0]), title="Save as")
+                    if not d:
+                        return
+                    outs = [(paths[0], d)]
+                else:
+                    folder = filedialog.askdirectory(parent=win, title="Choose where to save the new files",
+                                                     initialdir=os.path.dirname(paths[0]))
+                    if not folder:
+                        return
+                    used = set()
+                    for f in paths:
+                        base = os.path.splitext(os.path.basename(f))[0]
+                        d = os.path.join(folder, "%s_%s.pdf" % (base, tag))
+                        k = 2
+                        while d in used or os.path.exists(d):
+                            d = os.path.join(folder, "%s_%s_%d.pdf" % (base, tag, k))
+                            k += 1
+                        used.add(d)
+                        outs.append((f, d))
+                go_btn.config(state="disabled")
+                st.config(text="Working...")
+
+                def work():
+                    com = False
+                    done, fails = [], []
+                    try:
+                        for f, d in outs:
+                            q.put(("msg", "Working: " + os.path.basename(f)))
+                            try:
+                                ext = os.path.splitext(f)[1].lower()
+                                src_path = f
+                                if ext in OFFICE:
+                                    if not HAS_COM:
+                                        raise RuntimeError("Office conversion needs pywin32 (COM)")
+                                    src_path = self._cached_office(f)
+                                    if src_path is None:
+                                        if not com:
+                                            pythoncom.CoInitialize()
+                                            com = True
+                                        src_path = self._office_pdf(f)
+                                resize_pdf(src_path, d, wh)
+                                done.append(d)
+                            except Exception as e:
+                                fails.append("%s: %s" % (os.path.basename(f), e))
+                    finally:
+                        if com:
+                            try:
+                                pythoncom.CoUninitialize()
+                            except Exception:
+                                pass
+                    msg = "Saved %d file(s)." % len(done) + ("  Failed: " + "; ".join(fails) if fails else "")
+                    q.put(("done", msg, True))
+                threading.Thread(target=work, daemon=True).start()
+            go_btn = ttk.Button(bt, text="Resize and save...", style="Go.TButton", command=go)
+            go_btn.pack(side="right", padx=2)
+            win.after(200, poll)
 
         def on_stop(self):
-            if self.running and self.stop:
-                self.stop.set()
+            if self.running:
+                for e in getattr(self, "_stops", []):
+                    e.set()
                 self.log.insert("end", "Stopping after the current file...")
 
         def _run(self, S, files, printers, cur, stop):
@@ -4416,7 +4866,14 @@ if tk is not None:
                     else:
                         items.append((f, name))
                 if items and not stop.is_set():
-                    Runner(S, items, printers, cur, stop, self.q.put, self.dm_store).run()
+                    locks = [_printer_lock(p) for p in sorted(set(printers))]
+                    for lk in locks:
+                        lk.acquire()
+                    try:
+                        Runner(S, items, printers, cur, stop, self.q.put, self.dm_store).run()
+                    finally:
+                        for lk in reversed(locks):
+                            lk.release()
             except Exception as e:
                 self.q.put("ERROR: %r" % (e,))
             finally:
@@ -4555,10 +5012,11 @@ if tk is not None:
                             for ev in self.report.handle(m[1], m[2], m[3]):
                                 self._report_event(ev)
                         elif m[0] == "state":
-                            self.running = False
-                            self.btn_print.config(state="normal")
-                            for ev in self.report.finalize(bool(self.stop is not None and self.stop.is_set())):
-                                self._report_event(ev)
+                            self._jobs = max(0, getattr(self, "_jobs", 1) - 1)
+                            if self._jobs == 0:
+                                self.running = False
+                                for ev in self.report.finalize(bool(self.stop is not None and self.stop.is_set())):
+                                    self._report_event(ev)
                     else:
                         self.log.insert("end", m)
                         self.log.yview_moveto(1)
