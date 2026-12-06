@@ -4,6 +4,7 @@ Batch Print - نافذة طباعة PDF كاملة (مثل Foxit/Acrobat) + تو
 المتطلبات (للتشغيل من الكود): pip install pymupdf pywin32 pillow
 """
 import collections
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, InvalidOperation
 import inspect
 import io
 import json
@@ -1115,6 +1116,42 @@ def short_text(text, n):
     return text if len(text) <= n else text[:max(1, n - 1)] + "…"
 
 
+# طرق الطباعة للتسعير: (الاسم، عدد الصفحات على الورقة الواحدة)
+PRICE_MODES = (("Single side", 1), ("Double sides", 2), ("2 slides", 4), ("4 slides", 8))
+
+
+def parse_money(text):
+    """يقرا مبلغ مكتوب بأي شكل: 0.5 / 0,5 / ٠٫٥ (أرقام عربي). يرجّع Decimal أو None لو مش مفهوم."""
+    t = str(text or "").strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    t = t.replace("٫", ".").replace("٬", "").replace("،", ",").replace(" ", "")
+    t = t.replace(",", ".") if ("," in t and "." not in t) else t.replace(",", "")
+    if not re.fullmatch(r"\d+(\.\d+)?|\.\d+", t):
+        return None
+    try:
+        d = Decimal(t)
+    except InvalidOperation:
+        return None
+    return d if d <= 1000000 else None
+
+
+def calc_price(pages, per_sheet, price, copies=1, whole=False):
+    """عدد الأوراق والسعر بالقرش: الصفحات ÷ (صفحات الورقة الواحدة) × سعر الورقة × النسخ.
+    whole=True يقرّب عدد الأوراق لأعلى لورقة كاملة."""
+    sheets = Decimal(int(pages)) / Decimal(int(per_sheet))
+    if whole:
+        sheets = sheets.to_integral_value(rounding=ROUND_CEILING)
+    sheets *= int(copies)
+    return sheets, (sheets * price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def fmt_money(amount):
+    return "{:,.2f}".format(amount)
+
+
+def fmt_sheets(sheets):
+    return ("{:,.2f}".format(sheets)).rstrip("0").rstrip(".")
+
+
 class PasswordNeeded(Exception):
     """ملف PDF محمي بكلمة سر لازم تتدخل (أو الكلمة اللي اتدخلت غلط)."""
     def __init__(self, path):
@@ -2013,6 +2050,8 @@ if tk is not None:
             self._hover_tile = None
             self._toasts = []
             self.locked, self._pw_queue, self._pw_busy = set(), [], False
+            self.sheet_price = tk.StringVar(value=str(self.cfg.get("sheet_price", "0.50")))
+            self._price_win = None
             self.all_printers = []
             self.hidden = set(x for x in (self.cfg.get("hidden") or []) if isinstance(x, str))
             self.labels = {str(k): str(v) for k, v in (self.cfg.get("labels") or {}).items()} \
@@ -2282,6 +2321,7 @@ if tk is not None:
                 except Exception:
                     pass
             return {"vars": vars_, "ui_size": self.size_name, "theme": self.theme,
+                    "sheet_price": self.sheet_price.get(),
                     "sel": sorted(self.sel), "geometry": self.geometry(), "groups": self.groups, "hidden": sorted(self.hidden),
                     "labels": self.labels, "aliases": self.aliases}
 
@@ -2748,8 +2788,10 @@ if tk is not None:
             self._tip(nb, "Add page numbers (bottom center) to files that are not numbered yet")
             mb = ttk.Button(tbar, text="Merge", width=8, command=self.open_merge)
             mb.pack(side="left", padx=(6, 0))
+            pb_ = ttk.Button(tbar, text="Price", width=7, command=self.open_price)
+            pb_.pack(side="left", padx=(6, 0))
+            self._tip(pb_, "Price calculator: sheet price x pages (single / double sides / 2 slides / 4 slides)")
             self._tip(mb, "Merge PDF / Word / Excel / PowerPoint / photos into ONE PDF, ordered by file number (1, 2, 3 ...)")
-            ttk.Label(tbar, text="  numbers only unnumbered files").pack(side="left")
             lbf = ttk.Frame(fl)
             lbf.grid(row=1, column=0, columnspan=4, sticky="nsew", padx=4, pady=4)
             self.lb_files = tk.Listbox(lbf, height=3, exportselection=False)
@@ -3138,6 +3180,183 @@ if tk is not None:
             except Exception as e:
                 messagebox.showerror("Properties", str(e))
 
+        # ---------- حاسبة السعر (الصفحات ÷ صفحات الورقة × سعر الورقة، بالقرش)
+        def open_price(self):
+            try:
+                if self._price_win is not None and self._price_win.winfo_exists():
+                    self._price_win.lift()
+                    return
+            except tk.TclError:
+                pass
+            P = self.pal
+            win = self._price_win = tk.Toplevel(self)
+            win.title("Price calculator  (حساب السعر)")
+            win.transient(self)
+            win.configure(bg=P["BG"])
+            win.minsize(720, 420)
+            win.geometry("860x560")
+            win.columnconfigure(0, weight=1)
+            win.rowconfigure(2, weight=1)
+            try:
+                copies0 = max(1, int(self.v["copies"].get()))
+            except Exception:
+                copies0 = 1
+            v_copies, v_whole = tk.StringVar(value=str(copies0)), tk.BooleanVar(value=False)
+            v_all = tk.IntVar(value=1)                 # الوضع الافتراضي: وجهين (÷2)
+            rowvars, cells, sig, dmode = {}, {}, [None], [1]
+            big = tkfont.Font(font=self.f_bold)
+            big.configure(size=18)
+            COLS = (("File", 0), ("Pages", 1), ("", 2), ("", 3), ("", 4), ("", 5), ("Price (EGP)", 6))
+
+            # ---- فوق: سعر الورقة + النسخ
+            top = ttk.Frame(win)
+            top.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 6))
+            ttk.Label(top, text="Sheet price  (سعر الورقة):", font=self.f_bold).pack(side="left")
+            e_price = ttk.Entry(top, textvariable=self.sheet_price, width=9, justify="center")
+            e_price.pack(side="left", padx=6)
+            ttk.Label(top, text="EGP  (جنيه)      e.g. 0.50 = 50 piasters").pack(side="left")
+            ttk.Checkbutton(top, text="Round up to whole sheets", variable=v_whole,
+                            command=lambda: recalc()).pack(side="right")
+            e_cop = ttk.Entry(top, textvariable=v_copies, width=5, justify="center")
+            e_cop.pack(side="right", padx=(4, 16))
+            ttk.Label(top, text="Copies:").pack(side="right")
+
+            # ---- رأس الجدول: خانات بتختار الطريقة لكل الملفات مرة واحدة
+            hdr = ttk.Frame(win)
+            hdr.grid(row=1, column=0, sticky="ew", padx=12)
+            body = ttk.Frame(win)
+            body.grid(row=2, column=0, sticky="nsew", padx=12, pady=(2, 4))
+            body.rowconfigure(0, weight=1)
+            body.columnconfigure(0, weight=1)
+            cv = tk.Canvas(body, highlightthickness=0, bd=0, bg=P["BG"])
+            sbar = ttk.Scrollbar(body, orient="vertical", command=cv.yview)
+            cv.configure(yscrollcommand=sbar.set)
+            cv.grid(row=0, column=0, sticky="nsew")
+            sbar.grid(row=0, column=1, sticky="ns")
+            inner = ttk.Frame(cv)
+            wid = cv.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+            cv.bind("<Configure>", lambda e: cv.itemconfigure(wid, width=e.width))
+            for fr in (hdr, inner):
+                fr.columnconfigure(0, weight=1)
+                fr.columnconfigure(1, minsize=70)
+                for c in (2, 3, 4, 5):
+                    fr.columnconfigure(c, minsize=122)
+                fr.columnconfigure(6, minsize=100)
+            ttk.Label(hdr, text="File", font=self.f_bold).grid(row=0, column=0, sticky="w", padx=4)
+            ttk.Label(hdr, text="Pages", font=self.f_bold).grid(row=0, column=1)
+            ttk.Label(hdr, text="Price (EGP)", font=self.f_bold, anchor="e").grid(row=0, column=6, sticky="e", padx=4)
+
+            def apply_all():
+                dmode[0] = max(0, v_all.get())
+                for var in rowvars.values():
+                    var.set(dmode[0])
+                recalc()
+
+            for i, (nm, div) in enumerate(PRICE_MODES):
+                ttk.Radiobutton(hdr, text="%s  (\u00f7%d)" % (nm, div), variable=v_all, value=i,
+                                command=apply_all).grid(row=0, column=2 + i, sticky="w")
+            ttk.Separator(hdr, orient="horizontal").grid(row=1, column=0, columnspan=7, sticky="ew", pady=(4, 0))
+
+            # ---- تحت: الإجمالي
+            foot = ttk.Frame(win)
+            foot.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 12))
+            foot.columnconfigure(0, weight=1)
+            lb_info = ttk.Label(foot, text="")
+            lb_info.grid(row=0, column=0, sticky="w")
+            lb_note = ttk.Label(foot, text="")
+            lb_note.grid(row=1, column=0, sticky="w")
+            ttk.Label(foot, text="TOTAL  (الإجمالي)", font=self.f_bold).grid(row=0, column=1, sticky="e", padx=(0, 10))
+            lb_total = ttk.Label(foot, text="-", font=big, anchor="e")
+            lb_total.grid(row=0, column=2, rowspan=2, sticky="e")
+            ttk.Label(foot, text="EGP").grid(row=0, column=3, rowspan=2, sticky="sw", padx=(4, 0), pady=(0, 6))
+
+            def recalc(*_):
+                price = parse_money(self.sheet_price.get())
+                cps = parse_money(v_copies.get())
+                copies = int(cps) if (cps is not None and cps >= 1) else 1
+                whole = v_whole.get()
+                total, n_pages, n_sheets, n_files, pending = Decimal("0"), 0, Decimal("0"), 0, 0
+                for f, w in cells.items():
+                    pages = self.pages.get(f)
+                    if not pages or price is None:
+                        pending += 0 if pages == 0 else (1 if pages is None else 0)
+                        for r in w["radios"]:
+                            r.config(text="-")
+                        w["price"].config(text="-")
+                        continue
+                    for i, (nm, div) in enumerate(PRICE_MODES):
+                        w["radios"][i].config(text=fmt_money(calc_price(pages, div, price, copies, whole)[1]))
+                    sheets, amt = calc_price(pages, PRICE_MODES[rowvars[f].get()][1], price, copies, whole)
+                    w["price"].config(text=fmt_money(amt))
+                    total += amt
+                    n_pages += pages
+                    n_sheets += sheets
+                    n_files += 1
+                modes = {rowvars[f].get() for f in cells}
+                v_all.set(modes.pop() if len(modes) == 1 else -1)
+                if price is None:
+                    lb_total.config(text="-")
+                    lb_note.config(text="Enter a valid sheet price, e.g. 0.50")
+                    lb_info.config(text="")
+                    return
+                lb_total.config(text=fmt_money(total))
+                pounds, piasters = divmod(int(total * 100), 100)
+                lb_note.config(text="%d \u062c\u0646\u064a\u0647 \u0648 %d \u0642\u0631\u0634" % (pounds, piasters)
+                               + ("      (%d file%s still being counted)" % (pending, "" if pending == 1 else "s")
+                                  if pending else ""))
+                lb_info.config(text="Files: %d      Pages: %d      Sheets: %s%s" % (
+                    n_files, n_pages, fmt_sheets(n_sheets), "      Copies: %d" % copies if copies > 1 else ""))
+
+            def rebuild():
+                for ch in inner.winfo_children():
+                    ch.destroy()
+                cells.clear()
+                for r, f in enumerate(self.files):
+                    var = rowvars.setdefault(f, tk.IntVar(value=dmode[0]))
+                    w = {"radios": []}
+                    ttk.Label(inner, text=short_text(os.path.basename(f), 38), anchor="w").grid(
+                        row=r, column=0, sticky="ew", padx=4, pady=3)
+                    pg = self.pages.get(f)
+                    ttk.Label(inner, text="..." if pg is None else str(pg), anchor="center").grid(row=r, column=1)
+                    for i in range(len(PRICE_MODES)):
+                        rb = ttk.Radiobutton(inner, text="-", variable=var, value=i, command=recalc)
+                        rb.grid(row=r, column=2 + i, sticky="w")
+                        w["radios"].append(rb)
+                    w["price"] = ttk.Label(inner, text="-", font=self.f_bold, anchor="e")
+                    w["price"].grid(row=r, column=6, sticky="e", padx=4)
+                    cells[f] = w
+                if not self.files:
+                    ttk.Label(inner, text="No files yet - add the files to the main list and they appear here.",
+                              anchor="w").grid(row=0, column=0, columnspan=7, sticky="ew", padx=4, pady=12)
+                recalc()
+
+            def poll():
+                try:
+                    cur = (tuple(self.files), tuple(self.pages.get(f) for f in self.files))
+                    if cur != sig[0]:
+                        sig[0] = cur
+                        rebuild()
+                    if win.winfo_exists():
+                        win.after(600, poll)
+                except tk.TclError:
+                    pass
+
+            def close():
+                self.save_now()
+                self._price_win = None
+                win.destroy()
+
+            for e in (e_price, e_cop):
+                e.bind("<KeyRelease>", recalc)
+                e.bind("<FocusOut>", recalc)
+            win.protocol("WM_DELETE_WINDOW", close)
+            bt = ttk.Frame(win)
+            bt.grid(row=4, column=0, sticky="e", padx=12, pady=(0, 12))
+            ttk.Button(bt, text="Close", command=close).pack()
+            poll()
+            e_price.focus_set()
+
         # ---------- دمج ملفات في PDF واحد (مرتبة بالرقم: 1 ثم 2 ثم 3 ...)
         def open_merge(self):
             if fitz is None:
@@ -3185,6 +3404,10 @@ if tk is not None:
                 lb.delete(0, "end")
                 for i, pth in enumerate(entries):
                     lb.insert("end", row_text(i, pth))
+                if not entries:      # القايمة فاضية: تلميح السحب والإفلات
+                    lb.insert("end", "      Drag & drop files or folders here  (PDF, Word, Excel, PowerPoint, photos)"
+                              if HAS_DND else "      Click  Add files...  to choose the files to merge")
+                    lb.itemconfig(0, foreground=P["FG2"])
                 for i in select:
                     lb.selection_set(i)
                 total = sum(pages_of(x) or 0 for x in entries)
@@ -3223,11 +3446,12 @@ if tk is not None:
 
             def remove(_e=None):
                 for i in reversed(lb.curselection()):
-                    del entries[i]
+                    if i < len(entries):
+                        del entries[i]
                 refresh()
 
             def move(delta):
-                idx = list(lb.curselection())
+                idx = [i for i in lb.curselection() if i < len(entries)]
                 if not idx:
                     return
                 state["manual"] = True
@@ -3394,6 +3618,24 @@ if tk is not None:
                         win.after(120, poll)
                 except tk.TclError:
                     pass
+            def on_drop(event):
+                if state["busy"]:
+                    return event.action
+                paths = []
+                for item in self.tk.splitlist(event.data):
+                    if os.path.isdir(item):
+                        paths += [os.path.join(item, n) for n in sorted(os.listdir(item), key=str.casefold)]
+                    else:
+                        paths.append(item)
+                add(paths)
+                return event.action
+            if HAS_DND:        # سحب الملفات من الجهاز وإفلاتها على النافذة
+                for w in (win, body, lb, op):
+                    try:
+                        w.drop_target_register(DND_FILES)
+                        w.dnd_bind("<<Drop>>", on_drop)
+                    except Exception:
+                        pass
             add(sel0 or self.files)
             poll()
             win.focus_set()
