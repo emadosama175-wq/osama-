@@ -19,8 +19,44 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+
+def _fatal_report(tb):
+    """Shows the error in a message box and writes error_log.txt next to the program."""
+    try:
+        here = os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv and sys.argv[0] else os.getcwd()
+    except Exception:
+        here = os.getcwd()
+    for folder in (here, os.getcwd()):
+        try:
+            with open(os.path.join(folder, "error_log.txt"), "w", encoding="utf-8") as f:
+                f.write(tb)
+            break
+        except Exception:
+            pass
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, tb[-1200:], "Batch Print - error", 0x10)
+    except Exception:
+        pass
+
+
+try:
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+except Exception:
+    # محاولة تثبيت Pillow لوحدها قبل ما نقفل
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "pillow"],
+                       capture_output=True, timeout=180)
+    except Exception:
+        pass
+    try:
+        from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+    except Exception:
+        _fatal_report("Pillow is not installed and could not be installed automatically.\n\n"
+                      "Open cmd and run:\n    pip install pillow\n\n" + traceback.format_exc())
+        raise SystemExit(1)
 
 try:
     import pymupdf as fitz
@@ -1799,6 +1835,167 @@ _PW_LOCK = threading.Lock()
 _PRN_LOCKS = {}
 
 
+class Chip(tk.Canvas):
+    """زر صغير بحواف مدورة، بيشتغل زي Button أو Checkbutton عادي."""
+
+    def __init__(self, master, text="", command=None, variable=None, pal=None,
+                 font=("Segoe UI", 8, "bold"), padx=10, pady=4, radius=7, **kw):
+        import tkinter.font as _tkf
+        self._pal = pal or {}
+        self._text = text
+        self._command = command
+        self._var = variable
+        self._font = font
+        self._r = radius
+        self._hover = False
+        try:
+            f = _tkf.Font(font=font)
+            tw, lh = f.measure(text), f.metrics("linespace")
+        except Exception:
+            tw, lh = max(28, 7 * len(text)), 15
+        w = tw + 2 * padx
+        h = lh + 2 * pady
+        tk.Canvas.__init__(self, master, width=w, height=h, highlightthickness=0, bd=0,
+                           bg=self._pal.get("BG", "#222222"), **kw)
+        if self._var is not None:
+            try:
+                self._var.trace_add("write", lambda *a: self.draw())
+            except Exception:
+                try:
+                    self._var.trace("w", lambda *a: self.draw())
+                except Exception:
+                    pass
+        self.bind("<Enter>", self._enter, add="+")
+        self.bind("<Leave>", self._leave, add="+")
+        self.bind("<Configure>", lambda e: self.draw(), add="+")
+        # زرار عادي (مش toggle): الدوسة بتشغّل الأمر بتاعه
+        if self._var is None and self._command is not None:
+            self.bind("<ButtonRelease-1>", lambda e: (self.invoke(), "break")[1], add="+")
+        self.draw()
+
+    def _on(self):
+        if self._var is None:
+            return False
+        try:
+            return bool(self._var.get())
+        except Exception:
+            return False
+
+    def _enter(self, e=None):
+        self._hover = True
+        self.draw()
+
+    def _leave(self, e=None):
+        self._hover = False
+        self.draw()
+
+    def invoke(self):
+        if self._var is not None:
+            try:
+                self._var.set(not bool(self._var.get()))
+            except Exception:
+                pass
+            self.draw()
+            if self._command:
+                self._command()
+        elif self._command:
+            self._command()
+
+    def set_pal(self, pal):
+        self._pal = pal
+        self.draw()
+
+    def _round(self, x1, y1, x2, y2, r, **kw):
+        pts = (x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+               x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1)
+        return self.create_polygon(pts, smooth=True, **kw)
+
+    def draw(self):
+        P = self._pal
+        on = self._on()
+        if on:
+            bg, fg, edge = P.get("SEL", "#3a4a6b"), P.get("SELFG", "#ffffff"), P.get("SEL", "#3a4a6b")
+        elif self._hover:
+            bg, fg, edge = P.get("ACTIVE", "#333333"), P.get("FG", "#eeeeee"), P.get("TILEBORDER", "#555555")
+        else:
+            bg, fg, edge = P.get("TILE", "#2a2a2a"), P.get("FG", "#eeeeee"), P.get("TILEBORDER", "#555555")
+        try:
+            self.configure(bg=P.get("BG", "#222222"))
+        except Exception:
+            pass
+        self.delete("all")
+        try:
+            w = self.winfo_width() if self.winfo_ismapped() else 0
+            h = self.winfo_height() if self.winfo_ismapped() else 0
+        except Exception:
+            w = h = 0
+        if w <= 1:
+            w = int(self.cget("width"))
+        if h <= 1:
+            h = int(self.cget("height"))
+        self._round(1, 1, w - 1, h - 1, self._r, fill=bg, outline=edge)
+        self.create_text(w / 2.0, h / 2.0, text=self._text, fill=fg, font=self._font)
+
+
+class GroupCard(tk.Canvas):
+    """كارت جروب في اللافته: أيقونة فولدر + اسم الجروب + عدد الملفات، بحواف مدورة."""
+
+    def __init__(self, master, name, count_text, pal, w=148, h=52,
+                 on_click=None, on_menu=None, **kw):
+        import tkinter.font as _tkf
+        self._name = name
+        self._count = count_text
+        self._pal = pal or {}
+        self._click = on_click
+        self._menu = on_menu
+        self._hover = False
+        self._w = w
+        self._h = h
+        try:
+            self._fb = _tkf.Font(family="Segoe UI", size=9, weight="bold")
+            self._fs = _tkf.Font(family="Segoe UI", size=8)
+        except Exception:
+            self._fb = self._fs = None
+        tk.Canvas.__init__(self, master, width=w, height=h, highlightthickness=0,
+                           bd=0, bg=self._pal.get("BG", "#222222"), cursor="hand2", **kw)
+        self.bind("<Enter>", self._enter, add="+")
+        self.bind("<Leave>", self._leave, add="+")
+        if self._click is not None:
+            self.bind("<Button-1>", lambda e: self._click(self._name), add="+")
+        if self._menu is not None:
+            self.bind("<Button-3>", lambda e: self._menu(self._name, e), add="+")
+        self.draw()
+
+    def _enter(self, e=None):
+        self._hover = True
+        self.draw()
+
+    def _leave(self, e=None):
+        self._hover = False
+        self.draw()
+
+    def _round(self, x1, y1, x2, y2, r, **kw):
+        pts = (x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+               x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1)
+        return self.create_polygon(pts, smooth=True, **kw)
+
+    def draw(self):
+        P = self._pal
+        self.delete("all")
+        w, h = self._w, self._h
+        if self._hover:
+            bg, fg, edge = P.get("ACTIVE", "#464b54"), P.get("FG", "#eeeeee"), P.get("SEL", "#3f6cb4")
+        else:
+            bg, fg, edge = P.get("TILE", "#373b42"), P.get("FG", "#eeeeee"), P.get("TILEBORDER", "#5a606b")
+        self._round(1, 1, w - 1, h - 1, 9, fill=bg, outline=edge)
+        x, y, s = 12, 13, 17
+        self.create_rectangle(x, y + 3, x + s, y + s - 2, outline=fg)
+        self.create_rectangle(x, y + 1, x + int(s * 0.45), y + 3, outline=fg, fill=fg)
+        self.create_text(w - 12, 18, text=self._name, anchor="e", fill=fg, font=self._fb)
+        self.create_text(w - 12, 37, text=self._count, anchor="e",
+                         fill=P.get("FG2", "#a3a9b2"), font=self._fs)
+
+
 def _printer_lock(name):
     with _PW_LOCK:
         return _PRN_LOCKS.setdefault(name, threading.Lock())
@@ -3293,7 +3490,7 @@ if tk is not None:
     class App(BaseTk):
         def __init__(self):
             super().__init__()
-            self.title("Print   -   v77")
+            self.title("Print   -   v103")
             self._set_app_icon()
             self.cfg = load_settings()
             self.hidden_themes = set(t for t in (self.cfg.get("hidden_themes") or []) if t in THEMES)
@@ -3348,6 +3545,7 @@ if tk is not None:
             self.defaults = {k: var.get() for k, var in self.v.items()}
             self._build()
             self.after(400, self._restore_sashes)
+            self.after(750, self._fix_v_split)
             self._setup_renaming()
             self._restore_vars()
             self._bind_keys()
@@ -3428,6 +3626,17 @@ if tk is not None:
                          font=("Segoe UI", 8))
             st.map("Mini.Toolbutton", background=[("selected", P["SEL"]), ("active", P["ACTIVE"])],
                    foreground=[("selected", P["SELFG"])])
+            # زراير شريط الملفات بنفس شكل مربعات الطابعات
+            st.configure("Tile.Toolbutton", background=P["TILE"], foreground=P["FG"],
+                         bordercolor=P["TILEBORDER"], lightcolor=P["TILE"], darkcolor=P["TILE"],
+                         anchor="center", justify="center", padding=(12, 7), relief="flat",
+                         borderwidth=1, font=("Segoe UI", 9, "bold"))
+            st.map("Tile.Toolbutton",
+                   background=[("selected", P["SEL"]), ("active", P["ACTIVE"])],
+                   foreground=[("selected", P["SELFG"])],
+                   bordercolor=[("selected", P["SEL"])],
+                   lightcolor=[("selected", P["SEL"]), ("active", P["ACTIVE"])],
+                   darkcolor=[("selected", P["SEL"]), ("active", P["ACTIVE"])])
             for k, val in (("*TCombobox*Listbox.background", P["FIELD"]), ("*TCombobox*Listbox.foreground", P["FG"]),
                            ("*TCombobox*Listbox.selectBackground", P["SEL"]),
                            ("*TCombobox*Listbox.selectForeground", P["SELFG"]),
@@ -3469,6 +3678,11 @@ if tk is not None:
                 self.logo_lb.config(bg=P["BG"])
             for b in getattr(self, "icons", []):
                 b.redraw()
+            for c in getattr(self, "chips", []):
+                try:
+                    c.set_pal(P)
+                except Exception:
+                    pass
             for n in self.tiles:
                 self.paint_tile(n)
             for w in self._walk(self):
@@ -4014,13 +4228,17 @@ if tk is not None:
                 return                      # المستخدم بيكتب في خانة تانية
             if isinstance(w, tk.Listbox) and w is not self.lb_files:
                 return                      # على قايمة تانية (الطابعات مثلًا)
+            up = (getattr(event, "keysym", "") or "").lower() == "up"
+            in_files = (w is self.lb_files) or (w is getattr(self.lb_files, "cv", None))
+            if not in_files:
+                self.step(-1 if up else 1)      # في أي مكان تاني: الأسهم بتقلّب صفحة المعاينة
+                return "break"
             if not self.files:
                 return "break"
             try:
                 sel = list(self.lb_files.curselection())
             except Exception:
                 sel = []
-            up = (getattr(event, "keysym", "") or "").lower() == "up"
             i = (sel[-1] + (-1 if up else 1)) if sel else 0
             i = max(0, min(i, len(self.files) - 1))
             try:
@@ -4079,7 +4297,7 @@ if tk is not None:
                 dpi=S(value="Normal (200 dpi)"),
                 range=S(value="all"), pages_text=S(), subset=S(value="All pages in range"), reverse=B(),
                 handling=S(value="scale"), scale_mode=S(value="fit"), custom_pct=S(value="100"),
-                paper_by_pdf=B(), tile_pct=S(value="100"), tile_overlap=S(value="5"),
+                paper_by_pdf=B(value=False), tile_pct=S(value="100"), tile_overlap=S(value="5"),
                 multi_n=S(value="2"), multi_order=S(value="Horizontal"), multi_border=B(value=True),
                 multi_gap=S(value="0"), smart=B(),
                 booklet_sub=S(value="Both sides"),
@@ -4104,8 +4322,10 @@ if tk is not None:
                 copies=copies, collate=g("collate"), gray=g("gray"), bw=False, number=g("number"), enhance=g("enhance"),
                 dpi=DPIS.get(g("dpi"), 200), bleed=False,
                 range=g("range"), pages_text=g("pages_text"), subset=SUBSETS[g("subset")], reverse=g("reverse"),
-                handling=g("handling"), scale_mode=g("scale_mode"), custom_pct=num("custom_pct", 100),
-                paper_by_pdf=g("paper_by_pdf"), tile_pct=num("tile_pct", 100),
+                handling=g("handling"),
+                scale_mode=("fit" if g("scale_mode") == "reduce" else g("scale_mode")),
+                custom_pct=num("custom_pct", 100),
+                paper_by_pdf=False, tile_pct=num("tile_pct", 100),
                 tile_overlap_mm=max(0, num("tile_overlap", 5)),
                 multi_n=int(num("multi_n", 2)), multi_order=ORDERS[g("multi_order")],
                 multi_border=g("multi_border"), multi_gap_mm=max(0, num("multi_gap", 0)),
@@ -4128,6 +4348,126 @@ if tk is not None:
             except Exception:
                 pass
 
+        def _fix_v_split(self):
+            """لو المكن أو التقرير الحي اتضغطوا، رجّع التقسيم: النص فوق، ٣٠٪ مكن، ٢٠٪ تقرير."""
+            try:
+                h = self.pw_v.winfo_height()
+                if h < 320:
+                    return
+                try:
+                    y0 = self.pw_v.sash_coord(0)[1]
+                    y1 = self.pw_v.sash_coord(1)[1]
+                except Exception:
+                    y0, y1 = 0, 0
+                if (y1 - y0) < 110 or (h - y1) < 230:
+                    self.pw_v.sash_place(0, 0, int(h * 0.44))
+                    self.pw_v.sash_place(1, 0, int(h * 0.62))
+                    self.after(120, self._save_sashes)
+                    self.after(200, self.relayout_tiles)
+            except Exception:
+                pass
+
+        def _apply_layout(self, pv_pct, fl_pct, top_pct, pr_pct):
+            """يحط نسب الحجم: عرض المعاينة، عرض الملفات، ارتفاع اللي فوق، ارتفاع المكن."""
+            try:
+                W = self.pw_main.winfo_width()
+                H = self.pw_v.winfo_height()
+            except Exception:
+                return
+            try:
+                if W > 120:
+                    self.pw_main.sash_place(0, int(W * pv_pct / 100.0), 0)
+                    self.pw_main.sash_place(1, int(W * (100.0 - fl_pct) / 100.0), 0)
+                if H > 200:
+                    a = max(15.0, min(75.0, float(top_pct)))
+                    b = max(10.0, min(60.0, float(pr_pct)))
+                    if a + b > 88.0:
+                        b = 88.0 - a
+                    self.pw_v.sash_place(0, 0, int(H * a / 100.0))
+                    self.pw_v.sash_place(1, 0, int(H * (a + b) / 100.0))
+            except Exception:
+                pass
+            try:
+                self.pw_v.update_idletasks()
+                self.pw_main.update_idletasks()
+            except Exception:
+                pass
+            try:
+                self.after(120, self.relayout_tiles)
+            except Exception:
+                pass
+
+        def _apply_saved_layout(self):
+            pct = self.cfg.get("layout_pct")
+            if isinstance(pct, (list, tuple)) and len(pct) == 4:
+                try:
+                    self._apply_layout(*[float(x) for x in pct])
+                except Exception:
+                    pass
+
+        def layout_dialog(self):
+            """نافذة صغيرة فيها سلايدر لكل قطعة في الواجهة."""
+            P = self.pal
+            cur = self.cfg.get("layout_pct")
+            if not (isinstance(cur, (list, tuple)) and len(cur) == 4):
+                cur = [34, 32, 50, 28]
+            try:
+                W = self.pw_main.winfo_width()
+                if W > 120:
+                    cur = list(cur)
+                    cur[0] = round(100.0 * self.pw_main.sash_coord(0)[0] / W, 0)
+                    cur[1] = round(100.0 * (W - self.pw_main.sash_coord(1)[0]) / W, 0)
+            except Exception:
+                pass
+            w = tk.Toplevel(self)
+            w.title("Layout / الحجم")
+            try:
+                w.configure(bg=P.get("BG", "#222222"))
+                w.geometry("+%d+%d" % (self.winfo_rootx() + 140, self.winfo_rooty() + 140))
+                w.transient(self)
+                w.lift()
+                w.attributes("-topmost", True)
+                w.after(400, lambda: w.attributes("-topmost", False))
+            except Exception:
+                pass
+            body = tk.Frame(w, bg=P.get("BG", "#222222"))
+            body.pack(padx=14, pady=12, fill="both", expand=True)
+            specs = (("عرض المعاينة", 0, 15, 65), ("عرض خانة الملفات", 1, 20, 70),
+                     ("ارتفاع الجزء العلوي", 2, 20, 75), ("ارتفاع مساحة المكن", 3, 10, 60))
+            scales = {}
+            for label, idx, lo, hi in specs:
+                tk.Label(body, text=label, bg=P.get("BG", "#222222"),
+                         fg=P.get("FG", "#eeeeee"), anchor="w").grid(row=idx, column=0,
+                                                                     sticky="w", pady=(6, 0))
+                s = tk.Scale(body, from_=lo, to=hi, orient="horizontal", length=240,
+                             bg=P.get("BG", "#222222"), fg=P.get("FG", "#eeeeee"),
+                             troughcolor=P.get("TROUGH", "#333333"), highlightthickness=0, bd=0)
+                s.set(int(cur[idx]) if idx < len(cur) else 30)
+                s.grid(row=idx, column=1, sticky="ew", padx=(10, 0), pady=(6, 0))
+                scales[idx] = s
+
+            def _now(*_):
+                self._apply_layout(scales[0].get(), scales[1].get(), scales[2].get(), scales[3].get())
+
+            def _done(*_):
+                _now()
+                try:
+                    self.cfg["layout_pct"] = [scales[0].get(), scales[1].get(),
+                                              scales[2].get(), scales[3].get()]
+                    self.save_now()
+                except Exception:
+                    pass
+
+            for idx in scales:
+                scales[idx].configure(command=lambda _v: _now())
+            bar = tk.Frame(body, bg=P.get("BG", "#222222"))
+            bar.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+            ttk.Button(bar, text="تم", width=10, command=lambda: (_done(), w.destroy())).pack(side="right")
+            ttk.Button(bar, text="Reset", width=8,
+                       command=lambda: [scales[0].set(34), scales[1].set(32), scales[2].set(50),
+                                        scales[3].set(28), _done()]).pack(side="left")
+            body.columnconfigure(1, weight=1)
+
         def _restore_sashes(self):
             try:
                 for i, xy in enumerate(self.cfg.get("sash_main") or []):
@@ -4142,13 +4482,13 @@ if tk is not None:
             v = self.v
             self.columnconfigure(0, weight=1)
             self.rowconfigure(1, weight=1)
-            self.pw_v = tk.PanedWindow(self, orient="vertical", sashwidth=7, bd=0, relief="flat",
+            self.pw_v = tk.PanedWindow(self, orient="vertical", sashwidth=5, bd=0, relief="flat",
                                        bg=self.pal["BG"], sashrelief="flat")
-            self.pw_v.grid(row=1, column=0, sticky="nsew", padx=0, pady=(0, 6))
+            self.pw_v.grid(row=1, column=0, sticky="nsew", padx=0, pady=(0, 2))
             self.pw_v.bind("<ButtonRelease-1>", lambda e: self.after(80, self._save_sashes))
 
-            top = ttk.LabelFrame(self)
-            top.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
+            top = ttk.Frame(self)
+            top.grid(row=0, column=0, sticky="ew", padx=8, pady=(2, 2))
             ttk.Label(top, text="Name:").grid(row=0, column=0, sticky="e", padx=4, pady=3)
             self.cb = ttk.Combobox(top, textvariable=v["printer"], state="readonly", width=40)
             self.cb.grid(row=0, column=1, sticky="w")
@@ -4184,14 +4524,14 @@ if tk is not None:
             self._tip(b_theme, "Switch theme")
             self._tip(b_gear, "Settings")
 
-            main = tk.PanedWindow(self.pw_v, orient="horizontal", sashwidth=7, bd=0, relief="flat",
+            main = tk.PanedWindow(self.pw_v, orient="horizontal", sashwidth=5, bd=0, relief="flat",
                                   bg=self.pal["BG"], sashrelief="flat")
             main.bind("<ButtonRelease-1>", lambda e: self.after(80, self._save_sashes))
             self.pw_main = main
 
             # ---- المعاينة
             pv = ttk.LabelFrame(main, text="Preview")
-            main.add(pv, stretch="always", minsize=200, padx=6, pady=4)
+            main.add(pv, stretch="always", minsize=200, padx=2, pady=0)
             pv.rowconfigure(3, weight=1)
             pv.columnconfigure(1, weight=1)
             info = ttk.Frame(pv)
@@ -4202,23 +4542,28 @@ if tk is not None:
             self.lb_zoom.pack(side="left")
             self.lb_paper.pack(side="right")
             self.lb_doc.grid(row=1, column=0, columnspan=3, sticky="w", padx=6)
-            self.canvas = tk.Canvas(pv, width=220, height=250, bg=self.pal["CANVAS"], highlightthickness=0)
-            self.canvas.grid(row=3, column=0, columnspan=3, padx=6, pady=6, sticky="nsew")
-            self.canvas.bind("<Configure>", lambda e: self.schedule_preview())
-            ttk.Button(pv, text="<", width=3, command=lambda: self.step(-1)).grid(row=4, column=0)
-            self.slider = tk.Scale(pv, from_=1, to=1, orient="horizontal", showvalue=0, bg=self.pal["BG"],
+            nav = ttk.Frame(pv)
+            nav.grid(row=3, column=0, sticky="ns", padx=(6, 2), pady=(2, 2))
+            ttk.Button(nav, text="\u25b2", width=2, command=lambda: self.step(-1)).pack(side="top")
+            self.slider = tk.Scale(nav, from_=1, to=1, orient="vertical", showvalue=0, bg=self.pal["BG"],
                                    fg=self.pal["FG"], troughcolor=self.pal["TROUGH"], highlightthickness=0, bd=0,
                                    activebackground=self.pal["SEL"], command=lambda x: self.set_page(int(float(x))))
-            self.slider.grid(row=4, column=1, sticky="ew")
-            ttk.Button(pv, text=">", width=3, command=lambda: self.step(1)).grid(row=4, column=2)
+            self.slider.pack(side="top", fill="y", expand=True, pady=2)
+            ttk.Button(nav, text="\u25bc", width=2, command=lambda: self.step(1)).pack(side="top")
+            self.canvas = tk.Canvas(pv, width=220, height=250, bg=self.pal["CANVAS"],
+                                    highlightthickness=0, takefocus=1)
+            self.canvas.grid(row=3, column=1, columnspan=2, padx=(2, 6), pady=(2, 2), sticky="nsew")
+            self.canvas.bind("<Configure>", lambda e: self.schedule_preview())
+            self.canvas.bind("<Up>", lambda e: (self.step(-1), "break")[1])
+            self.canvas.bind("<Down>", lambda e: (self.step(1), "break")[1])
             self.lb_page = ttk.Label(pv, text="Page 0 of 0")
-            self.lb_page.grid(row=5, column=0, columnspan=3, pady=(0, 2))
+            self.lb_page.grid(row=4, column=0, columnspan=3, pady=(0, 0))
             self.lb_num = ttk.Label(pv, text="")
-            self.lb_num.grid(row=6, column=0, columnspan=3, pady=(0, 6))
+            self.lb_num.grid(row=5, column=0, columnspan=3, pady=(0, 2))
 
             # ---- العمود الأوسط
             mid = ttk.Frame(main)
-            main.add(mid, stretch="always", minsize=200, padx=6, pady=4)
+            main.add(mid, stretch="always", minsize=200, padx=2, pady=0)
             mid.columnconfigure(0, weight=1)
 
             rg = ttk.LabelFrame(mid, text="Print Range")
@@ -4253,12 +4598,10 @@ if tk is not None:
             self.panels = {}
             f = ttk.Frame(self.hf)
             for i, (t, val) in enumerate((("None", "none"), ("Fit to printer margins", "fit"),
-                                          ("Reduce to printer margins", "reduce"), ("Custom scale", "custom"))):
+                                          ("Custom scale", "custom"))):
                 ttk.Radiobutton(f, text=t, variable=v["scale_mode"], value=val).grid(row=i, column=0, sticky="w")
-            ttk.Entry(f, textvariable=v["custom_pct"], width=6).grid(row=3, column=1, sticky="w")
-            ttk.Label(f, text="%").grid(row=3, column=2, sticky="w")
-            ttk.Checkbutton(f, text="Choose paper source by PDF page size",
-                            variable=v["paper_by_pdf"]).grid(row=4, column=0, columnspan=3, sticky="w")
+            ttk.Entry(f, textvariable=v["custom_pct"], width=6).grid(row=2, column=1, sticky="w")
+            ttk.Label(f, text="%").grid(row=2, column=2, sticky="w")
             self.panels["scale"] = f
             f = ttk.Frame(self.hf)
             ttk.Label(f, text="Tile scale:").grid(row=0, column=0, sticky="e", pady=3)
@@ -4288,10 +4631,25 @@ if tk is not None:
             self.panels["booklet"] = f
             for p in self.panels.values():
                 p.grid(row=0, column=0, sticky="w")
+            dpf = ttk.Frame(ph)
+            dpf.grid(row=2, column=0, sticky="ew", padx=4, pady=(0, 4))
+            d1 = ttk.Frame(dpf)
+            d1.grid(row=0, column=0, sticky="w")
+            ttk.Checkbutton(d1, text="Print on both sides", variable=v["duplex"]).pack(side="left")
+            ttk.Radiobutton(d1, text="long edge", variable=v["flip"], value="long").pack(side="left", padx=(10, 0))
+            ttk.Radiobutton(d1, text="short edge", variable=v["flip"], value="short").pack(side="left", padx=(6, 0))
+            d2 = ttk.Frame(dpf)
+            d2.grid(row=1, column=0, sticky="w", pady=(3, 0))
+            ttk.Label(d2, text="Orientation:").pack(side="left")
+            ttk.Combobox(d2, textvariable=v["orient"], values=list(ORIENTS), state="readonly",
+                         width=14).pack(side="left", padx=(2, 12))
+            ttk.Label(d2, text="Print what:").pack(side="left")
+            ttk.Combobox(d2, textvariable=v["what"], values=list(WHATS), state="readonly",
+                         width=16).pack(side="left", padx=(2, 0))
 
             # ---- العمود الأيمن
             rt = ttk.Frame(main)
-            main.add(rt, stretch="always", minsize=240, padx=6, pady=4)
+            main.add(rt, stretch="always", minsize=240, padx=2, pady=0)
             rt.columnconfigure(0, weight=1)
             rt.rowconfigure(0, weight=1)
 
@@ -4301,18 +4659,18 @@ if tk is not None:
             fl.rowconfigure(1, weight=1)
             tbar = ttk.Frame(fl)
             tbar.grid(row=0, column=0, columnspan=3, sticky="w", padx=4, pady=(2, 0))
-            self.btn_groups = ttk.Button(fl, text="Groups \u25be", width=8, style="Mini.Toolbutton",
-                                         command=self.toggle_file_groups)
+            self.btn_groups = Chip(fl, text="Groups \u25be", pal=self.pal, padx=9, pady=4,
+                                   command=self.toggle_file_groups)
             self.btn_groups.grid(row=0, column=3, sticky="e", padx=(0, 6), pady=(2, 0))
             self._tip(self.btn_groups, "جروبات ملفات: احفظ مجموعة PDFs باسم، ودوس عليها تنزل في اللسته على طول")
             self._tbar = tbar
             self._tb = {
-                "number": ttk.Checkbutton(tbar, text="#  Num", variable=v["number"], style="Mini.Toolbutton", width=6),
-                "smart": ttk.Checkbutton(tbar, text="\u26a1 Smart", variable=v["smart"], style="Mini.Toolbutton", width=7),
-                "sizes": ttk.Button(tbar, text="Sizes", width=5, style="Mini.Toolbutton", command=self.open_sizes),
-                "crop": ttk.Button(tbar, text="Crop", width=4, style="Mini.Toolbutton", command=self.open_margins),
-                "merge": ttk.Button(tbar, text="Merge", width=5, style="Mini.Toolbutton", command=self.open_merge),
-                "price": ttk.Button(tbar, text="Price", width=5, style="Mini.Toolbutton", command=self.open_price),
+                "number": Chip(tbar, text="#  Num", variable=v["number"], pal=self.pal),
+                "smart": Chip(tbar, text="\u26a1 Smart", variable=v["smart"], pal=self.pal),
+                "sizes": Chip(tbar, text="Sizes", pal=self.pal, command=self.open_sizes),
+                "crop": Chip(tbar, text="Crop", pal=self.pal, command=self.open_margins),
+                "merge": Chip(tbar, text="Merge", pal=self.pal, command=self.open_merge),
+                "price": Chip(tbar, text="Price", pal=self.pal, command=self.open_price),
             }
             self._tip(self._tb["number"], "Add page numbers (bottom center) to files that are not numbered yet")
             self._tip(self._tb["smart"], "Smart print - شغّلها وإطفيها من هنا. وهي شغالة: السلايدات ٢ أو ٤ في الصفحة، "
@@ -4325,6 +4683,7 @@ if tk is not None:
             if not isinstance(_order, list) or sorted(_order) != sorted(self._tb):
                 _order = list(TB_DEFAULT)
             self._tb_order = _order
+            self.chips = [w for w in self._tb.values()] + [self.btn_groups]
             self._tb_pack()
             try:
                 tbar.bind("<Configure>", lambda e: self._tb_pack())
@@ -4338,7 +4697,7 @@ if tk is not None:
             lbf.grid(row=1, column=0, columnspan=4, sticky="nsew", padx=4, pady=4)
             self._ft = True
             try:
-                self.lb_files = FileTable(lbf, height=12)
+                self.lb_files = FileTable(lbf, height=20)
             except Exception:
                 self._ft = False
                 self.lb_files = tk.Listbox(lbf, height=3, exportselection=False)
@@ -4365,29 +4724,15 @@ if tk is not None:
             self.lb_total = ttk.Label(fl, text="Total: 0 pages in 0 files")
             self.lb_total.grid(row=3, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 4))
 
-            dp = ttk.Frame(fl)
-            dp.grid(row=4, column=0, columnspan=4, sticky="ew", padx=6, pady=(0, 2))
-            ttk.Checkbutton(dp, text="Print on both sides", variable=v["duplex"]).pack(side="left")
-            ttk.Radiobutton(dp, text="long edge", variable=v["flip"], value="long").pack(side="left", padx=(10, 0))
-            ttk.Radiobutton(dp, text="short edge", variable=v["flip"], value="short").pack(side="left")
             v["autorotate"].set(True)      # شغالين دايمًا ومخفيين
             v["autocenter"].set(True)
 
-            of = ttk.Frame(fl)
-            of.grid(row=5, column=0, columnspan=4, sticky="ew", padx=6, pady=(0, 6))
-            ttk.Label(of, text="Orientation:").pack(side="left")
-            ttk.Combobox(of, textvariable=v["orient"], values=list(ORIENTS), state="readonly",
-                         width=14).pack(side="left", padx=(2, 14))
-            ttk.Label(of, text="Print what:").pack(side="left")
-            ttk.Combobox(of, textvariable=v["what"], values=list(WHATS), state="readonly",
-                         width=16).pack(side="left", padx=(2, 0))
-
-            self.pw_v.add(main, stretch="always", minsize=300)
+            self.pw_v.add(main, stretch="always", minsize=240)
 
             # ---- الطابعات (مربعات جنب بعض) + خيارات التوزيع
             pr = ttk.LabelFrame(self.pw_v, text="Printers    (click = select  ·  double-click = properties  ·  "
                                            "right-click = menu / Delete  ·  hover + Delete key = remove)")
-            self.pw_v.add(pr, stretch="never", minsize=80, padx=8, pady=4)
+            self.pw_v.add(pr, stretch="never", minsize=112, padx=2, pady=1)
             pr.columnconfigure(0, weight=1)
             h1 = ttk.Frame(pr)
             h1.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 0))
@@ -4414,12 +4759,12 @@ if tk is not None:
             ttk.Radiobutton(h2, text="Full copy on every printer", variable=v["split"], value="all").pack(side="left", padx=4)
             ttk.Button(h2, text="Show distribution plan", command=self.show_plan).pack(side="right", padx=2)
             self.tile_area = tk.Frame(pr, bg=self.pal["BG"], height=30)
-            self.tile_area.grid(row=2, column=0, sticky="ew", padx=4, pady=(4, 6))
+            self.tile_area.grid(row=2, column=0, sticky="ew", padx=2, pady=(1, 2))
             self.tile_area.bind("<Configure>", lambda e: self.relayout_tiles())
 
             # ---- أسفل: التقرير الحي (جدول) + السجل + الأزرار
             bt = ttk.Frame(self.pw_v)
-            self.pw_v.add(bt, stretch="always", minsize=110, padx=8, pady=4)
+            self.pw_v.add(bt, stretch="always", minsize=170, padx=2, pady=1)
             bt.columnconfigure(0, weight=1)
             bt.rowconfigure(0, weight=1)
             self.nb = ttk.Notebook(bt)
@@ -4435,8 +4780,9 @@ if tk is not None:
             self.log.grid(row=0, column=0, sticky="nsew")
             lsb.grid(row=0, column=1, sticky="ns")
             self.nb.add(lg, text="Log")
-            side = ttk.Frame(bt)
-            side.grid(row=0, column=1, sticky="n")
+            side = ttk.Frame(bt, width=132)
+            side.grid(row=0, column=1, sticky="nsew")
+            side.grid_propagate(False)
             self.btn_print = ttk.Button(side, text="OK  (Print)", style="Go.TButton", width=14, command=self.on_print)
             self.btn_print.pack(fill="x", pady=(2, 6))
             ttk.Button(side, text="Stop", width=14, command=self.on_stop).pack(fill="x", pady=2)
@@ -4470,23 +4816,26 @@ if tk is not None:
                     w.pack_forget()
                 except Exception:
                     pass
-            x, row, col = 0, 0, 0
-            for k in self._tb_order:
-                w = self._tb.get(k)
-                if w is None:
-                    continue
+            items = [(k, self._tb.get(k)) for k in self._tb_order]
+            items = [(k, w) for k, w in items if w is not None]
+            if not items:
+                return
+            try:
+                wmax = max(max(56, w.winfo_reqwidth()) for _, w in items)
+            except Exception:
+                wmax = 80
+            gap = 4
+            # سطرين بالكتير: نص الزراير فوق ونصهم تحت
+            cols = max(1, (len(items) + 1) // 2)
+            for c in range(4):
                 try:
-                    bw = w.winfo_reqwidth()
+                    f.columnconfigure(c, weight=(1 if c < cols else 0),
+                                      uniform=("tbg" if c < cols else ""))
                 except Exception:
-                    bw = 56
-                if x and x + bw > avail:
-                    row += 1
-                    col = 0
-                    x = 0
-                w.grid(row=row, column=col, sticky="w",
-                       padx=(0 if col == 0 else 4, 0), pady=(2 if row else 0, 0))
-                col += 1
-                x += bw + 4
+                    pass
+            for i, (k, w) in enumerate(items):
+                r, c = divmod(i, cols)
+                w.grid(row=r, column=c, sticky="nsew", padx=gap // 2, pady=2)
 
         def _tb_press(self, k, e):
             self._tb_state = {"key": k, "x": e.x_root, "moved": False}
@@ -5957,7 +6306,7 @@ if tk is not None:
             land = decide_landscape(sizes, pages, S) if pages else False
             Wmm, Hmm = (297, 210) if land else (210, 297)
             cw, ch = max(120, self.canvas.winfo_width()), max(160, self.canvas.winfo_height())
-            dpi = min((cw - 12) / (Wmm / MM), (ch - 12) / (Hmm / MM))
+            dpi = min((cw - 8) / (Wmm / MM), (ch - 8) / (Hmm / MM))
             geo = preview_geo(land, dpi)
             img, zoom = Image.new("RGB", (int(geo.W), int(geo.H)), "white"), ""
             if pages and self.doc:
@@ -6568,6 +6917,10 @@ if tk is not None:
                     w.destroy()
                 except Exception:
                     pass
+                try:
+                    self.after(20, self.focus_force)
+                except Exception:
+                    pass
 
         def toggle_file_groups(self):
             if getattr(self, "_fg_win", None) is not None:
@@ -6575,47 +6928,149 @@ if tk is not None:
             else:
                 self._open_file_groups()
 
-        def _open_file_groups(self):
-            self._close_file_groups()
-            b, P = self.btn_groups, self.pal
+        def _fg_hex(self, h, a=255):
+            """لون من الثيم -> (r, g, b, a)."""
+            h = str(h or "#000000").lstrip("#")
+            if len(h) == 3:
+                h = "".join(c * 2 for c in h)
             try:
-                x, y = b.winfo_rootx(), b.winfo_rooty() + b.winfo_height() + 2
+                return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), a)
             except Exception:
-                x, y = 200, 200
-            w = tk.Toplevel(self)
-            w.wm_overrideredirect(True)
-            w.configure(bg=P["BG2"] if "BG2" in P else P["BG"])
-            box = ttk.Frame(w, padding=(8, 6))
-            box.pack()
-            ttk.Label(box, text="Groups", font=self.f_bold).pack(anchor="w", pady=(0, 4))
-            names = sorted(self.file_groups)
-            if not names:
-                ttk.Label(box, text="No groups yet", foreground=P["FG2"]).pack(anchor="w", pady=(2, 4))
-            for nm in names:
-                row = ttk.Frame(box)
-                row.pack(fill="x", pady=1)
-                bt = ttk.Button(row, text=nm, width=24, command=lambda n=nm: self.apply_file_group(n))
-                bt.pack(side="left")
-                ttk.Label(row, text="%d files" % len(self.file_groups[nm]),
-                          foreground=P["FG2"]).pack(side="left", padx=(8, 2))
-                for x_ in (row, bt):
-                    x_.bind("<Button-3>", lambda e, n=nm: self._file_group_menu(n, e))
-            ttk.Separator(box).pack(fill="x", pady=(6, 4))
-            ttk.Button(box, text="+   New group", width=24,
-                       command=self.new_file_group).pack(anchor="w")
-            w.update_idletasks()
-            ww, sw = w.winfo_reqwidth(), self.winfo_screenwidth()
-            if x + ww > sw - 6:
-                x = max(0, sw - ww - 6)
-            w.geometry("+%d+%d" % (x, y))
-            w.bind("<Escape>", lambda e: self._close_file_groups())
-            self._fg_win = w
-            if not getattr(self, "_fg_bound", False):
+                return (0, 0, 0, a)
+
+        def _open_file_groups(self):
+            """بيفتح شاشة الجروبات، ولو حصل أي خطأ بيفتح نسخة بسيطة مضمونة."""
+            try:
+                self._open_file_groups_overlay()
+            except Exception:
                 try:
-                    self.bind_all("<Button-1>", self._fg_click_away, add="+")
-                    self._fg_bound = True
+                    self._close_file_groups()
                 except Exception:
                     pass
+                try:
+                    self._open_file_groups_simple()
+                except Exception:
+                    _fatal_report(traceback.format_exc())
+
+        def _open_file_groups_simple(self):
+            """نسخة بسيطة من شاشة الجروبات (نافذة عادية) - شغالة على أي ثيم."""
+            P = self.pal
+            w = tk.Toplevel(self)
+            w.title("Groups")
+            try:
+                w.configure(bg=P.get("BG", "#222222"))
+                w.geometry("+%d+%d" % (self.winfo_rootx() + 90, self.winfo_rooty() + 90))
+            except Exception:
+                pass
+            self._fg_win = w
+            box = tk.Frame(w, bg=P.get("BG", "#222222"))
+            box.pack(fill="both", expand=True, padx=14, pady=12)
+            tk.Label(box, text="File groups", bg=P.get("BG", "#222222"),
+                     fg=P.get("FG", "#eeeeee"), font=("Segoe UI", 10, "bold")).pack(anchor="w")
+            names = sorted(self.file_groups)
+            if not names:
+                tk.Label(box, text="No groups yet", bg=P.get("BG", "#222222"),
+                         fg=P.get("FG2", "#a3a9b2")).pack(anchor="w", pady=8)
+            for nm in names:
+                row = tk.Frame(box, bg=P.get("BG", "#222222"))
+                row.pack(fill="x", pady=2)
+                bt = ttk.Button(row, text=nm, width=34,
+                                command=lambda n=nm: self.apply_file_group(n))
+                bt.pack(side="left")
+                tk.Label(row, text="%d files" % len(self.file_groups[nm]),
+                         bg=P.get("BG", "#222222"), fg=P.get("FG2", "#a3a9b2")).pack(side="left", padx=8)
+                for wdg in (row, bt):
+                    try:
+                        wdg.bind("<Button-3>", lambda e, n=nm: self._file_group_menu(n, e))
+                    except Exception:
+                        pass
+            if names:
+                tk.Label(box, text="كليك يمين على اسم الجروب: إعادة تسمية / Replace / Delete",
+                         bg=P.get("BG", "#222222"), fg=P.get("FG2", "#a3a9b2")).pack(anchor="w", pady=(8, 0))
+            bar = tk.Frame(box, bg=P.get("BG", "#222222"))
+            bar.pack(fill="x", pady=(10, 0))
+            ttk.Button(bar, text="+  New group", command=self.new_file_group).pack(side="left")
+            ttk.Button(bar, text="Close", width=8, command=self._close_file_groups).pack(side="right")
+            try:
+                w.bind("<Escape>", lambda e: self._close_file_groups())
+            except Exception:
+                pass
+
+        def _open_file_groups_overlay(self):
+            """شاشة Groups كبيرة في نص البرنامج، بحواف مدورة وأرضية شبه شفافة."""
+            self._close_file_groups()
+            P = self.pal
+            try:
+                self.update_idletasks()
+            except Exception:
+                pass
+            x0, y0 = self.winfo_rootx(), self.winfo_rooty()
+            W, H = max(420, self.winfo_width()), max(320, self.winfo_height())
+            names = sorted(self.file_groups)
+            pw = min(560, max(420, W - 160))
+            cols = 2
+            while cols < 4:
+                rws = (len(names) + cols - 1) // cols if names else 1
+                if 58 + rws * 64 + 46 + 18 <= H - 80:
+                    break
+                cols += 1
+            rows = (len(names) + cols - 1) // cols if names else 1
+            ph = min(58 + rows * 64 + 46 + 18, H - 40)
+            px, py = (W - pw) // 2, (H - ph) // 2
+            shot = None
+            try:
+                from PIL import ImageGrab, ImageTk
+                snap = ImageGrab.grab(bbox=(x0, y0, x0 + W, y0 + H)).convert("RGB")
+                snap = Image.blend(snap, Image.new("RGB", snap.size, (0, 0, 0)), 0.45)
+                over = Image.new("RGBA", snap.size, (0, 0, 0, 0))
+                od = ImageDraw.Draw(over)
+                od.rounded_rectangle([px, py, px + pw, py + ph], radius=16,
+                                     fill=self._fg_hex(P.get("BG", "#222222"), 236),
+                                     outline=self._fg_hex(P.get("BORDER", "#555555"), 255), width=1)
+                shot = ImageTk.PhotoImage(Image.alpha_composite(snap.convert("RGBA"), over).convert("RGB"))
+            except Exception:
+                shot = None
+            w = tk.Toplevel(self)
+            self._fg_win = w
+            w.wm_overrideredirect(True)
+            w.geometry("%dx%d+%d+%d" % (W, H, x0, y0))
+            w.configure(bg=P.get("BG", "#222222"))
+            try:
+                w.transient(self)
+                w.lift()
+            except Exception:
+                pass
+            cv = tk.Canvas(w, width=W, height=H, highlightthickness=0, bd=0, bg="#000000")
+            cv.pack(fill="both", expand=True)
+            if shot is not None:
+                self._fg_shot = shot
+                cv.create_image(0, 0, image=shot, anchor="nw")
+            else:
+                cv.create_rectangle(px, py, px + pw, py + ph, fill=P.get("BG", "#222222"), outline=P.get("BORDER", "#555555"))
+            cv.create_text(px + 24, py + 28, text="Groups", anchor="w", fill=P.get("FG2", "#a3a9b2"),
+                           font=("Segoe UI", 9, "bold"))
+            gw = (pw - 48 - (cols - 1) * 10) // cols
+            if not names:
+                cv.create_text(px + pw / 2, py + 62, text="No groups yet", anchor="n",
+                               fill=P.get("FG2", "#a3a9b2"), font=("Segoe UI", 9))
+            for i, nm in enumerate(names):
+                card = GroupCard(cv, nm, "%d files" % len(self.file_groups[nm]), P,
+                                 w=gw, h=52, on_click=self.apply_file_group,
+                                 on_menu=self._file_group_menu)
+                cv.create_window(px + 24 + (i % cols) * (gw + 10), py + 46 + (i // cols) * 64,
+                                 window=card, anchor="nw")
+            yb = py + 46 + rows * 64 + 6
+            cv.create_line(px + 24, yb, px + pw - 24, yb, fill=P.get("BORDER", "#555555"))
+            btn = Chip(cv, text="+  New group", pal=P, padx=12, pady=4, command=self.new_file_group)
+            cv.create_window(px + 24, yb + 12, window=btn, anchor="nw")
+
+            def _fg_click(e):
+                if not (px <= e.x <= px + pw and py <= e.y <= py + ph):
+                    self._close_file_groups()
+
+            cv.bind("<Button-1>", _fg_click, add="+")
+            w.bind("<Escape>", lambda e: self._close_file_groups())
+            self._fg_win = w
 
         def _fg_click_away(self, e):
             """أي دوسة بره اللافته بتقفلها."""
@@ -7383,9 +7838,16 @@ class FileTable(tk.Frame):
 
 
 if __name__ == "__main__":
-    if tk is None:
-        raise SystemExit("tkinter is required")
-    if "--cleanup" in sys.argv:
-        cleanup_elevated([a for a in sys.argv[sys.argv.index("--cleanup") + 1:] if not a.startswith("-")])
-        raise SystemExit(0)
-    App().mainloop()
+    try:
+        if tk is None:
+            _fatal_report("tkinter is not available in this Python.\n\nReinstall Python from python.org and tick tcl/tk.")
+            raise SystemExit(1)
+        if "--cleanup" in sys.argv:
+            cleanup_elevated([a for a in sys.argv[sys.argv.index("--cleanup") + 1:] if not a.startswith("-")])
+            raise SystemExit(0)
+        App().mainloop()
+    except SystemExit:
+        raise
+    except BaseException:
+        _fatal_report(traceback.format_exc())
+        raise
