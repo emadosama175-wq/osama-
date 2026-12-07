@@ -3293,10 +3293,13 @@ if tk is not None:
     class App(BaseTk):
         def __init__(self):
             super().__init__()
-            self.title("Print   -   v76")
+            self.title("Print   -   v77")
             self._set_app_icon()
             self.cfg = load_settings()
+            self.hidden_themes = set(t for t in (self.cfg.get("hidden_themes") or []) if t in THEMES)
             self.theme = self.cfg.get("theme") if self.cfg.get("theme") in THEMES else "White"
+            if self.theme in self.hidden_themes:
+                self.theme = next((t for t in THEMES if t not in self.hidden_themes), "White")
             self.size_name = self.cfg.get("ui_size") if self.cfg.get("ui_size") in SIZES else "Normal"
             self.protocol("WM_DELETE_WINDOW", self.on_close)
             self.files, self.dm_store = [], {}
@@ -3512,8 +3515,13 @@ if tk is not None:
             w.bind("<Leave>", hide, add="+")
             w.bind("<Button-1>", hide, add="+")
 
+        def theme_names(self):
+            """الثيمات اللي لسه معاه (بعد اللي مسحها)."""
+            names = [t for t in THEMES if t not in self.hidden_themes]
+            return names or ["White"]
+
         def toggle_theme(self):
-            names = list(THEMES)
+            names = self.theme_names()
             new = names[(names.index(self.theme) + 1) % len(names)] if self.theme in names else names[0]
             self.v_theme.set(new)
             self.set_theme(new)
@@ -3540,11 +3548,38 @@ if tk is not None:
             ttk.Label(f, text="Theme").grid(row=0, column=0, sticky="w")
             tf = ttk.Frame(f)
             tf.grid(row=0, column=1, sticky="w", padx=10)
-            for i, name in enumerate(THEMES):
-                ttk.Radiobutton(tf, text=name, variable=self.v_theme, value=name,
-                                command=lambda: (self.set_theme(self.v_theme.get()),
-                                                 d.configure(bg=self.pal["BG"]))).grid(
-                    row=i // 4, column=i % 4, sticky="w", padx=6, pady=1)
+            tb = ttk.Frame(f)
+            tb.grid(row=0, column=2, sticky="nw")
+
+            def build_themes():
+                for ch in tf.winfo_children():
+                    ch.destroy()
+                for i, name in enumerate(self.theme_names()):
+                    ttk.Radiobutton(tf, text=name, variable=self.v_theme, value=name,
+                                    command=lambda: (self.set_theme(self.v_theme.get()),
+                                                     d.configure(bg=self.pal["BG"]))).grid(
+                        row=i // 4, column=i % 4, sticky="w", padx=6, pady=1)
+
+            def del_theme():
+                name = self.v_theme.get()
+                if name not in self.theme_names() or len(self.theme_names()) <= 1:
+                    return
+                self.hidden_themes.add(name)
+                if self.theme == name:
+                    self.set_theme(self.theme_names()[0])
+                    self.v_theme.set(self.theme)
+                else:
+                    self.save_now()
+                build_themes()
+
+            def restore_themes():
+                self.hidden_themes.clear()
+                self.save_now()
+                build_themes()
+
+            build_themes()
+            ttk.Button(tb, text="Delete theme", width=14, command=del_theme).pack(anchor="w")
+            ttk.Button(tb, text="Restore all", width=14, command=restore_themes).pack(anchor="w", pady=(4, 0))
             ttk.Label(f, text="UI size").grid(row=1, column=0, sticky="w", pady=(10, 0))
             sf = ttk.Frame(f)
             sf.grid(row=1, column=1, sticky="w", padx=10, pady=(10, 0))
@@ -3593,6 +3628,7 @@ if tk is not None:
                     except tk.TclError:
                         pass
             self.load_printers()
+            self.hidden_themes.clear()
             self.v_theme.set("White")
             self.set_theme("White")
             self.set_size("Normal")
@@ -3611,6 +3647,7 @@ if tk is not None:
                 except Exception:
                     pass
             return {"vars": vars_, "ui_size": self.size_name, "theme": self.theme,
+                    "hidden_themes": sorted(self.hidden_themes),
                     "sheet_price": self.sheet_price.get(), "price_stamp": bool(self.price_stamp.get()),
                     "price_mode": dict(self.price_mode),
                     "sash_main": self.cfg.get("sash_main"), "sash_v": self.cfg.get("sash_v"),
