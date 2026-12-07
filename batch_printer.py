@@ -829,6 +829,70 @@ def warp_page(img, fx, sc):
     return Image.fromarray(arr)
 
 
+def bw_page(img):
+    """أسود وأبيض للورق والصور تفضل رمادي.
+
+    الورقة بتتقسم مربعات، وكل مربع فيه نسبة كبيرة من الدرجات الوسطى
+    يبقى ده صورة. مربعات الصور بتتحول رمادي، والباقي أبيض وأسود خالص.
+    """
+    g = img.convert("L")
+    W, H = g.size
+    block = max(8, int(round(W / 140.0)))
+    bw, bh = max(1, W // block), max(1, H // block)
+    if bw < 4 or bh < 4:
+        return g.point(lambda v: 255 if v > 160 else 0).convert("1")
+    mid = g.point(lambda v: 255 if 60 <= v <= 200 else 0).resize((bw, bh), Image.BOX)
+    lum = g.resize((bw, bh), Image.BOX)
+    mp, lp = mid.load(), lum.load()
+    m = bytearray(bw * bh)
+    for y in range(bh):
+        row = y * bw
+        for x in range(bw):
+            if mp[x, y] > 76 and 30 <= lp[x, y] <= 235:
+                m[row + x] = 1
+    seen = bytearray(bw * bh)
+    boxes = []
+    min_area = max(6, int(bw * bh * 0.004))
+    for y in range(bh):
+        for x in range(bw):
+            if not m[y * bw + x] or seen[y * bw + x]:
+                continue
+            stack = [(x, y)]
+            seen[y * bw + x] = 1
+            n = 0
+            x0 = x1 = x
+            y0 = y1 = y
+            while stack:
+                cx, cy = stack.pop()
+                n += 1
+                if cx < x0:
+                    x0 = cx
+                if cx > x1:
+                    x1 = cx
+                if cy < y0:
+                    y0 = cy
+                if cy > y1:
+                    y1 = cy
+                for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                    if 0 <= nx < bw and 0 <= ny < bh:
+                        j = ny * bw + nx
+                        if m[j] and not seen[j]:
+                            seen[j] = 1
+                            stack.append((nx, ny))
+            if n >= min_area:
+                boxes.append((x0, y0, x1, y1))
+    if not boxes:
+        return g.point(lambda v: 255 if v > 160 else 0).convert("1")
+    out = g.point(lambda v: 255 if v > 160 else 0)
+    for x0, y0, x1, y1 in boxes:
+        px0, py0 = max(0, (x0 - 1) * block), max(0, (y0 - 1) * block)
+        px1, py1 = min(W, (x1 + 2) * block), min(H, (y1 + 2) * block)
+        if px1 - px0 < 4 or py1 - py0 < 4:
+            continue
+        out.paste(g.crop((px0, py0, px1, py1)), (px0, py0))
+    return out
+
+
 def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=None):
     page_renderer = page_renderer or render_page
     img = Image.new("RGB", (max(1, int(geo.W)), max(1, int(geo.H))), "white")
@@ -858,10 +922,8 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=Non
                            outline="black", width=max(1, int(geo.dpi / 150)))
         if S["bleed"]:
             draw_marks(draw, pl["x"], pl["y"], pl["w"], pl["h"], geo.dpi)
-    if S["bw"]:     # أبيض وأسود 1-bit: أصغر حجم وأسرع إرسال
-        img = img.convert("L").point(lambda v: 255 if v > 160 else 0).convert("1")
-    elif S["gray"]:
-        img = img.convert("L")
+    if S["bw"] or S["gray"]:     # الورق أسود وأبيض خالص، والصور بس رمادي
+        img = bw_page(img)
     return img
 
 
@@ -1371,6 +1433,22 @@ def calc_price(pages, per_sheet, price, copies=1, whole=False):
         sheets = sheets.to_integral_value(rounding=ROUND_CEILING)
     sheets *= int(copies)
     return sheets, (sheets * price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def auto_price(S, pages, mode=None, kind=None):
+    """سعر تقديري لسطر السجل من آخر سعر ورقة حطيته، لما السعر مش محسوب في شاشة السعر."""
+    try:
+        price = parse_money(str(S.get("sheet_price") or ""))
+        if price is None or not pages:
+            return None
+        idx = mode
+        if not isinstance(idx, int) or not (0 <= idx < len(PRICE_MODES)):
+            idx = 2 if kind == "slides" else 1
+        div = PRICE_MODES[idx][1]
+        copies = int(S.get("copies") or 1)
+        return float(calc_price(pages, div, price, copies, True)[1])
+    except Exception:
+        return None
 
 
 def fmt_money(amount):
@@ -2080,6 +2158,443 @@ def clean_saved(vars_):
     return out
 
 
+# ---------- تنظيف الجهاز
+def fmt_bytes(n):
+    try:
+        n = float(n)
+    except Exception:
+        return "-"
+    if n < 1024:
+        return "%d B" % int(n)
+    for u in ("KB", "MB", "GB"):
+        n /= 1024.0
+        if n < 1024 or u == "GB":
+            return "%.1f %s" % (n, u)
+    return "-"
+
+
+def size_of(paths):
+    tot = 0
+    for p in paths:
+        try:
+            if os.path.isdir(p):
+                for root, _d, fs in os.walk(p):
+                    for fn in fs:
+                        try:
+                            tot += os.path.getsize(os.path.join(root, fn))
+                        except Exception:
+                            pass
+            else:
+                tot += os.path.getsize(p)
+        except Exception:
+            pass
+    return tot
+
+
+def children_of(d, skip=()):
+    """كل اللي جوه فولدر: ملفات ومجلدات، بأي عمر."""
+    out = []
+    try:
+        for n in os.listdir(d):
+            if any(n.lower().startswith(s) for s in skip):
+                continue
+            out.append(os.path.join(d, n))
+    except Exception:
+        pass
+    return out
+
+
+def bprint_dirs(exclude=None):
+    """مجلدات التحويل المؤقتة اللي البرنامج بيعملها في Temp."""
+    out = []
+    try:
+        base = tempfile.gettempdir()
+        for n in os.listdir(base):
+            p = os.path.join(base, n)
+            if n.lower().startswith("bprint_") and os.path.isdir(p) and p != exclude:
+                out.append(p)
+    except Exception:
+        pass
+    return out
+
+
+def old_files(folder, days, skip=()):
+    """ملفات أقدم من كام يوم في فولدر واحد (من غير الفولدرات الفرعية)."""
+    out, cut = [], time.time() - days * 86400
+    try:
+        for n in os.listdir(folder):
+            if any(n.lower().startswith(s) for s in skip):
+                continue
+            p = os.path.join(folder, n)
+            try:
+                if os.path.isfile(p) and os.path.getmtime(p) < cut:
+                    out.append(p)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+
+def win_dir(*parts):
+    return os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), *parts)
+
+
+def sys_root():
+    return os.environ.get("SystemDrive", "C:") + "\\"
+
+
+def proc_running(names):
+    """فيه برنامج شغال دلوقتي من الأسماء دي؟"""
+    try:
+        p = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, timeout=30,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        txt = (p.stdout or b"").decode("mbcs", "ignore").lower()
+        return any(n.lower() in txt for n in names)
+    except Exception:
+        return False
+
+
+def drive_roots():
+    out = []
+    for l in "CDEFGH":
+        d = l + ":\\"
+        if os.path.isdir(d):
+            out.append(d)
+    return out
+
+
+def photoshop_temp():
+    """ملفات السكراتش والتيمب اللي الفوتوشوب بيسيبها في روت الأقراص."""
+    out = []
+    for d in drive_roots():
+        try:
+            for n in os.listdir(d):
+                ln = n.lower()
+                if ln.startswith("photoshop temp") or ln.startswith("~pst"):
+                    p = os.path.join(d, n)
+                    if os.path.isfile(p):
+                        out.append(p)
+        except Exception:
+            pass
+    return out
+
+
+def adobe_dirs():
+    """كاش الفوتوشوب والبريدج والـ AutoRecover."""
+    out = []
+    adobe = os.path.join(os.environ.get("APPDATA") or "", "Adobe")
+    try:
+        for n in os.listdir(adobe):
+            p = os.path.join(adobe, n)
+            if not os.path.isdir(p):
+                continue
+            ln = n.lower()
+            if ln.startswith("cameraraw") or ln.startswith("camera raw") or ln.startswith("bridge"):
+                for sub in ("Cache", "Cache2"):
+                    c = os.path.join(p, sub)
+                    if os.path.isdir(c):
+                        out.append(c)
+            if ln.startswith("adobe photoshop"):
+                for sub in ("AutoRecover", "Camera Raw", "Cache"):
+                    c = os.path.join(p, sub)
+                    if os.path.isdir(c):
+                        out.append(c)
+    except Exception:
+        pass
+    return out
+
+
+def browser_dirs():
+    """كاش المتصفحات بس، مش البروفايل ولا الباسوردات."""
+    out = []
+    local = os.environ.get("LOCALAPPDATA") or ""
+    roam = os.environ.get("APPDATA") or ""
+    for p in (os.path.join(local, "Google", "Chrome", "User Data"),
+              os.path.join(local, "Microsoft", "Edge", "User Data"),
+              os.path.join(local, "BraveSoftware", "Brave-Browser", "User Data")):
+        if not os.path.isdir(p):
+            continue
+        for prof in ("Default", "Profile 1", "Profile 2", "Profile 3"):
+            for sub in ("Cache", "Code Cache", "GPUCache"):
+                d = os.path.join(p, prof, sub)
+                if os.path.isdir(d):
+                    out.append(d)
+    c = os.path.join(local, "Microsoft", "Windows", "INetCache")
+    if os.path.isdir(c):
+        out.append(c)
+    ff = os.path.join(roam, "Mozilla", "Firefox", "Profiles")
+    if os.path.isdir(ff):
+        try:
+            for pr in os.listdir(ff):
+                c2 = os.path.join(ff, pr, "cache2")
+                if os.path.isdir(c2):
+                    out.append(c2)
+        except Exception:
+            pass
+    return out
+
+
+def spool_files():
+    """ملفات الشغل المعلّق في الطابعة."""
+    out = []
+    d = win_dir("System32", "spool", "PRINTERS")
+    try:
+        for n in os.listdir(d):
+            p = os.path.join(d, n)
+            if os.path.isfile(p):
+                out.append(p)
+    except Exception:
+        pass
+    return out
+
+
+def remove_paths(paths):
+    ok = bad = 0
+    for p in paths:
+        try:
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=False)
+            else:
+                os.remove(p)
+            ok += 1
+        except Exception:
+            bad += 1
+    return ok, bad
+
+
+def is_admin():
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _svc(action, name="spooler"):
+    try:
+        p = subprocess.run([win_dir("System32", "sc.exe"), action, name],
+                           capture_output=True, timeout=60,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return p.returncode == 0
+    except Exception:
+        return False
+
+
+def _ps(cmd, timeout=300):
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-Command", cmd],
+                       capture_output=True, timeout=timeout,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return True
+    except Exception:
+        return False
+
+
+def spool_clean():
+    """يوقف خدمة الطباعة، يمسح المعلّق، يشغّلها تاني."""
+    files = spool_files()
+    if not files:
+        return 0, "مفيش شغل معلّق في الطابعة"
+    if not _svc("stop"):
+        return 0, "مش قادر يوقف خدمة الطباعة (محتاج صلاحيات مدير)"
+    time.sleep(1.2)
+    ok, bad = remove_paths(files)
+    _svc("start")
+    return ok, "%d ملف اتمسح، %d فشل" % (ok, bad)
+
+
+def run_elevated(action, logp="", timeout=600):
+    """يفتح نسخة من البرنامج بصلاحيات مدير، يستنى لما تقفل، وبعدها نكمّل."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        script = os.path.abspath(sys.argv[0])
+        if getattr(sys, "frozen", False):
+            exe, params = script, '--cleanup %s "%s"' % (action, logp)
+        else:
+            exe, params = sys.executable, '"%s" --cleanup %s "%s"' % (script, action, logp)
+
+        class SEI(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("fMask", ctypes.c_ulong),
+                        ("hwnd", wintypes.HWND), ("lpVerb", wintypes.LPCWSTR),
+                        ("lpFile", wintypes.LPCWSTR), ("lpParameters", wintypes.LPCWSTR),
+                        ("lpDirectory", wintypes.LPCWSTR), ("nShow", ctypes.c_int),
+                        ("hInstApp", wintypes.HINSTANCE), ("lpIDList", ctypes.c_void_p),
+                        ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY),
+                        ("dwHotKey", wintypes.DWORD), ("hIcon", wintypes.HANDLE),
+                        ("hProcess", wintypes.HANDLE)]
+
+        sei = SEI()
+        sei.cbSize = ctypes.sizeof(SEI)
+        sei.fMask = 0x00000040
+        sei.lpVerb = "runas"
+        sei.lpFile = exe
+        sei.lpParameters = params
+        sei.nShow = 1
+        if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)):
+            return False
+        h = sei.hProcess
+        if h:
+            ctypes.windll.kernel32.WaitForSingleObject(h, int(timeout * 1000))
+            ctypes.windll.kernel32.CloseHandle(h)
+        return True
+    except Exception:
+        return False
+
+
+def cleanup_elevated(args):
+    """بيتشغّل من النسخة اللي طلبت صلاحيات مدير، وبيكتب اللوج في ملف."""
+    action = args[0] if args else ""
+    logp = args[1] if len(args) > 1 else ""
+    lines = []
+
+    def say(s):
+        lines.append(s)
+        try:
+            if logp:
+                with io.open(logp, "a", encoding="utf-8") as f:
+                    f.write(s + "\n")
+        except Exception:
+            pass
+
+    def run(label, fn):
+        say(label)
+        try:
+            for line in fn():
+                say("   " + line)
+        except Exception as e:
+            say("   فشل: %s" % e)
+
+    if action == "admin":
+        def s_wtemp():
+            ok, bad = remove_paths(children_of(win_dir("Temp")))
+            return ["%d ملف اتمسح%s" % (ok, "" if not bad else "، %d فشل" % bad)]
+
+        def s_prefetch():
+            ok, bad = remove_paths(children_of(win_dir("Prefetch")))
+            return ["%d ملف اتمسح%s" % (ok, "" if not bad else "، %d فشل" % bad)]
+
+        def s_wer():
+            base = os.path.join(os.environ.get("ProgramData", sys_root() + "ProgramData"),
+                                "Microsoft", "Windows", "WER")
+            out = []
+            for sub in ("ReportQueue", "ReportArchive", "Temp"):
+                d = os.path.join(base, sub)
+                if os.path.isdir(d):
+                    ok, bad = remove_paths(children_of(d))
+                    out.append("%s: %d اتمسح%s" % (sub, ok, "" if not bad else "، %d فشل" % bad))
+            return out or ["مفيش تقارير أعطال"]
+
+        def s_dumps():
+            fs = []
+            d = win_dir("Minidump")
+            if os.path.isdir(d):
+                fs += [os.path.join(d, n) for n in os.listdir(d)]
+            m = win_dir("MEMORY.DMP")
+            if os.path.isfile(m):
+                fs.append(m)
+            if not fs:
+                return ["مفيش dumps"]
+            sz = size_of(fs)
+            ok, bad = remove_paths(fs)
+            return ["%d ملف اتمسح (%s)" % (ok, fmt_bytes(sz))]
+
+        def s_cbs():
+            ok, bad = remove_paths(children_of(win_dir("Logs", "CBS")))
+            return ["%d لوج اتمسح%s" % (ok, "" if not bad else "، %d مقفول" % bad)]
+
+        def s_wu():
+            _svc("stop", "wuauserv")
+            time.sleep(1.0)
+            ok, bad = remove_paths(children_of(win_dir("SoftwareDistribution", "Download")))
+            _svc("start", "wuauserv")
+            return ["%d حاجة اتمسحت%s" % (ok, "" if not bad else "، %d فشل" % bad)]
+
+        def s_do():
+            return ["اتمسح" if _ps("Delete-DeliveryOptimizationCache -Force -ErrorAction SilentlyContinue")
+                    else "فشل"]
+
+        def s_bin():
+            return ["اتمسحت" if _ps("Clear-RecycleBin -Force -ErrorAction SilentlyContinue")
+                    else "فشل"]
+
+        def s_wold():
+            d = os.path.join(sys_root(), "Windows.old")
+            if not os.path.isdir(d):
+                return ["مفيش Windows.old"]
+            sz = size_of([d])
+            shutil.rmtree(d, ignore_errors=True)
+            if os.path.isdir(d):
+                return ["فيه %s بس مش اتمسح كله" % fmt_bytes(sz)]
+            return ["اتمسح (%s)" % fmt_bytes(sz)]
+
+        def s_spool():
+            return [spool_clean()[1]]
+
+        run("1) Temp بتاع ويندوز ...", s_wtemp)
+        run("2) Prefetch ...", s_prefetch)
+        run("3) تقارير الأعطال ...", s_wer)
+        run("4) ملفات الـ dump ...", s_dumps)
+        run("5) لوجات CBS ...", s_cbs)
+        run("6) تحديثات ويندوز القديمة ...", s_wu)
+        run("7) كاش Delivery Optimization ...", s_do)
+        run("8) سلة المحذوفات ...", s_bin)
+        run("9) Windows.old ...", s_wold)
+        run("10) الشغل المعلّق في الطابعة ...", s_spool)
+
+    if not logp:
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showinfo("Cleanup  (تنظيف)", "\n".join(lines) or "خلص")
+            root.destroy()
+        except Exception:
+            print("\n".join(lines))
+
+
+# ---------- سجل الطباعة: كل دفعة بتتسجل بالسعر بتاعها
+def history_path():
+    return os.path.join(os.path.dirname(settings_path()), "print_history.json")
+
+
+def load_history():
+    try:
+        with open(history_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, list) else []
+    except Exception:
+        return []
+
+
+def save_history(rows):
+    try:
+        p = history_path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(rows[-6000:], f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def add_history(rows):
+    """rows = [{ts, name, pages, price, printers}] — بترجع السجل كله بعد الإضافة."""
+    if not rows:
+        return load_history()
+    hist = load_history()
+    hist.extend(rows)
+    save_history(hist)
+    return hist
+
+
+def hist_stamp(ts):
+    try:
+        t = time.localtime(ts)
+        return time.strftime("%Y-%m-%d", t), time.strftime("%H:%M", t), time.strftime("%Y-%m-%d %H:%M", t)
+    except Exception:
+        return "", "", ""
+
+
 def format_plan(S, own, printers, count_of, notes=()):
     """نص خطة التوزيع: كل طابعة هتاخد إيه وكام صفحة."""
     split = S["split"] == "pages" and len(printers) > 1 and S["handling"] != "booklet"
@@ -2351,7 +2866,7 @@ if tk is not None:
     class App(BaseTk):
         def __init__(self):
             super().__init__()
-            self.title("Print   -   v30")
+            self.title("Print   -   v44")
             self._set_app_icon()
             self.cfg = load_settings()
             self.theme = self.cfg.get("theme") if self.cfg.get("theme") in THEMES else "White"
@@ -2378,7 +2893,8 @@ if tk is not None:
             self._slide_cfg = self.cfg.get("slide_cfg") if isinstance(self.cfg.get("slide_cfg"), dict) else None
             self.price_stamp = tk.BooleanVar(value=bool(self.cfg.get("price_stamp", False)))
             self.price_map = {}
-            self.price_mode = {}
+            self.price_mode = {int(k) if str(k).isdigit() else k: v
+                                for k, v in (self.cfg.get("price_mode") or {}).items()}
             self.kind_cache = {}
             self._price_win = None
             self.all_printers = []
@@ -2395,6 +2911,7 @@ if tk is not None:
             self._make_vars()
             self.defaults = {k: var.get() for k, var in self.v.items()}
             self._build()
+            self.after(400, self._restore_sashes)
             self._setup_renaming()
             self._restore_vars()
             self._bind_keys()
@@ -2499,6 +3016,12 @@ if tk is not None:
             self.canvas.config(bg=P["CANVAS"])
             self.slider.config(bg=P["BG"], fg=P["FG"], troughcolor=P["TROUGH"], activebackground=P["SEL"])
             self.tile_area.config(bg=P["BG"])
+            for pw in (getattr(self, "pw_v", None), getattr(self, "pw_main", None)):
+                try:
+                    if pw is not None:
+                        pw.config(bg=P["BG"])
+                except Exception:
+                    pass
             if getattr(self, "report", None) is not None:
                 self.report.recolor()
             if getattr(self, "logo_lb", None) is not None:
@@ -2651,6 +3174,8 @@ if tk is not None:
                     pass
             return {"vars": vars_, "ui_size": self.size_name, "theme": self.theme,
                     "sheet_price": self.sheet_price.get(), "price_stamp": bool(self.price_stamp.get()),
+                    "price_mode": dict(self.price_mode),
+                    "sash_main": self.cfg.get("sash_main"), "sash_v": self.cfg.get("sash_v"),
                     "slide_cfg": self._slide_cfg,
                     "sel": sorted(self.sel), "geometry": self.geometry(), "groups": self.groups, "hidden": sorted(self.hidden),
                     "labels": self.labels, "aliases": self.aliases,
@@ -2733,11 +3258,107 @@ if tk is not None:
             self.bind("<Delete>", self._on_delete_key)
             self.bind("<Control-MouseWheel>", lambda e: self._size_step(1 if e.delta > 0 else -1))
 
+        def _logo_fly(self, _e=None):
+            """حركة اللوجو لما تدوس عليه: يكبر لآخره ويختفي، ويكبر تاني ويرجع مكانه."""
+            src = getattr(self, "_logo_full", None)
+            if src is None or getattr(self, "_logo_anim_on", False):
+                return
+            self._logo_anim_on = True
+            base = 30.0
+            key = self.pal["BG"]
+            lb = getattr(self, "logo_lb", None)
+            try:
+                lx = lb.winfo_rootx() + lb.winfo_width() // 2
+                ly = lb.winfo_rooty() + lb.winfo_height() // 2
+            except Exception:
+                lx, ly = self.winfo_rootx() + 60, self.winfo_rooty() + 30
+            try:
+                wx = self.winfo_rootx() + self.winfo_width() // 2
+                wy = self.winfo_rooty() + self.winfo_height() // 2
+            except Exception:
+                wx, wy = lx, ly
+            try:
+                big = min(260.0, max(120.0, min(self.winfo_width(), self.winfo_height()) * 0.45))
+            except Exception:
+                big = 200.0
+            top = big / base
+
+            frames = []
+            n1 = 16
+            for i in range(n1):                       # يكبر لآخره وهو بيختفي
+                p = i / float(n1 - 1)
+                frames.append((1.0 + (top - 1.0) * p, 1.0 - p,
+                               lx + (wx - lx) * p, ly + (wy - ly) * p, 16))
+            n2 = 22
+            for i in range(n2):                       # يرجع صغير ويكبر لآخره
+                p = i / float(n2 - 1)
+                frames.append((0.3 + (top - 0.3) * p, min(1.0, p * 2.2), wx, wy, 16))
+            for i in range(6):                        # يثبت لحظة
+                frames.append((top, 1.0, wx, wy, 20))
+            n3 = 10
+            for i in range(n3):                       # يرجع مكانه
+                p = i / float(n3 - 1)
+                frames.append((top - (top - 1.0) * p, 1.0,
+                               wx + (lx - wx) * p, wy + (ly - wy) * p, 20))
+
+            t = tk.Toplevel(self)
+            t.overrideredirect(True)
+            t.configure(bg=key)
+            try:
+                t.wm_attributes("-topmost", True)
+            except Exception:
+                pass
+            try:
+                t.wm_attributes("-transparentcolor", key)   # ويندوز: الخلفية شفافة
+            except Exception:
+                pass
+            cv = tk.Canvas(t, width=8, height=8, bg=key, highlightthickness=0, bd=0)
+            cv.pack()
+            item = cv.create_image(0, 0, anchor="nw")
+            keep = []
+            idx = [0]
+
+            def done():
+                self._logo_anim_on = False
+                try:
+                    t.destroy()
+                except Exception:
+                    pass
+
+            def draw():
+                if idx[0] >= len(frames):
+                    done()
+                    return
+                sc, al, cx, cy, delay = frames[idx[0]]
+                idx[0] += 1
+                sz = max(6, int(round(base * sc)))
+                ph = src.resize((sz, sz), Image.LANCZOS)
+                if al < 1.0:
+                    a = ph.split()[3].point(lambda v, f=al: int(v * f))
+                    ph.putalpha(a)
+                canvas_img = Image.new("RGBA", (sz, sz), key)
+                canvas_img.alpha_composite(ph)
+                tkimg = ImageTk.PhotoImage(canvas_img)
+                keep.append(tkimg)
+                if len(keep) > 8:
+                    del keep[:-8]
+                try:
+                    cv.config(width=sz, height=sz)
+                    t.geometry("%dx%d+%d+%d" % (sz, sz, int(cx - sz / 2), int(cy - sz / 2)))
+                    cv.itemconfig(item, image=tkimg)
+                except Exception:
+                    done()
+                    return
+                self.after(delay, draw)
+
+            draw()
+
         def _set_app_icon(self):
             """أيقونة النافذة والشريط السفلي (app_icon.ico / logo.png لو موجودين)."""
             self._logo_img = self._logo_small = None
             try:
                 logo = Image.open(resource_path("logo.png")).convert("RGBA")
+                self._logo_full = logo.resize((160, 160), Image.LANCZOS)
                 self._logo_img = ImageTk.PhotoImage(logo.resize((64, 64), Image.LANCZOS))
                 self._logo_small = ImageTk.PhotoImage(logo.resize((30, 30), Image.LANCZOS))
             except Exception:
@@ -2962,14 +3583,38 @@ if tk is not None:
                 orient=ORIENTS[g("orient")], markups=WHATS[g("what")],
                 split=g("split"), dist_mode="chunk", smart=g("smart"),
                 smart_slides=self._slide_cfg, failover=False,
-                price_stamp=bool(self.price_stamp.get()), price_map=dict(self.price_map))
+                price_stamp=bool(self.price_stamp.get()), price_map=dict(self.price_map),
+                sheet_price=self.sheet_price.get(), price_mode=dict(self.price_mode))
+
+        # ---------- حفظ مكان الفواصل اللي بيتسحب
+        def _save_sashes(self, *_):
+            try:
+                self.cfg["sash_main"] = [list(self.pw_main.sash_coord(i))
+                                         for i in range(max(0, len(self.pw_main.panes()) - 1))]
+                self.cfg["sash_v"] = [list(self.pw_v.sash_coord(i))
+                                      for i in range(max(0, len(self.pw_v.panes()) - 1))]
+                self.save_now()
+            except Exception:
+                pass
+
+        def _restore_sashes(self):
+            try:
+                for i, xy in enumerate(self.cfg.get("sash_main") or []):
+                    self.pw_main.sash_place(i, int(xy[0]), int(xy[1]))
+                for i, xy in enumerate(self.cfg.get("sash_v") or []):
+                    self.pw_v.sash_place(i, int(xy[0]), int(xy[1]))
+            except Exception:
+                pass
 
         # ---------- البناء
         def _build(self):
             v = self.v
             self.columnconfigure(0, weight=1)
-            self.rowconfigure(1, weight=3, minsize=300)
-            self.rowconfigure(3, weight=2, minsize=170)
+            self.rowconfigure(1, weight=1)
+            self.pw_v = tk.PanedWindow(self, orient="vertical", sashwidth=7, bd=0, relief="flat",
+                                       bg=self.pal["BG"], sashrelief="flat")
+            self.pw_v.grid(row=1, column=0, sticky="nsew", padx=0, pady=(0, 6))
+            self.pw_v.bind("<ButtonRelease-1>", lambda e: self.after(80, self._save_sashes))
 
             top = ttk.LabelFrame(self)
             top.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
@@ -2978,7 +3623,10 @@ if tk is not None:
             self.cb.grid(row=0, column=1, sticky="w")
             ttk.Button(top, text="Properties", command=self.open_props).grid(row=0, column=2, padx=6)
             ttk.Button(top, text="Refresh", command=self.load_printers).grid(row=0, column=3)
-            ttk.Checkbutton(top, text="Print as grayscale", variable=v["gray"]).grid(row=0, column=4, padx=10)
+            cb_bw = ttk.Checkbutton(top, text="Print as black & white", variable=v["gray"])
+            cb_bw.grid(row=0, column=4, padx=10)
+            self._tip(cb_bw, "Sends text as pure black and white (1-bit): faster, less ink. "
+                             "Pictures inside the page stay grayscale so they still look like pictures.")
             ce = ttk.Checkbutton(top, text="Enhance quality (تحسين جودة)", variable=v["enhance"])
             ce.grid(row=0, column=5, padx=6)
             self._tip(ce, "Scanner-style cleanup for photographed / scanned pages: auto-crop to the paper, straighten tilt / perspective, white background, sharper text")
@@ -2994,24 +3642,25 @@ if tk is not None:
             b_theme = IconBtn(ib, "theme", self.toggle_theme, self)
             b_gear = IconBtn(ib, "gear", self.open_settings, self)
             if self._logo_small is not None:
-                self.logo_lb = tk.Label(ib, image=self._logo_small, bg=self.pal["BG"], bd=0)
+                self.logo_lb = tk.Label(ib, image=self._logo_small, bg=self.pal["BG"], bd=0,
+                                        cursor="hand2")
                 self.logo_lb.pack(side="left", padx=(0, 8))
+                self.logo_lb.bind("<Button-1>", self._logo_fly)
+                self._tip(self.logo_lb, "Click the logo")
             b_theme.pack(side="left", padx=2)
             b_gear.pack(side="left", padx=2)
             self.icons = [b_theme, b_gear]
             self._tip(b_theme, "Switch theme")
             self._tip(b_gear, "Settings")
 
-            main = ttk.Frame(self)
-            main.grid(row=1, column=0, sticky="nsew")
-            main.rowconfigure(0, weight=1)
-            main.columnconfigure(0, weight=2)
-            main.columnconfigure(1, weight=1)
-            main.columnconfigure(2, weight=1)
+            main = tk.PanedWindow(self.pw_v, orient="horizontal", sashwidth=7, bd=0, relief="flat",
+                                  bg=self.pal["BG"], sashrelief="flat")
+            main.bind("<ButtonRelease-1>", lambda e: self.after(80, self._save_sashes))
+            self.pw_main = main
 
             # ---- المعاينة
             pv = ttk.LabelFrame(main, text="Preview")
-            pv.grid(row=0, column=0, sticky="nsew", padx=(8, 4), pady=4)
+            main.add(pv, stretch="always", minsize=200, padx=6, pady=4)
             pv.rowconfigure(3, weight=1)
             pv.columnconfigure(1, weight=1)
             info = ttk.Frame(pv)
@@ -3038,7 +3687,7 @@ if tk is not None:
 
             # ---- العمود الأوسط
             mid = ttk.Frame(main)
-            mid.grid(row=0, column=1, sticky="nsew", padx=4, pady=4)
+            main.add(mid, stretch="always", minsize=200, padx=6, pady=4)
             mid.columnconfigure(0, weight=1)
 
             rg = ttk.LabelFrame(mid, text="Print Range")
@@ -3111,7 +3760,7 @@ if tk is not None:
 
             # ---- العمود الأيمن
             rt = ttk.Frame(main)
-            rt.grid(row=0, column=2, sticky="nsew", padx=(4, 8), pady=4)
+            main.add(rt, stretch="always", minsize=240, padx=6, pady=4)
             rt.columnconfigure(0, weight=1)
             rt.rowconfigure(0, weight=1)
 
@@ -3120,7 +3769,7 @@ if tk is not None:
             fl.columnconfigure(0, weight=1)
             fl.rowconfigure(1, weight=1)
             tbar = ttk.Frame(fl)
-            tbar.grid(row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(2, 0))
+            tbar.grid(row=0, column=0, columnspan=5, sticky="w", padx=4, pady=(2, 0))
             self._tbar = tbar
             self._tb = {
                 "number": ttk.Checkbutton(tbar, text="#  Number", variable=v["number"], style="Seg.Toolbutton", width=11),
@@ -3147,10 +3796,10 @@ if tk is not None:
                 _w.bind("<B1-Motion>", lambda e, k=_k: self._tb_drag(k, e))
                 _w.bind("<ButtonRelease-1>", lambda e, k=_k: self._tb_release(k, e))
             lbf = ttk.Frame(fl)
-            lbf.grid(row=1, column=0, columnspan=4, sticky="nsew", padx=4, pady=4)
+            lbf.grid(row=1, column=0, columnspan=5, sticky="nsew", padx=4, pady=4)
             self._ft = True
             try:
-                self.lb_files = FileTable(lbf, height=9)
+                self.lb_files = FileTable(lbf, height=12)
             except Exception:
                 self._ft = False
                 self.lb_files = tk.Listbox(lbf, height=3, exportselection=False)
@@ -3159,15 +3808,23 @@ if tk is not None:
                 self.lb_files.config(yscrollcommand=sbar.set)
                 sbar.pack(side="right", fill="y")
             self.lb_files.pack(side="left", fill="both", expand=True)
+            try:
+                self.lb_files.on_move = self._move_file
+            except Exception:
+                pass
             self.lb_files.bind("<<ListboxSelect>>", self._on_file_select)
             self.lb_files.bind("<Double-Button-1>", self._on_file_dblclick)
             for i, (t, c) in enumerate((("Add Files", self.add_files), ("Add Folder", self.add_folder),
                                         ("Remove", self.remove_sel), ("Clear", self.clear))):
                 ttk.Button(fl, text=t, command=c, width=10).grid(row=2, column=i, padx=2, pady=(0, 4))
+            b_big = ttk.Button(fl, text="Big list", width=9, command=self._toggle_big_list)
+            b_big.grid(row=2, column=4, padx=(2, 4), pady=(0, 4))
+            self._tip(b_big, "كبّر قايمة الملفات تخد المكان كله عشان تشوف كل الملفات. دوس تاني ترجع.")
             self.lb_total = ttk.Label(fl, text="Total: 0 pages in 0 files")
-            self.lb_total.grid(row=3, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 4))
+            self.lb_total.grid(row=3, column=0, columnspan=5, sticky="w", padx=6, pady=(0, 4))
 
             dp = ttk.LabelFrame(rt)
+            self._dp_frame = dp
             dp.grid(row=1, column=0, sticky="ew", pady=4)
             dp.columnconfigure(0, weight=1)
             dp.columnconfigure(1, weight=1)
@@ -3181,6 +3838,7 @@ if tk is not None:
             ttk.Checkbutton(dp, text="Auto-Center", variable=v["autocenter"]).grid(row=2, column=1, sticky="w")
 
             of = ttk.LabelFrame(rt, text="Page options")
+            self._of_frame = of
             of.grid(row=2, column=0, sticky="ew")
             of.columnconfigure(1, weight=1)
             ttk.Label(of, text="Orientation:").grid(row=0, column=0, sticky="e", padx=6, pady=3)
@@ -3190,10 +3848,12 @@ if tk is not None:
             ttk.Combobox(of, textvariable=v["what"], values=list(WHATS), state="readonly",
                          width=24).grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=(0, 3))
 
+            self.pw_v.add(main, stretch="always", minsize=300)
+
             # ---- الطابعات (مربعات جنب بعض) + خيارات التوزيع
-            pr = ttk.LabelFrame(self, text="Printers    (click = select  ·  double-click = properties  ·  "
+            pr = ttk.LabelFrame(self.pw_v, text="Printers    (click = select  ·  double-click = properties  ·  "
                                            "right-click = menu / Delete  ·  hover + Delete key = remove)")
-            pr.grid(row=2, column=0, sticky="ew", padx=8, pady=4)
+            self.pw_v.add(pr, stretch="never", minsize=80, padx=8, pady=4)
             pr.columnconfigure(0, weight=1)
             h1 = ttk.Frame(pr)
             h1.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 0))
@@ -3219,8 +3879,8 @@ if tk is not None:
             self.tile_area.bind("<Configure>", lambda e: self.relayout_tiles())
 
             # ---- أسفل: التقرير الحي (جدول) + السجل + الأزرار
-            bt = ttk.Frame(self)
-            bt.grid(row=3, column=0, sticky="nsew", padx=8, pady=(0, 8))
+            bt = ttk.Frame(self.pw_v)
+            self.pw_v.add(bt, stretch="always", minsize=110, padx=8, pady=4)
             bt.columnconfigure(0, weight=1)
             bt.rowconfigure(0, weight=1)
             self.nb = ttk.Notebook(bt)
@@ -3323,6 +3983,10 @@ if tk is not None:
             notes = []
             self.all_printers = list_printers(notes)
             self.printers = [p for p in self.all_printers if p not in self.hidden]
+            order = self.cfg.get("printer_order")
+            if isinstance(order, list) and order:
+                rank = {n: i for i, n in enumerate(order)}
+                self.printers.sort(key=lambda n: rank.get(n, len(rank)))
             self.cb["values"] = self.printers
             dp, cur = default_printer(), self.v["printer"].get()
             self.v["printer"].set(cur if cur in self.printers else
@@ -3348,24 +4012,26 @@ if tk is not None:
             for t in self.tiles.values():
                 t["f"].destroy()
             self.tiles = {}
-            isz = max(22, int(26 * SIZES[self.size_name] / 9.0))
+            isz = max(16, int(19 * SIZES[self.size_name] / 9.0))
             import tkinter.font as _tkf
             tfont = _tkf.nametofont("TkDefaultFont").copy()
-            tfont.configure(size=abs(int(tfont.cget("size") or 9)) + 3, weight="bold")
+            tfont.configure(size=abs(int(tfont.cget("size") or 9)), weight="bold")
             self._tile_font = tfont
             for name in self.printers:
                 f = tk.Frame(self.tile_area, bg=P["TILE"], cursor="hand2", highlightthickness=1,
                              highlightbackground=P["TILEBORDER"], highlightcolor=P["TILEBORDER"])
                 cv = tk.Canvas(f, width=isz, height=int(isz * 0.75), bg=P["TILE"], highlightthickness=0)
-                cv.pack(side="left", padx=(10, 5), pady=7)
-                lb = tk.Label(f, text="", bg=P["TILE"], fg=P["FG"], padx=0, pady=6, font=tfont)
-                lb.pack(side="left", padx=(0, 14))
+                cv.pack(side="left", padx=(7, 4), pady=5)
+                lb = tk.Label(f, text="", bg=P["TILE"], fg=P["FG"], padx=0, pady=4, font=tfont)
+                lb.pack(side="left", padx=(0, 10))
                 self.tiles[name] = dict(f=f, cv=cv, lb=lb, status="")
                 lb.config(text=self._tile_text(name))
                 for w in (f, cv, lb):
                     w.bind("<Enter>", lambda e, n=name: setattr(self, "_hover_tile", n))
                     w.bind("<Leave>", lambda e: setattr(self, "_hover_tile", None))
-                    w.bind("<Button-1>", lambda e, n=name: (self.focus_set(), self.toggle_tile(n)))
+                    w.bind("<Button-1>", lambda e, n=name: self._tile_press(e, n))
+                    w.bind("<B1-Motion>", self._tile_motion)
+                    w.bind("<ButtonRelease-1>", lambda e, n=name: self._tile_release(e, n))
                     w.bind("<Double-Button-1>", lambda e, n=name: self.open_props(n))
                     w.bind("<Button-3>", lambda e, n=name: self._tile_menu(e, n))
                     self._tip(w, name if name not in self.aliases else "%s   (%s)" % (self.aliases[name], name))
@@ -3580,6 +4246,61 @@ if tk is not None:
                 self.paint_tile(n)
                 if self.tiles[n].get("status"):
                     self.set_tile_status(n, "")
+
+        # ---------- سحب المكنة لترتيبها
+        def _tile_press(self, e, n):
+            self._drag = {"n": n, "x": e.x_root, "y": e.y_root, "moved": False}
+
+        def _tile_motion(self, e):
+            d = getattr(self, "_drag", None)
+            if not d:
+                return
+            if not d["moved"] and (abs(e.x_root - d["x"]) > 8 or abs(e.y_root - d["y"]) > 8):
+                d["moved"] = True
+                try:
+                    self.tile_area.config(cursor="hand2")
+                except Exception:
+                    pass
+
+        def _tile_release(self, e, n):
+            d = getattr(self, "_drag", None)
+            self._drag = None
+            try:
+                self.tile_area.config(cursor="")
+            except Exception:
+                pass
+            if not d:
+                return
+            if not d["moved"]:
+                self.focus_set()
+                self.toggle_tile(n)
+                return
+            src = d["n"]
+            if src not in self.printers or src not in self.tiles:
+                return
+            try:
+                px = e.x_root - self.tile_area.winfo_rootx()
+                py = e.y_root - self.tile_area.winfo_rooty()
+            except Exception:
+                return
+            best, bd = None, None
+            for m in self.printers:
+                if m == src or m not in self.tiles:
+                    continue
+                fr = self.tiles[m]["f"]
+                cx = fr.winfo_x() + fr.winfo_width() / 2.0
+                cy = fr.winfo_y() + fr.winfo_height() / 2.0
+                dist = (cx - px) ** 2 + (cy - py) ** 2
+                if bd is None or dist < bd:
+                    bd, best = dist, m
+            if best is None:
+                return
+            self.printers.remove(src)
+            self.printers.insert(self.printers.index(best), src)
+            self.cb["values"] = self.printers
+            self.cfg["printer_order"] = list(self.printers)
+            self.save_now()
+            self.relayout_tiles(force=True)
 
         def relayout_tiles(self, force=False):
             """يرصّ أزرار الطابعات جنب بعض وينزل لسطر جديد لما العرض يخلص."""
@@ -4482,6 +5203,39 @@ if tk is not None:
                     pass
             threading.Thread(target=work, daemon=True).start()
 
+        def _toggle_big_list(self):
+            """قايمة الملفات تخد المكان كله، وخيارات الورق تتخبى مؤقتًا."""
+            self._big_list = not getattr(self, "_big_list", False)
+            for fr in (getattr(self, "_dp_frame", None), getattr(self, "_of_frame", None)):
+                if fr is None:
+                    continue
+                try:
+                    if self._big_list:
+                        fr.grid_remove()
+                    else:
+                        fr.grid()
+                except Exception:
+                    pass
+
+        def _move_file(self, src, dst):
+            """سحب ملف لفوق أو لتحت في القايمة بيغيّر ترتيب الطباعة."""
+            try:
+                n = len(self.files)
+                if n < 2 or src == dst or not (0 <= src < n) or not (0 <= dst < n):
+                    return
+                f = self.files.pop(src)
+                self.files.insert(dst, f)
+                if getattr(self, "_ft", False):
+                    self.lb_files.set_rows([self._row_parts(fx) for fx in self.files])
+                    self.lb_files.selection_set(dst)
+                else:
+                    self._refresh_files()
+                self._update_total()
+                self.load_doc(f)
+                self.schedule_preview()
+            except Exception:
+                pass
+
         def _refresh_files(self):
             if getattr(self, "_ft", False):
                 self.lb_files.set_rows([self._row_parts(f) for f in self.files])
@@ -4677,6 +5431,26 @@ if tk is not None:
             self._jobs = getattr(self, "_jobs", 0) + 1
             self.running = True
             cur = min(self.cur, max(1, len(self.sizes))) - 1
+            try:   # كل ملف بيتحفظ في السجل بسعره
+                now_ts, rows = time.time(), []
+                for f in files:
+                    pg = self.pages.get(f)
+                    pr = price_for(f, S)
+                    if pr is None:
+                        try:
+                            kind = self._kind_of(f)
+                        except Exception:
+                            kind = None
+                        pr = auto_price(S, pg, (S.get("price_mode") or {}).get(f), kind)
+                    try:
+                        pr = None if pr is None else float(pr)
+                    except Exception:
+                        pr = None
+                    rows.append(dict(ts=now_ts, name=os.path.basename(f), pages=pg,
+                                     price=pr, printers=list(printers), copies=S["copies"]))
+                add_history(rows)
+            except Exception:
+                pass
             self.log.insert("end", "Batch sent: %d file(s) -> %s" % (len(files), ", ".join(printers)))
             threading.Thread(target=self._run, args=(dict(S), list(files), list(printers), cur, stop), daemon=True).start()
             # القفل ٥ ثواني بس، وبعدها النافذة تتفضى لدفعة جديدة
@@ -5092,10 +5866,140 @@ if tk is not None:
                 self.v_group.set("")
                 self.save_now()
 
+        def open_cleanup(self):
+            """تنظيف على طول بالترتيب، ولو حاجة محتاجة صلاحيات بيطلبها مرة واحدة ويكمّل."""
+            P = self.pal
+            win = tk.Toplevel(self)
+            win.title("Cleanup  (تنظيف الجهاز)")
+            win.configure(bg=P["BG"])
+            win.transient(self)
+            win.geometry("700x400")
+            win.columnconfigure(0, weight=1)
+            win.rowconfigure(1, weight=1)
+            ttk.Label(win, text="بمسح بالترتيب...", font=self.f_bold).grid(
+                row=0, column=0, sticky="w", padx=12, pady=(12, 4))
+            t = tk.Text(win, wrap="word", bg=P["FIELD"], fg=P["FG"], relief="flat", highlightthickness=1,
+                        highlightbackground=P["BORDER"], font="TkFixedFont")
+            t.grid(row=1, column=0, sticky="nsew", padx=12)
+            t.config(state="disabled")
+            bar = ttk.Frame(win)
+            bar.grid(row=2, column=0, sticky="ew", padx=12, pady=10)
+            bar.columnconfigure(0, weight=1)
+            close_btn = ttk.Button(bar, text="Close", command=win.destroy, state="disabled")
+            close_btn.grid(row=0, column=1)
+
+            qq = queue.Queue()
+
+            def steps():
+                def say(s):
+                    qq.put(s)
+
+                def run(label, fn):
+                    say(label)
+                    try:
+                        for line in fn():
+                            say("   " + line)
+                    except Exception as e:
+                        say("   فشل: %s" % e)
+
+                def s_bprint():
+                    ok, bad = remove_paths(bprint_dirs(exclude=self.tmpdir))
+                    return ["%d مجلد اتمسح%s" % (ok, "" if not bad else "، %d فشل" % bad)]
+
+                def s_temp():
+                    ok, bad = remove_paths(children_of(tempfile.gettempdir(), ("bprint_",)))
+                    return ["%d ملف اتمسح%s" % (ok, "" if not bad else "، %d فشل" % bad)]
+
+                def s_browser():
+                    ds = browser_dirs()
+                    if not ds:
+                        return ["مفيش كاش متصفحات"]
+                    out = []
+                    for d in ds:
+                        ok, bad = remove_paths(children_of(d))
+                        out.append("%s: %d اتمسح%s" % (os.path.basename(d.rstrip("\\")) or d, ok,
+                                                       "" if not bad else "، %d مقفول" % bad))
+                    return out
+
+                def s_adobe():
+                    if proc_running(("photoshop.exe", "bridge.exe")):
+                        return ["الفوتوشوب أو البريدج شغال، سيبتهم"]
+                    ds = adobe_dirs()
+                    if not ds:
+                        return ["مفيش كاش أدوبي"]
+                    out = []
+                    for d in ds:
+                        ok, bad = remove_paths(children_of(d))
+                        out.append("%s: %d اتمسح%s" % (os.path.basename(d.rstrip("\\")) or d, ok,
+                                                       "" if not bad else "، %d فشل" % bad))
+                    return out
+
+                def s_pstemp():
+                    if proc_running(("photoshop.exe",)):
+                        return ["الفوتوشوب شغال، سيبت ملفات السكراتش"]
+                    fs = photoshop_temp()
+                    if not fs:
+                        return ["مفيش ملفات سكراتش متبقية"]
+                    sz = size_of(fs)
+                    ok, bad = remove_paths(fs)
+                    return ["%d ملف اتمسح (%s)%s" % (ok, fmt_bytes(sz), "" if not bad else "، %d فشل" % bad)]
+
+                run("1) مجلدات bprint_ في Temp ...", s_bprint)
+                run("2) Temp بتاعتك (كل اللي جواها) ...", s_temp)
+                run("3) كاش المتصفحات ...", s_browser)
+                run("4) كاش الفوتوشوب والبريدج ...", s_adobe)
+                run("5) ملفات سكراتش الفوتوشوب ...", s_pstemp)
+
+                say("6) الباقي محتاج صلاحيات مدير ...")
+                logp = os.path.join(tempfile.gettempdir(), "bprint_clean.log")
+                try:
+                    if os.path.exists(logp):
+                        os.remove(logp)
+                except Exception:
+                    pass
+                try:
+                    if is_admin():
+                        cleanup_elevated(["admin", logp])
+                        say("   اتعمل (البرنامج مفتوح بصلاحيات مدير)")
+                    elif run_elevated("admin", logp):
+                        say("   اتعمل بصلاحيات مدير")
+                    else:
+                        say("   الصلاحيات اترفضت، سيبت اللي محتاج مدير")
+                except Exception as e:
+                    say("   فشل: %s" % e)
+                try:
+                    if os.path.exists(logp):
+                        with io.open(logp, encoding="utf-8") as f:
+                            for line in f:
+                                line = line.rstrip("\n")
+                                if line:
+                                    say("   " + line)
+                except Exception:
+                    pass
+                say("خلص.")
+                qq.put(("end", None))
+
+            def poll():
+                try:
+                    while True:
+                        m = qq.get_nowait()
+                        if isinstance(m, tuple):
+                            close_btn.config(state="normal")
+                            continue
+                        t.config(state="normal")
+                        t.insert("end", m + "\n")
+                        t.config(state="disabled")
+                        t.yview_moveto(1)
+                except queue.Empty:
+                    pass
+                if win.winfo_exists():
+                    win.after(150, poll)
+
+            threading.Thread(target=steps, daemon=True).start()
+            win.after(150, poll)
+
         def show_plan(self):
-            if not self.files:
-                messagebox.showinfo("Plan", "Add files first")
-                return
+            """نافذة واحدة بتبويبين: اللي اتحفظ في الطباعة بسعره، وخطة التوزيع."""
             S = self.settings()
             files = list(self.files)
             if S["range"] in ("view", "page"):
@@ -5104,57 +6008,185 @@ if tk is not None:
             printers = [p for p in self.printers if p in self.sel]
             if not printers and self.v["printer"].get():
                 printers = [self.v["printer"].get()]
-            if not printers:
-                messagebox.showinfo("Plan", "Choose a printer")
-                return
-            items, orig, notes = [], {}, []
-            for f in files:
-                path = f
-                if os.path.splitext(f)[1].lower() in OFFICE:
-                    path = self._cached_office(f)
-                    if path is None:
-                        notes.append("Skipped (not converted yet): " + os.path.basename(f))
-                        continue
-                items.append((path, os.path.basename(f)))
-                orig[path] = f
-            cur = min(self.cur, max(1, len(self.sizes))) - 1
-            msgs = []
-            try:
-                own = Runner(S, items, printers, cur, threading.Event(), msgs.append, self.dm_store).build()
-            except Exception as e:
-                messagebox.showerror("Plan", str(e))
-                return
-
-            def count_of(job):
-                if job["pages"] is not None:
-                    return len(job["pages"])
-                n = self.pages.get(orig.get(job["path"], job["path"]))
-                if n is None:
-                    return None
+            text = ""
+            if not files:
+                text = "Add files first."
+            elif not printers:
+                text = "Choose a printer."
+            else:
+                items, orig, notes = [], {}, []
+                for f in files:
+                    path = f
+                    if os.path.splitext(f)[1].lower() in OFFICE:
+                        path = self._cached_office(f)
+                        if path is None:
+                            notes.append("Skipped (not converted yet): " + os.path.basename(f))
+                            continue
+                    items.append((path, os.path.basename(f)))
+                    orig[path] = f
+                cur = min(self.cur, max(1, len(self.sizes))) - 1
+                msgs = []
                 try:
-                    return len(select_pages(S, n, cur))
-                except ValueError:
-                    return None
-            text = format_plan(S, own, printers, count_of, msgs + notes)
+                    own = Runner(S, items, printers, cur, threading.Event(), msgs.append, self.dm_store).build()
+                except Exception as e:
+                    messagebox.showerror("Plan", str(e))
+                    return
+
+                def count_of(job):
+                    if job["pages"] is not None:
+                        return len(job["pages"])
+                    n = self.pages.get(orig.get(job["path"], job["path"]))
+                    if n is None:
+                        return None
+                    try:
+                        return len(select_pages(S, n, cur))
+                    except ValueError:
+                        return None
+                text = format_plan(S, own, printers, count_of, msgs + notes)
+
             P = self.pal
             d = tk.Toplevel(self)
-            d.title("Distribution plan")
+            d.title("Saved printing  +  Distribution plan")
             d.configure(bg=P["BG"])
             d.transient(self)
-            d.geometry("560x460")
-            fr = ttk.Frame(d, padding=8)
-            fr.pack(fill="both", expand=True)
-            fr.rowconfigure(0, weight=1)
-            fr.columnconfigure(0, weight=1)
-            t = tk.Text(fr, wrap="none", bg=P["FIELD"], fg=P["FG"], relief="flat", highlightthickness=1,
+            d.geometry("780x540")
+            try:
+                st = ttk.Style(d)
+                st.configure("Hist.Treeview", background=P["FIELD"], fieldbackground=P["FIELD"],
+                             foreground=P["FG"], rowheight=24, borderwidth=0)
+                st.configure("Hist.Treeview.Heading", background=P["BTN"], foreground=P["FG"])
+                st.map("Hist.Treeview", background=[("selected", P["SEL"])],
+                       foreground=[("selected", P["SELFG"])])
+            except Exception:
+                pass
+
+            nb = ttk.Notebook(d)
+            nb.pack(fill="both", expand=True, padx=8, pady=(8, 0))
+
+            # ================= التبويب الأول: السجل بالسعر
+            hf = ttk.Frame(nb, padding=6)
+            nb.add(hf, text="   اللي اتحفظ بالسعر   ")
+            top = ttk.Frame(hf)
+            top.pack(fill="x", pady=(0, 6))
+            ttk.Label(top, text="الفترة:").pack(side="left")
+            v_per = tk.StringVar(value="النهاردة")
+            ttk.Combobox(top, textvariable=v_per, state="readonly", width=11,
+                         values=["النهاردة", "آخر ٧ أيام", "آخر ٣٠ يوم", "الكل"]).pack(side="left", padx=(4, 10))
+            v_q = tk.StringVar(value="")
+            ttk.Label(top, text="دور على ملف:").pack(side="left")
+            ttk.Entry(top, textvariable=v_q, width=18).pack(side="left", padx=(4, 0))
+
+            cols = ("date", "time", "name", "pages", "copies", "printer", "price")
+            tv = ttk.Treeview(hf, columns=cols, show="headings", height=14, style="Hist.Treeview")
+            for c, t, w, a in (("date", "التاريخ", 92, "center"), ("time", "الساعة", 58, "center"),
+                               ("name", "الملف", 250, "w"), ("pages", "صفحات", 62, "center"),
+                               ("copies", "نسخ", 48, "center"), ("printer", "الطابعة", 118, "w"),
+                               ("price", "السعر", 80, "e")):
+                tv.heading(c, text=t)
+                tv.column(c, width=w, anchor=a, stretch=(c == "name"))
+            sbv = ttk.Scrollbar(hf, orient="vertical", command=tv.yview)
+            tv.configure(yscrollcommand=sbv.set)
+
+            tot_lbl = ttk.Label(hf, text="", font=("Segoe UI", 11, "bold"))
+            tot_lbl.pack(side="bottom", fill="x", pady=(6, 0))
+            tv.pack(side="left", fill="both", expand=True)
+            sbv.pack(side="left", fill="y")
+
+            def money(v):
+                return "-" if v is None else fmt_money(v)
+
+            def refresh(*_):
+                for i in tv.get_children():
+                    tv.delete(i)
+                hist = load_history()
+                per = v_per.get()
+                lim = {"النهاردة": 0, "آخر ٧ أيام": 7, "آخر ٣٠ يوم": 30, "الكل": None}.get(per, 0)
+                now, today = time.time(), time.strftime("%Y-%m-%d")
+                q = (v_q.get() or "").strip().lower()
+                total, cnt, miss = Decimal(0), 0, 0
+                for r in reversed(hist):
+                    ts = r.get("ts") or 0
+                    day = hist_stamp(ts)[0]
+                    if lim == 0 and day != today:
+                        continue
+                    if lim and lim != 0 and ts < now - lim * 86400:
+                        continue
+                    if q and q not in (r.get("name") or "").lower():
+                        continue
+                    p = r.get("price")
+                    if p is None:
+                        miss += 1
+                    else:
+                        try:
+                            total += Decimal(str(p))
+                        except Exception:
+                            miss += 1
+                            p = None
+                    cnt += 1
+                    tv.insert("", "end", values=(day, hist_stamp(ts)[1], r.get("name", ""),
+                                                 "-" if r.get("pages") is None else r.get("pages"),
+                                                 r.get("copies") or 1,
+                                                 ", ".join(r.get("printers") or []), money(p)))
+                tail = "" if not miss else "   (فيه %d ملف من غير سعر)" % miss
+                tot_lbl.config(text="الإجمالي: %s جنيه   -   %d ملف%s" % (fmt_money(total), cnt, tail))
+
+            bt = ttk.Frame(hf)
+            bt.pack(side="left", fill="y", padx=(8, 0))
+            ttk.Button(bt, text="تحديث", width=12, command=refresh).pack(pady=2)
+            ttk.Button(bt, text="تنظيف الجهاز", width=12, command=self.open_cleanup).pack(pady=2)
+
+            def export():
+                rows = [tv.item(i)["values"] for i in tv.get_children()]
+                if not rows:
+                    messagebox.showinfo("Export", "مفيش حاجة تتصدّر", parent=d)
+                    return
+                p = filedialog.asksaveasfilename(parent=d, defaultextension=".csv",
+                                                 filetypes=[("CSV", "*.csv")],
+                                                 initialfile="print_history.csv")
+                if not p:
+                    return
+                try:
+                    with io.open(p, "w", encoding="utf-8-sig", newline="") as f:
+                        f.write("Date,Time,File,Pages,Copies,Printer,Price\n")
+                        for r in rows:
+                            f.write(",".join('"%s"' % str(x).replace('"', '""') for x in r) + "\n")
+                    messagebox.showinfo("Export", "اتصدّر: %s" % p, parent=d)
+                except Exception as e:
+                    messagebox.showerror("Export", str(e), parent=d)
+
+            def clear_hist():
+                if not messagebox.askyesno("Clear", "أمسح السجل كله؟ مش هيرجع تاني.", parent=d):
+                    return
+                save_history([])
+                refresh()
+
+            ttk.Button(bt, text="صدّر CSV", width=12, command=export).pack(pady=2)
+            ttk.Button(bt, text="مسح السجل", width=12, command=clear_hist).pack(pady=2)
+            v_per.trace_add("write", refresh)
+            v_q.trace_add("write", refresh)
+            refresh()
+
+            # ================= التبويب التاني: خطة التوزيع
+            pf = ttk.Frame(nb, padding=6)
+            nb.add(pf, text="   خطة التوزيع   ")
+            pf.rowconfigure(0, weight=1)
+            pf.columnconfigure(0, weight=1)
+            t = tk.Text(pf, wrap="none", bg=P["FIELD"], fg=P["FG"], relief="flat", highlightthickness=1,
                         highlightbackground=P["BORDER"], font="TkFixedFont")
-            sb = ttk.Scrollbar(fr, orient="vertical", command=t.yview)
+            sb = ttk.Scrollbar(pf, orient="vertical", command=t.yview)
             t.config(yscrollcommand=sb.set)
             t.grid(row=0, column=0, sticky="nsew")
             sb.grid(row=0, column=1, sticky="ns")
             t.insert("1.0", text)
             t.config(state="disabled")
-            ttk.Button(fr, text="Close", command=d.destroy).grid(row=1, column=0, columnspan=2, sticky="e", pady=(8, 0))
+
+            bar = ttk.Frame(d, padding=(8, 6))
+            bar.pack(fill="x")
+            ttk.Button(bar, text="Close", command=d.destroy).pack(side="right")
+            try:
+                d.lift()
+            except Exception:
+                pass
 
         def _drain(self):
             try:
@@ -5217,8 +6249,12 @@ class FileTable(tk.Frame):
         self._on_sel = None
         self._on_dbl = None
         self._on_drop_cb = None
+        self._on_move = None      # (من, إلى) لما ملف يتسحب
+        self._drag_i = None
+        self._drag_to = None
+        self._drag_y = 0
         self._font = tkfont.nametofont("TkDefaultFont")
-        self.ROW = max(20, int(self._font.metrics("linespace")) + 10)
+        self.ROW = max(20, int(self._font.metrics("linespace")) + 8)
         self.cv = tk.Canvas(self, highlightthickness=1, bd=0, bg=self._bg, width=120,
                             height=max(3, height) * self.ROW,
                             highlightbackground=self._border, highlightcolor=self._border)
@@ -5227,6 +6263,8 @@ class FileTable(tk.Frame):
         self.cv.pack(side="left", fill="both", expand=True)
         self.cv.bind("<Configure>", lambda e: self._draw())
         self.cv.bind("<Button-1>", self._click)
+        self.cv.bind("<B1-Motion>", self._motion)
+        self.cv.bind("<ButtonRelease-1>", self._release)
         self.cv.bind("<Double-Button-1>", self._dbl)
         self.cv.bind("<MouseWheel>", self._wheel)
         self.cv.bind("<Button-4>", lambda e: self._scroll("scroll", -1, "units"))
@@ -5373,7 +6411,7 @@ class FileTable(tk.Frame):
     def _draw(self):
         cv = self.cv
         try:
-            self.ROW = max(20, int(self._font.metrics("linespace")) + 10)
+            self.ROW = max(20, int(self._font.metrics("linespace")) + 8)
             cv.delete("all")
             w = cv.winfo_width() or 200
             h = cv.winfo_height() or (self._vis * self.ROW)
@@ -5394,6 +6432,11 @@ class FileTable(tk.Frame):
                 if tail:
                     cv.create_text(w - self.PAD, mid, text=tail, anchor="e", font=self._font, fill=fg)
                 cv.create_line(0, y1, w, y1, fill=self._border)
+            if self._drag_to is not None and 0 <= self._drag_to < n and self._drag_i is not None:
+                k = self._drag_to - self._first
+                edge = 1 if self._drag_to > self._drag_i else 0
+                ly = max(1, min(h - 1, (k + edge) * self.ROW))
+                cv.create_line(0, ly, w, ly, fill="#2a6fb0", width=3)
             total = max(1, n)
             self.sb.set(self._first / float(total), min(1.0, (self._first + self._vis) / float(total)))
         except Exception:
@@ -5420,8 +6463,41 @@ class FileTable(tk.Frame):
         self._draw()
         return "break"
 
+    def _motion(self, e):
+        if self._drag_i is None or self._on_move is None or len(self._rows) < 2:
+            return
+        if abs(e.y - self._drag_y) < 8:
+            return
+        to = self.nearest(e.y)
+        if to != self._drag_to:
+            self._drag_to = to
+            try:
+                self.cv.config(cursor="fleur")
+            except Exception:
+                pass
+            self._draw()
+        return "break"
+
+    def _release(self, e):
+        src, dst = self._drag_i, self._drag_to
+        self._drag_i = self._drag_to = None
+        try:
+            self.cv.config(cursor="")
+        except Exception:
+            pass
+        self._draw()
+        if src is None or dst is None or src == dst or self._on_move is None:
+            return
+        try:
+            self._on_move(src, dst)
+        except Exception:
+            pass
+
     def _click(self, e):
-        i = self.nearest(e.y)
+        self._drag_i = self.nearest(e.y)
+        self._drag_y = e.y
+        self._drag_to = None
+        i = self._drag_i
         if 0 <= i < len(self._rows):
             self._sel = {i}
             self._draw()
@@ -5442,4 +6518,7 @@ class FileTable(tk.Frame):
 if __name__ == "__main__":
     if tk is None:
         raise SystemExit("tkinter is required")
+    if "--cleanup" in sys.argv:
+        cleanup_elevated([a for a in sys.argv[sys.argv.index("--cleanup") + 1:] if not a.startswith("-")])
+        raise SystemExit(0)
     App().mainloop()
