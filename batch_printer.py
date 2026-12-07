@@ -312,8 +312,10 @@ def draw_marks(draw, x, y, w, h, dpi):
 _AR = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
 
-def _font(size):
-    for name in ("arial.ttf", "Arial.ttf", "segoeui.ttf", "DejaVuSans.ttf"):
+def _font(size, bold=False):
+    names = ("arialbd.ttf", "Arial Bold.ttf", "segoeuib.ttf", "DejaVuSans-Bold.ttf") if bold \
+        else ("arial.ttf", "Arial.ttf", "segoeui.ttf", "DejaVuSans.ttf")
+    for name in names:
         try:
             return ImageFont.truetype(name, size)
         except Exception:
@@ -324,13 +326,13 @@ def _font(size):
         return ImageFont.load_default()
 
 
-PAGE_NUMBER_PT = 14      # حجم خط رقم الصفحة (بالنقطة)
+PAGE_NUMBER_PT = 16      # حجم خط رقم الصفحة (بالنقطة) - كبير يبان
 
 
 def draw_page_number(tile, number, sc):
     """يكتب رقم الصفحة في منتصف أسفل الصفحة (sc = بكسل لكل point)."""
     d = ImageDraw.Draw(tile)
-    font = _font(max(8, int(PAGE_NUMBER_PT * sc)))
+    font = _font(max(10, int(PAGE_NUMBER_PT * sc)), bold=True)
     text = str(number)
     try:
         w = d.textlength(text, font=font)
@@ -354,8 +356,9 @@ def draw_price_box(img, text, geo):
     except Exception:
         tw, th, ty = len(text) * 6 * k, PRICE_STAMP_PT * k, 0
     bw, bh = tw + 2 * pad_x, th + 2 * pad_y
-    x0 = geo.r - bw
-    y0 = geo.t
+    inset = max(4, int(10 / 25.4 * geo.dpi))    # بعيد 1 سم عن الحرف عشان ما يتقصّش
+    x0 = max(geo.l, geo.r - bw - inset)
+    y0 = geo.t + inset
     d.rectangle([x0, y0, x0 + bw, y0 + bh], fill="white",
                 outline=(70, 70, 70), width=max(1, int(geo.dpi / 300)))
     d.text((x0 + pad_x, y0 + pad_y - ty), text, fill=(30, 30, 30), font=font)
@@ -1114,6 +1117,44 @@ def snmp_pages(host, community="public", oid=SNMP_OID_PAGES, timeout=0.7):
     return None
 
 
+def wmi_pages(name):
+    """عدّاد الورق اللي ويندوز نفسه شايفه للماكينة (WMI). بيشتغل على USB والشبكة."""
+    if not HAS_WIN:
+        return None
+    esc = name.replace('"', '`"')
+    ps = ('$p = Get-CimInstance Win32_Printer -Filter "Name=\'%s\'" -ErrorAction SilentlyContinue; '
+          'if ($p) { $p.PagesPrinted }' % esc)
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                             capture_output=True, timeout=8,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        txt = (out.stdout or b"").decode("utf-8", "ignore").strip()
+        if txt.isdigit():
+            return int(txt)
+    except Exception:
+        return None
+    return None
+
+
+def port_ip(port):
+    """عنوان IP المسجّل على المنفذ في ويندوز (بينفع حتى مع منافذ WSD)."""
+    if not HAS_WIN or not port:
+        return None
+    ps = ('$p = Get-PrinterPort -Name \'%s\' -ErrorAction SilentlyContinue; '
+          'if ($p) { $p.PrinterHostAddress }' % port.replace("'", "''"))
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                             capture_output=True, timeout=8,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        txt = (out.stdout or b"").decode("utf-8", "ignore").strip()
+        m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", txt)
+        if m:
+            return m.group(1)
+    except Exception:
+        return None
+    return None
+
+
 def printer_host(name):
     """IP الماكينة من منفذها في ويندوز، أو None لو المنفذ مش شبكة."""
     try:
@@ -1130,6 +1171,9 @@ def printer_host(name):
     m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", port)
     if m:
         return m.group(1)
+    ip = port_ip(port)                     # المنفذ مش فيه IP مكتوب: نسأل ويندوز
+    if ip:
+        return ip
     up = port.upper()
     if any(k in up for k in ("USB", "LPT", "COM", "PORTPROMPT", "FILE", "WSD", "\\")):
         return None
@@ -1203,25 +1247,132 @@ def wait_job(printer, jid, stop, failover, grace=25):
         win32print.ClosePrinter(hp)
 
 
+SLIDE_AR_MIN, SLIDE_AR_MAX = 1.25, 1.90          # من 4:3 (1.33) لحد 16:9 (1.78) وزيادة شوية
+PAPER_LAND = ((420.0, 297.0), (355.6, 215.9), (297.0, 210.0), (279.4, 215.9),   # A3 / Legal / A4 / Letter
+              (250.0, 176.0), (210.0, 148.0), (148.0, 105.0))                    # B5 / A5 / A6 (مللي)
+
+
+def _paper_size(wmm, hmm):
+    """ورقة طباعة عادية (A4 أو Letter) بالطول أو بالعرض؟ دي مستند مش سلايد."""
+    for pw, ph in PAPER_LAND:
+        if (abs(wmm - pw) <= 3.0 and abs(hmm - ph) <= 3.0) or \
+           (abs(wmm - ph) <= 3.0 and abs(hmm - pw) <= 3.0):
+            return True
+    return False
+
+
+IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".gif"}
+
+
+def _page_ink(page):
+    """(نسبة الصفحة اللي فيها حاجة غير أبيض، أكبر حجم خط) — None لو مش عارفين."""
+    cov = None
+    try:
+        pm = page.get_pixmap(dpi=36, colorspace=fitz.csGRAY)
+        data = pm.samples
+        if data:
+            step = max(1, len(data) // 20000)
+            dark = cnt = 0
+            for i in range(0, len(data), step):
+                cnt += 1
+                if data[i] < 160:
+                    dark += 1
+            cov = (dark / float(cnt)) if cnt else None
+    except Exception:
+        cov = None
+    big = 0.0
+    try:
+        for b in page.get_text("dict").get("blocks", []):
+            for ln in b.get("lines", []):
+                for sp in ln.get("spans", []):
+                    big = max(big, float(sp.get("size") or 0))
+    except Exception:
+        pass
+    return cov, big
+
+
+def _page_words(page):
+    try:
+        return len(page.get_text("words"))
+    except Exception:
+        return 0
+
+
+def _page_is_slide(page):
+    """قرار الصفحة الواحدة: المقاس + مقاس الورق + الشكل + كمية الكلام."""
+    try:
+        r = page.rect
+        w, h = float(r.width), float(r.height)
+        if not w or not h:
+            return False
+        wmm, hmm = w * 25.4 / 72.0, h * 25.4 / 72.0
+        a = max(wmm, hmm) / min(wmm, hmm)
+        score = 0
+        if wmm > hmm:                                            # بالعرض
+            score += 2
+        elif (not _paper_size(wmm, hmm)) and SLIDE_AR_MIN <= a <= SLIDE_AR_MAX:
+            score += 2
+        elif _paper_size(wmm, hmm):                              # مقاس ورقة معروفة
+            score -= 1
+        if _page_words(page) > 0:                                # صفحة فيها نص (مش سكانر)
+            cov, big = _page_ink(page)
+            if (cov is not None and cov >= 0.35) or big >= 24:
+                score += 2                                       # مليانة لون أو خط كبير
+            if _page_words(page) <= 40:
+                score += 1                                       # كلام قليل
+        return score >= 2
+    except Exception:
+        return False
+
+
+def _doc_kind(doc, name=""):
+    """'slides' / 'doc' / 'unsure' — بكل الطرق: نوع الملف، الاسم، المقاس، الشكل، كمية الكلام."""
+    try:
+        n = doc.page_count
+        if not n:
+            return "doc"
+        idx = list(range(n)) if n <= 8 else sorted({round(i * (n - 1) / 7) for i in range(8)})
+        sl = dc = 0
+        for i in idx:
+            if _page_is_slide(doc[i]):
+                sl += 1
+            else:
+                dc += 1
+        tot = sl + dc
+        if not tot:
+            return "doc"
+        share = sl / float(tot)
+        if share >= 0.7:
+            return "slides"
+        if share > 0.3:
+            return "unsure"
+        return "doc"
+    except Exception:
+        return "doc"
+
+
 def _doc_is_slides(doc):
-    """سلايدات بوربوينت لو أغلب الصفحات نسبة 4:3 أو 16:9."""
+    """سلايدات لو أغلب الصفحات بالعرض، أو نسبتها نسبة سلايد (4:3 لحد 16:9) ومش مقاس ورق."""
     try:
         n = doc.page_count
         if not n:
             return False
-        idx = list(range(n)) if n <= 6 else sorted({round(i * (n - 1) / 5) for i in range(6)})
+        idx = list(range(n)) if n <= 8 else sorted({round(i * (n - 1) / 7) for i in range(8)})
         sl = dc = 0
         for i in idx:
             r = doc[i].rect
             w, h = float(r.width), float(r.height)
             if not w or not h:
                 continue
-            a = max(w, h) / min(w, h)
-            if abs(a - 4 / 3.0) <= 0.02 or abs(a - 16 / 9.0) <= 0.03:
+            wmm, hmm = w * 25.4 / 72.0, h * 25.4 / 72.0      # نقاط → مللي
+            a = max(wmm, hmm) / min(wmm, hmm)
+            if wmm > hmm:                                   # أي صفحة بالعرض = سلايد
+                sl += 1
+            elif (not _paper_size(wmm, hmm)) and SLIDE_AR_MIN <= a <= SLIDE_AR_MAX:
                 sl += 1
             else:
                 dc += 1
-        return sl > dc
+        return sl * 10 >= (sl + dc) * 7                       # 70% على الأقل
     except Exception:
         return False
 
@@ -1273,7 +1424,7 @@ def smart_settings(S, doc):
     out["autorotate"] = True
     out["autocenter"] = True
     out["duplex"] = True
-    if _doc_is_slides(doc):
+    if _doc_kind(doc) == "slides":          # نفس قاعدة التصنيف اللي في النافذة
         cfg = S.get("smart_slides") or {}
         try:
             n = int(cfg.get("n") or 4)
@@ -1827,6 +1978,7 @@ class ReportModel:
                 ev.append(("machine_problem", printer, r["note"]))
             r["last_note"] = r["note"]
             if d.get("numbers"):
+                r["src"] = d.get("src", "")
                 r.update(state="printing", phys_ok=True, file=d["file"], file_i=d["file_i"], copy=d["copy"],
                          copies=d["copies"], page=d["page"], done=d["done"], total=d["total"],
                          phys_frac=d.get("frac", 0.0), phys_sheets=d.get("printed_all", 0),
@@ -2072,6 +2224,11 @@ class Runner:
                 c0 = snmp_pages(host)
         except Exception:
             host, c0 = None, None
+        try:                              # عدّاد ويندوز نفسه (بيشتغل على USB كمان)
+            w0 = wmi_pages(printer)
+        except Exception:
+            w0 = None
+        w_last, w_t = w0, 0.0
         while not self.stop.is_set():
             try:
                 jobs = enum_jobs(printer)
@@ -2096,32 +2253,41 @@ class Runner:
                     files_done += 1
                 done_all += p
                 total_all += pl["total"]
-            d = dict(left=left, note=note, numbers=False)
-            if cur is not None and not cur[2]:
+            d = dict(left=left, note=note, numbers=False, src="send")
+            p_all, src_name = None, ""
+            if snap and host and c0 is not None:          # 1) عدّاد الماكينة نفسها على الشبكة
+                c = snmp_pages(host)
+                if c is not None and c >= c0:
+                    p_all, src_name = c - c0, "printer"
+            if p_all is None and snap and w0 is not None:  # 2) عدّاد ويندوز
+                if now - w_t >= 3.0:
+                    w = wmi_pages(printer)
+                    if w is not None:
+                        w_last, w_t = w, now
+                if w_last is not None and w_last > w0:
+                    p_all, src_name = w_last - w0, "windows"
+            if p_all is not None:
+                idx, base = 0, 0
+                while idx < len(snap) - 1 and p_all - base >= snap[idx]["total"]:
+                    base += snap[idx]["total"]
+                    idx += 1
+                pl = snap[idx]
+                p = max(0, min(p_all - base, pl["total"]))
+                i = max(0, min(p, pl["total"] - 1))
+                est = total_all + max(0, n_files - len(snap)) * (total_all / float(len(snap)))
+                d.update(numbers=True, src=src_name, file=pl["file"], file_i=pl["file_i"], copies=pl["copies"],
+                         copy=copy_position(i, pl["n_sheets"], pl["copies"], pl["together"])[0],
+                         page=pl["labels"][i] if i < len(pl["labels"]) else "", done=p, total=pl["total"],
+                         frac=(p_all / est) if est else 0.0, printed_all=p_all, files_done=idx)
+            elif cur is not None and not cur[2]:          # 3) مفيش عدّاد: أرقام الدرايفر
                 pl, p = cur[0], cur[1]
                 i = max(0, min(p, pl["total"] - 1))
                 est = total_all + max(0, n_files - len(snap)) * (total_all / float(len(snap)))
                 d.update(numbers=True, file=pl["file"], file_i=pl["file_i"], copies=pl["copies"],
                          copy=copy_position(i, pl["n_sheets"], pl["copies"], pl["together"])[0],
                          page=pl["labels"][i] if i < len(pl["labels"]) else "", done=p, total=pl["total"],
-                         frac=(done_all / est) if est else 0.0, printed_all=done_all, files_done=files_done)
-            elif host and c0 is not None and snap:
-                # الدرايفر مابيبلّغش بعدد الصفحات: نقراها من عدّاد الماكينة
-                c = snmp_pages(host)
-                if c is not None and c >= c0:
-                    p_all = c - c0
-                    idx, base = 0, 0
-                    while idx < len(snap) - 1 and p_all - base >= snap[idx]["total"]:
-                        base += snap[idx]["total"]
-                        idx += 1
-                    pl = snap[idx]
-                    p = max(0, min(p_all - base, pl["total"]))
-                    i = max(0, min(p, pl["total"] - 1))
-                    est = total_all + max(0, n_files - len(snap)) * (total_all / float(len(snap)))
-                    d.update(numbers=True, file=pl["file"], file_i=pl["file_i"], copies=pl["copies"],
-                             copy=copy_position(i, pl["n_sheets"], pl["copies"], pl["together"])[0],
-                             page=pl["labels"][i] if i < len(pl["labels"]) else "", done=p, total=pl["total"],
-                             frac=(p_all / est) if est else 0.0, printed_all=p_all, files_done=idx)
+                         frac=(done_all / est) if est else 0.0, printed_all=done_all, files_done=files_done,
+                         src="driver")
             self.emit(("rep", "phys", printer, d))
             if left == 0 and sent_all.is_set():
                 return
@@ -3090,6 +3256,9 @@ if tk is not None:
                 txt += "   •   %d failed" % sm["fails"]
             if sm["eta"] is not None:
                 txt += "   •   about %s left" % fmt_dur(sm["eta"])
+            srcs = sorted({r.get("src") for r in m.rows.values() if r.get("src")})
+            if srcs:
+                txt += "   •   counter: %s" % "/".join(srcs)
             self.lb_sum.configure(text=txt)
             self.bar_all.configure(value=sm["frac"] * 100,
                                    style=("RepDone" if (m.announced and not sm["fails"]) else "Rep") + ".Horizontal.TProgressbar")
@@ -3124,7 +3293,7 @@ if tk is not None:
     class App(BaseTk):
         def __init__(self):
             super().__init__()
-            self.title("Print   -   v58")
+            self.title("Print   -   v76")
             self._set_app_icon()
             self.cfg = load_settings()
             self.theme = self.cfg.get("theme") if self.cfg.get("theme") in THEMES else "White"
@@ -3158,6 +3327,7 @@ if tk is not None:
             self.price_mode = {int(k) if str(k).isdigit() else k: v
                                 for k, v in (self.cfg.get("price_mode") or {}).items()}
             self.kind_cache = {}
+            self.kind_override = {}          # اختياره لما الملف يبقى مش واضح
             self.printed_mode = {}          # نوع الطباعة اللي كل ملف اتبعت بيه فعلاً (لحساب السعر)
             self._price_win = None
             self.all_printers = []
@@ -3249,6 +3419,11 @@ if tk is not None:
             st.configure("Seg.Toolbutton", background=P["BTN"], foreground=P["FG"], bordercolor=P["BORDER"],
                          anchor="center", justify="center", padding=(4, 6), relief="flat")
             st.map("Seg.Toolbutton", background=[("selected", P["SEL"]), ("active", P["ACTIVE"])],
+                   foreground=[("selected", P["SELFG"])])
+            st.configure("Mini.Toolbutton", background=P["BTN"], foreground=P["FG"], bordercolor=P["BORDER"],
+                         anchor="center", justify="center", padding=(2, 3), relief="flat",
+                         font=("Segoe UI", 8))
+            st.map("Mini.Toolbutton", background=[("selected", P["SEL"]), ("active", P["ACTIVE"])],
                    foreground=[("selected", P["SELFG"])])
             for k, val in (("*TCombobox*Listbox.background", P["FIELD"]), ("*TCombobox*Listbox.foreground", P["FG"]),
                            ("*TCombobox*Listbox.selectBackground", P["SEL"]),
@@ -3521,6 +3696,8 @@ if tk is not None:
                 self.bind(k, lambda e: self._size_step(-1))
             self.bind("<Control-0>", lambda e: self.set_size("Normal"))
             self.bind("<Delete>", self._on_delete_key)
+            self.bind("<Up>", self._file_key_move)
+            self.bind("<Down>", self._file_key_move)
             self.bind("<Control-MouseWheel>", lambda e: self._size_step(1 if e.delta > 0 else -1))
 
         def _logo_fly(self, _e=None):
@@ -3793,6 +3970,43 @@ if tk is not None:
                 self._pw_queue.append(self.files[i])
                 self._process_passwords()
 
+        def _file_key_move(self, event=None):
+            """سهم فوق / تحت: ينقل الاختيار بين الملفات في القايمة (واللي تحته بيتحدّث زي ما بتدوس بالماوس)."""
+            w = self.focus_get()
+            if isinstance(w, (tk.Entry, tk.Text, ttk.Entry, ttk.Spinbox, ttk.Combobox)):
+                return                      # المستخدم بيكتب في خانة تانية
+            if isinstance(w, tk.Listbox) and w is not self.lb_files:
+                return                      # على قايمة تانية (الطابعات مثلًا)
+            if not self.files:
+                return "break"
+            try:
+                sel = list(self.lb_files.curselection())
+            except Exception:
+                sel = []
+            up = (getattr(event, "keysym", "") or "").lower() == "up"
+            i = (sel[-1] + (-1 if up else 1)) if sel else 0
+            i = max(0, min(i, len(self.files) - 1))
+            try:
+                self.lb_files.selection_clear(0, "end")
+            except Exception:
+                try:
+                    self.lb_files.selection_clear()
+                except Exception:
+                    pass
+            try:
+                self.lb_files.selection_set(i)
+            except Exception:
+                pass
+            try:
+                self.lb_files.see(i)
+            except Exception:
+                pass
+            try:
+                self._on_file_select(None)
+            except Exception:
+                pass
+            return "break"
+
         def _on_delete_key(self, event=None):
             """زرار Delete: يمسح الملفات المختارة من القايمة، أو الطابعة اللي الماوس عليها."""
             w = self.focus_get()
@@ -4050,17 +4264,18 @@ if tk is not None:
             fl.rowconfigure(1, weight=1)
             tbar = ttk.Frame(fl)
             tbar.grid(row=0, column=0, columnspan=3, sticky="w", padx=4, pady=(2, 0))
-            self.btn_groups = ttk.Button(fl, text="Groups  \u25be", width=12, command=self.toggle_file_groups)
+            self.btn_groups = ttk.Button(fl, text="Groups \u25be", width=8, style="Mini.Toolbutton",
+                                         command=self.toggle_file_groups)
             self.btn_groups.grid(row=0, column=3, sticky="e", padx=(0, 6), pady=(2, 0))
             self._tip(self.btn_groups, "جروبات ملفات: احفظ مجموعة PDFs باسم، ودوس عليها تنزل في اللسته على طول")
             self._tbar = tbar
             self._tb = {
-                "number": ttk.Checkbutton(tbar, text="#  Number", variable=v["number"], style="Seg.Toolbutton", width=11),
-                "smart": ttk.Checkbutton(tbar, text="\u26a1  Smart", variable=v["smart"], style="Seg.Toolbutton", width=11),
-                "sizes": ttk.Button(tbar, text="Page sizes", width=10, command=self.open_sizes),
-                "crop": ttk.Button(tbar, text="Crop", width=7, command=self.open_margins),
-                "merge": ttk.Button(tbar, text="Merge", width=8, command=self.open_merge),
-                "price": ttk.Button(tbar, text="Price", width=7, command=self.open_price),
+                "number": ttk.Checkbutton(tbar, text="#  Num", variable=v["number"], style="Mini.Toolbutton", width=6),
+                "smart": ttk.Checkbutton(tbar, text="\u26a1 Smart", variable=v["smart"], style="Mini.Toolbutton", width=7),
+                "sizes": ttk.Button(tbar, text="Sizes", width=5, style="Mini.Toolbutton", command=self.open_sizes),
+                "crop": ttk.Button(tbar, text="Crop", width=4, style="Mini.Toolbutton", command=self.open_margins),
+                "merge": ttk.Button(tbar, text="Merge", width=5, style="Mini.Toolbutton", command=self.open_merge),
+                "price": ttk.Button(tbar, text="Price", width=5, style="Mini.Toolbutton", command=self.open_price),
             }
             self._tip(self._tb["number"], "Add page numbers (bottom center) to files that are not numbered yet")
             self._tip(self._tb["smart"], "Smart print - شغّلها وإطفيها من هنا. وهي شغالة: السلايدات ٢ أو ٤ في الصفحة، "
@@ -4074,6 +4289,10 @@ if tk is not None:
                 _order = list(TB_DEFAULT)
             self._tb_order = _order
             self._tb_pack()
+            try:
+                tbar.bind("<Configure>", lambda e: self._tb_pack())
+            except Exception:
+                pass
             for _k, _w in self._tb.items():
                 _w.bind("<ButtonPress-1>", lambda e, k=_k: self._tb_press(k, e))
                 _w.bind("<B1-Motion>", lambda e, k=_k: self._tb_drag(k, e))
@@ -4097,6 +4316,8 @@ if tk is not None:
                 pass
             try:
                 self.lb_files.cv.bind("<Delete>", self._on_delete_key)
+                self.lb_files.cv.bind("<Up>", self._file_key_move)
+                self.lb_files.cv.bind("<Down>", self._file_key_move)
             except Exception:
                 pass
             self.lb_files.bind("<<ListboxSelect>>", self._on_file_select)
@@ -4185,14 +4406,50 @@ if tk is not None:
             ttk.Button(side, text="Close", width=14, command=self.on_close).pack(fill="x", pady=2)
 
         # ---------- شريط زراير الملفات: سحب الزرار يمين وشمال
-        def _tb_pack(self):
+        def _tb_pack(self, force=False):
+            """زراير الملفات: صف واحد، ولو المساحة ضيقة بيلفّوا على سطرين."""
+            f = getattr(self, "_tbar", None)
+            if f is None:
+                return
+            try:
+                avail = f.winfo_width()
+            except Exception:
+                avail = 0
+            if avail <= 1:
+                avail = 460
+            if not force and getattr(self, "_tb_last", None) is not None \
+                    and abs(self._tb_last - avail) < 8:
+                return
+            self._tb_last = avail
             for k in self._tb_order:
+                w = self._tb.get(k)
+                if w is None:
+                    continue
                 try:
-                    self._tb[k].pack_forget()
+                    w.grid_forget()
                 except Exception:
                     pass
-            for i, k in enumerate(self._tb_order):
-                self._tb[k].pack(side="left", padx=(0 if i == 0 else 6, 0))
+                try:
+                    w.pack_forget()
+                except Exception:
+                    pass
+            x, row, col = 0, 0, 0
+            for k in self._tb_order:
+                w = self._tb.get(k)
+                if w is None:
+                    continue
+                try:
+                    bw = w.winfo_reqwidth()
+                except Exception:
+                    bw = 56
+                if x and x + bw > avail:
+                    row += 1
+                    col = 0
+                    x = 0
+                w.grid(row=row, column=col, sticky="w",
+                       padx=(0 if col == 0 else 4, 0), pady=(2 if row else 0, 0))
+                col += 1
+                x += bw + 4
 
         def _tb_press(self, k, e):
             self._tb_state = {"key": k, "x": e.x_root, "moved": False}
@@ -4231,7 +4488,7 @@ if tk is not None:
                     order.pop(i)
                     order.insert(tgt, k)
                     self._tb_order = order
-                    self._tb_pack()
+                    self._tb_pack(force=True)
             except Exception:
                 pass
 
@@ -4847,28 +5104,18 @@ if tk is not None:
 
         # ---------- الطباعة الذكية: يقرا نوع الملفات ويظبط الإعدادات لوحده
         def _file_kind(self, path):
-            """'slides' لو الصفحات نسبة بوربوينت (4:3 أو 16:9)، و'doc' غير كده."""
+            """'slides' لو الملف بوربوينت، أو أغلب صفحاته عريضة ومش مقاس ورقة عادية. غير كده 'doc'."""
+            ext = os.path.splitext(path)[1].lower()
+            if OFFICE.get(ext) == "ppt":
+                return "slides"
+            if ext in IMG_EXTS:
+                return "doc"                     # الصور بتتطبع كمستندات مش سلايدات
             try:
                 d = open_doc(path)
             except Exception:
                 return "doc"
             try:
-                n = d.page_count
-                if not n:
-                    return "doc"
-                idx = list(range(n)) if n <= 6 else sorted({round(i * (n - 1) / 5) for i in range(6)})
-                votes = collections.Counter()
-                for i in idx:
-                    r = d[i].rect
-                    w, h = float(r.width), float(r.height)
-                    if not w or not h:
-                        continue
-                    a = max(w, h) / min(w, h)
-                    if abs(a - 4 / 3.0) <= 0.02 or abs(a - 16 / 9.0) <= 0.03:
-                        votes["slides"] += 1
-                    else:
-                        votes["doc"] += 1
-                return "slides" if votes["slides"] > votes["doc"] else "doc"
+                return _doc_kind(d, os.path.basename(path))
             except Exception:
                 return "doc"
             finally:
@@ -4878,7 +5125,7 @@ if tk is not None:
                     pass
 
         def _kind_of(self, f):
-            k = self.kind_cache.get(f)
+            k = self.kind_override.get(f) or self.kind_cache.get(f)
             if k is None:
                 k = self._file_kind(f)
                 self.kind_cache[f] = k
@@ -4994,11 +5241,29 @@ if tk is not None:
                     continue
             return None
 
+        def _ask_unsure(self, files):
+            """ملفات مش واضحة: يسأله مرة واحدة، واختياره يمشي على الدفعة."""
+            unsure = [f for f in files if self._kind_of(f) == "unsure"]
+            if not unsure:
+                return
+            names = "\n".join("- " + os.path.basename(f) for f in unsure[:6])
+            if len(unsure) > 6:
+                names += "\n- و %d ملف كمان" % (len(unsure) - 6)
+            ans = messagebox.askyesno(
+                "Smart print",
+                "الملفات دي مش واضحة (مش أغلبها سلايد ولا أغلبها مستند):\n\n%s\n\nتعاملها سلايدات؟" % names)
+            for f in unsure:
+                self.kind_override[f] = "slides" if ans else "doc"
+
         def _scan_kinds(self, files):
             self.config(cursor="watch")
             self.update_idletasks()
             try:
                 kinds = {f: self._file_kind(f) for f in files}
+                self.kind_cache.update(kinds)
+                if any(k == "unsure" for k in kinds.values()):
+                    self._ask_unsure(files)
+                    kinds = {f: self._kind_of(f) for f in files}
             finally:
                 self.config(cursor="")
             n_slides = sum(1 for k in kinds.values() if k == "slides")
@@ -5776,10 +6041,8 @@ if tk is not None:
             self.after(5000, self._after_send)
 
         def _after_send(self):
+            """بعد الإرسال: بنفكّ القفل بس. القايمة تفضل زي ما هي لحد ما تمسحها بإيدك."""
             self._sending = False
-            self.files = []
-            self._reset_slide_cfg()
-            self._refresh_files()
             self.btn_print.config(state="normal", text="OK  (Print)")
 
         # ---------- Crop: إضافة مساحة حوالين الصفحات
@@ -6946,6 +7209,17 @@ class FileTable(tk.Frame):
 
     def size(self):
         return len(self._rows)
+
+    def see(self, i):
+        """يخلي الصف ده ظاهر (بينزّل القايمة لو هو تحت)."""
+        i = int(i)
+        vis = max(1, self._vis)
+        if i < self._first:
+            self._first = i
+        elif i >= self._first + vis:
+            self._first = i - vis + 1
+        self._clamp()
+        self._draw()
 
     # ---------- الرسم والحركة
     @staticmethod
