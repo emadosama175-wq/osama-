@@ -1346,6 +1346,7 @@ def short_text(text, n):
 
 # طرق الطباعة للتسعير: (الاسم، عدد الصفحات على الورقة الواحدة)
 PRICE_MODES = (("Single side", 1), ("Double sides", 2), ("2 slides", 4), ("4 slides", 8))
+TB_DEFAULT = ("number", "smart", "sizes", "crop", "merge", "price")   # ترتيب زراير شريط الملفات
 
 
 def parse_money(text):
@@ -1373,7 +1374,15 @@ def calc_price(pages, per_sheet, price, copies=1, whole=False):
 
 
 def fmt_money(amount):
-    return "{:,.2f}".format(amount)
+    """السعر بيتقرّب لفوق لأقرب جنيه كامل، من غير كسور ومن غير مضاعفات."""
+    try:
+        d = Decimal(str(amount))
+        if d <= 0:
+            return "{:,.0f}".format(Decimal(0))
+        d = d.to_integral_value(rounding=ROUND_CEILING)
+    except Exception:
+        return str(amount)
+    return "{:,.0f}".format(d)
 
 
 def fmt_sheets(sheets):
@@ -2112,39 +2121,39 @@ def format_plan(S, own, printers, count_of, notes=()):
 if tk is not None:
     BaseTk = TkinterDnD.Tk if HAS_DND else tk.Tk
     THEMES = {
-        # فاتح هادي (أوف-وايت دافي بدل الأبيض الصريح)
-        "White": dict(BG="#f2f0ea", FIELD="#faf9f5", BORDER="#c9c5b9", BTN="#e6e3da", FG="#26241f", FG2="#625e55",
-                      SEL="#3d5a80", SELFG="#ffffff", CANVAS="#dcd8cc", TROUGH="#dad6ca", ACTIVE="#d8d4c8",
-                      PRESSED="#c8c3b4", TILE="#faf9f5", TILEBORDER="#bab5a7", TILESUB="#d0d0d0",
+        # فاتح دافي (أوف-وايت)
+        "White": dict(BG="#f4f2ec", FIELD="#fbfaf6", BORDER="#cdc9bd", BTN="#e8e5dd", FG="#26241f", FG2="#625e55",
+                      SEL="#3d5a80", SELFG="#ffffff", CANVAS="#e3e0d7", TROUGH="#e2dfd6", ACTIVE="#ded9cd",
+                      PRESSED="#cfc9bb", TILE="#fbfaf6", TILEBORDER="#c3beb0", TILESUB="#8d8778",
                       GO="#3d5a80", GOACTIVE="#4f6f9a", DARK=0),
-        # رمادي فاتح محايد
-        "Soft Gray": dict(BG="#dcdfe3", FIELD="#eceef1", BORDER="#aeb3ba", BTN="#cfd3d9", FG="#1f2328", FG2="#4f5660",
-                          SEL="#40576f", SELFG="#ffffff", CANVAS="#c6cad0", TROUGH="#c4c8ce", ACTIVE="#c0c5cc",
-                          PRESSED="#b0b6be", TILE="#eceef1", TILEBORDER="#9aa0a8", TILESUB="#d0d0d0",
+        # رمادي محايد
+        "Soft Gray": dict(BG="#eef0f3", FIELD="#f7f8fa", BORDER="#c2c7ce", BTN="#e3e6ea", FG="#1f2328", FG2="#545b65",
+                          SEL="#40576f", SELFG="#ffffff", CANVAS="#dfe2e7", TROUGH="#dee1e6", ACTIVE="#d8dce1",
+                          PRESSED="#c9ced5", TILE="#f7f8fa", TILEBORDER="#b7bcc4", TILESUB="#7b828c",
                           GO="#40576f", GOACTIVE="#566f8a", DARK=0),
-        # لون ورق القراءة (Sepia)
-        "Sepia": dict(BG="#f1e7d0", FIELD="#f9f2e1", BORDER="#cdbf9f", BTN="#e4d8bb", FG="#3a3023", FG2="#6f604a",
-                      SEL="#8a5a2b", SELFG="#ffffff", CANVAS="#dccfae", TROUGH="#dacdab", ACTIVE="#d9cca9",
-                      PRESSED="#c9bb94", TILE="#f9f2e1", TILEBORDER="#bfb08c", TILESUB="#d0d0d0",
+        # ورق القراءة
+        "Sepia": dict(BG="#f3ecdc", FIELD="#faf5e9", BORDER="#d2c5a8", BTN="#e9e0cc", FG="#3a3023", FG2="#6f604a",
+                      SEL="#8a5a2b", SELFG="#ffffff", CANVAS="#e6dcc4", TROUGH="#e5dbc2", ACTIVE="#e0d5b9",
+                      PRESSED="#d2c5a4", TILE="#faf5e9", TILEBORDER="#c4b591", TILESUB="#8b7a5c",
                       GO="#8a5a2b", GOACTIVE="#a06c38", DARK=0),
-        # أخضر هادي (مريح للعين في الشغل الطويل)
-        "Soft Green": dict(BG="#d3e6d5", FIELD="#e6f2e7", BORDER="#9cbb9f", BTN="#c3dac6", FG="#1c2b1f", FG2="#46604a",
-                           SEL="#2f6b45", SELFG="#ffffff", CANVAS="#bcd3bf", TROUGH="#bbd2be", ACTIVE="#b5cfb9",
-                           PRESSED="#a5c2a9", TILE="#e6f2e7", TILEBORDER="#8fb094", TILESUB="#d0d0d0",
+        # أخضر هادي
+        "Soft Green": dict(BG="#eaf1ea", FIELD="#f5faf5", BORDER="#b9cdbb", BTN="#deeade", FG="#1c2b1f", FG2="#4b6550",
+                           SEL="#2f6b45", SELFG="#ffffff", CANVAS="#dbe7dc", TROUGH="#dae6db", ACTIVE="#d4e2d5",
+                           PRESSED="#c5d8c7", TILE="#f5faf5", TILEBORDER="#adc4b0", TILESUB="#6f8a74",
                            GO="#2f6b45", GOACTIVE="#3f8159", DARK=0),
-        # داكن رمادي (مش أسود صريح)
-        "Slate": dict(BG="#2b2e33", FIELD="#363a41", BORDER="#4b5059", BTN="#3a3e46", FG="#dfe2e6", FG2="#a3a9b2",
-                      SEL="#3f6cb4", SELFG="#ffffff", CANVAS="#202226", TROUGH="#363a41", ACTIVE="#464b54",
-                      PRESSED="#535963", TILE="#363a41", TILEBORDER="#5a606b", TILESUB="#d0d0d0",
+        # داكن رمادي
+        "Slate": dict(BG="#2c3036", FIELD="#373b42", BORDER="#4e535c", BTN="#3b3f47", FG="#dfe2e6", FG2="#a3a9b2",
+                      SEL="#3f6cb4", SELFG="#ffffff", CANVAS="#212429", TROUGH="#373b42", ACTIVE="#464b54",
+                      PRESSED="#535963", TILE="#373b42", TILEBORDER="#5a606b", TILESUB="#8b9098",
                       GO="#3f6cb4", GOACTIVE="#5580c8", DARK=1),
-        # داكن مائل للأزرق
-        "Midnight": dict(BG="#111827", FIELD="#1b2536", BORDER="#33415a", BTN="#243049", FG="#d9e3f2", FG2="#93a4bf",
-                         SEL="#2563eb", SELFG="#ffffff", CANVAS="#0a0f1a", TROUGH="#1b2536", ACTIVE="#2f3d5a",
-                         PRESSED="#3a4a6b", TILE="#1b2536", TILEBORDER="#42536f", TILESUB="#d0d0d0",
+        # داكن أزرق
+        "Midnight": dict(BG="#1b2333", FIELD="#232d40", BORDER="#3a4763", BTN="#28324a", FG="#d9e3f2", FG2="#93a4bf",
+                         SEL="#2563eb", SELFG="#ffffff", CANVAS="#131a27", TROUGH="#232d40", ACTIVE="#2f3d5a",
+                         PRESSED="#3a4a6b", TILE="#232d40", TILEBORDER="#46587a", TILESUB="#7d8ea8",
                          GO="#2563eb", GOACTIVE="#4a7df0", DARK=1),
-        "Black": dict(BG="#121212", FIELD="#262626", BORDER="#3d3d3d", BTN="#2d2d2d", FG="#ececec", FG2="#9aa0a6",
-                      SEL="#2f6fdb", SELFG="#ffffff", CANVAS="#0a0a0a", TROUGH="#262626", ACTIVE="#3a3a3a",
-                      PRESSED="#454545", TILE="#1e1e1e", TILEBORDER="#4a4a4a", TILESUB="#d0d0d0",
+        "Black": dict(BG="#17181a", FIELD="#232427", BORDER="#3d3e43", BTN="#2a2b2f", FG="#ececec", FG2="#9aa0a6",
+                      SEL="#2f6fdb", SELFG="#ffffff", CANVAS="#0e0f10", TROUGH="#232427", ACTIVE="#34363a",
+                      PRESSED="#404247", TILE="#1f2022", TILEBORDER="#4a4b50", TILESUB="#8b8d92",
                       GO="#2f6fdb", GOACTIVE="#4b86ec", DARK=1),
     }
     SIZES = {"Small": 8, "Normal": 9, "Large": 11, "Extra large": 13}
@@ -2342,7 +2351,7 @@ if tk is not None:
     class App(BaseTk):
         def __init__(self):
             super().__init__()
-            self.title("Print   -   v20")
+            self.title("Print   -   v30")
             self._set_app_icon()
             self.cfg = load_settings()
             self.theme = self.cfg.get("theme") if self.cfg.get("theme") in THEMES else "White"
@@ -2369,6 +2378,8 @@ if tk is not None:
             self._slide_cfg = self.cfg.get("slide_cfg") if isinstance(self.cfg.get("slide_cfg"), dict) else None
             self.price_stamp = tk.BooleanVar(value=bool(self.cfg.get("price_stamp", False)))
             self.price_map = {}
+            self.price_mode = {}
+            self.kind_cache = {}
             self._price_win = None
             self.all_printers = []
             self.hidden = set(x for x in (self.cfg.get("hidden") or []) if isinstance(x, str))
@@ -2642,7 +2653,8 @@ if tk is not None:
                     "sheet_price": self.sheet_price.get(), "price_stamp": bool(self.price_stamp.get()),
                     "slide_cfg": self._slide_cfg,
                     "sel": sorted(self.sel), "geometry": self.geometry(), "groups": self.groups, "hidden": sorted(self.hidden),
-                    "labels": self.labels, "aliases": self.aliases}
+                    "labels": self.labels, "aliases": self.aliases,
+                    "tb_order": list(getattr(self, "_tb_order", ()))}
 
         def save_now(self):
             try:
@@ -3109,31 +3121,43 @@ if tk is not None:
             fl.rowconfigure(1, weight=1)
             tbar = ttk.Frame(fl)
             tbar.grid(row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(2, 0))
-            nb = ttk.Checkbutton(tbar, text="#  Number", variable=v["number"], style="Seg.Toolbutton", width=11)
-            nb.pack(side="left")
-            self._tip(nb, "Add page numbers (bottom center) to files that are not numbered yet")
-            smb = ttk.Checkbutton(tbar, text="\u26a1  Smart", variable=v["smart"], style="Seg.Toolbutton", width=11)
-            smb.pack(side="left", padx=(6, 0))
-            self._tip(smb, "Smart print - شغّلها وإطفيها من هنا. وهي شغالة: السلايدات ٢ أو ٤ في الصفحة، "
-                           "والمستندات طول ووش وضهر، والكل بيطبع من دوسة Print واحدة")
-            szb = ttk.Button(tbar, text="Page sizes", width=10, command=self.open_sizes)
-            szb.pack(side="left", padx=(6, 0))
-            self._tip(szb, "غيّر مقاس صفحات الملفات لمقاس تختاره (أو تضيف مقاس جديد) واحفظها كملفات جديدة")
-            crb = ttk.Button(tbar, text="Crop", width=7, command=self.open_margins)
-            crb.pack(side="left", padx=(6, 0))
-            self._tip(crb, "زوّد مساحة فاضية حوالين الصفحات: فوق / تحت / شمال / يمين، لكل الصفحات أو الفردية أو الزوجية")
-            mb = ttk.Button(tbar, text="Merge", width=8, command=self.open_merge)
-            mb.pack(side="left", padx=(6, 0))
-            pb_ = ttk.Button(tbar, text="Price", width=7, command=self.open_price)
-            pb_.pack(side="left", padx=(6, 0))
-            self._tip(pb_, "Price calculator: sheet price x pages (single / double sides / 2 slides / 4 slides)")
-            self._tip(mb, "Merge PDF / Word / Excel / PowerPoint / photos into ONE PDF, ordered by file number (1, 2, 3 ...)")
+            self._tbar = tbar
+            self._tb = {
+                "number": ttk.Checkbutton(tbar, text="#  Number", variable=v["number"], style="Seg.Toolbutton", width=11),
+                "smart": ttk.Checkbutton(tbar, text="\u26a1  Smart", variable=v["smart"], style="Seg.Toolbutton", width=11),
+                "sizes": ttk.Button(tbar, text="Page sizes", width=10, command=self.open_sizes),
+                "crop": ttk.Button(tbar, text="Crop", width=7, command=self.open_margins),
+                "merge": ttk.Button(tbar, text="Merge", width=8, command=self.open_merge),
+                "price": ttk.Button(tbar, text="Price", width=7, command=self.open_price),
+            }
+            self._tip(self._tb["number"], "Add page numbers (bottom center) to files that are not numbered yet")
+            self._tip(self._tb["smart"], "Smart print - شغّلها وإطفيها من هنا. وهي شغالة: السلايدات ٢ أو ٤ في الصفحة، "
+                                         "والمستندات طول ووش وضهر، والكل بيطبع من دوسة Print واحدة")
+            self._tip(self._tb["sizes"], "غيّر مقاس صفحات الملفات لمقاس تختاره (أو تضيف مقاس جديد) واحفظها كملفات جديدة")
+            self._tip(self._tb["crop"], "زوّد مساحة فاضية حوالين الصفحات: فوق / تحت / شمال / يمين، لكل الصفحات أو الفردية أو الزوجية")
+            self._tip(self._tb["merge"], "Merge PDF / Word / Excel / PowerPoint / photos into ONE PDF, ordered by file number (1, 2, 3 ...)")
+            self._tip(self._tb["price"], "Price calculator: sheet price x pages (single / double sides / 2 slides / 4 slides)")
+            _order = self.cfg.get("tb_order")
+            if not isinstance(_order, list) or sorted(_order) != sorted(self._tb):
+                _order = list(TB_DEFAULT)
+            self._tb_order = _order
+            self._tb_pack()
+            for _k, _w in self._tb.items():
+                _w.bind("<ButtonPress-1>", lambda e, k=_k: self._tb_press(k, e))
+                _w.bind("<B1-Motion>", lambda e, k=_k: self._tb_drag(k, e))
+                _w.bind("<ButtonRelease-1>", lambda e, k=_k: self._tb_release(k, e))
             lbf = ttk.Frame(fl)
             lbf.grid(row=1, column=0, columnspan=4, sticky="nsew", padx=4, pady=4)
-            self.lb_files = tk.Listbox(lbf, height=3, exportselection=False)
-            sbar = ttk.Scrollbar(lbf, orient="vertical", command=self.lb_files.yview)
-            self.lb_files.config(yscrollcommand=sbar.set)
-            sbar.pack(side="right", fill="y")
+            self._ft = True
+            try:
+                self.lb_files = FileTable(lbf, height=9)
+            except Exception:
+                self._ft = False
+                self.lb_files = tk.Listbox(lbf, height=3, exportselection=False)
+            if not self._ft:
+                sbar = ttk.Scrollbar(lbf, orient="vertical", command=self.lb_files.yview)
+                self.lb_files.config(yscrollcommand=sbar.set)
+                sbar.pack(side="right", fill="y")
             self.lb_files.pack(side="left", fill="both", expand=True)
             self.lb_files.bind("<<ListboxSelect>>", self._on_file_select)
             self.lb_files.bind("<Double-Button-1>", self._on_file_dblclick)
@@ -3218,6 +3242,74 @@ if tk is not None:
             self.btn_print.pack(fill="x", pady=(2, 6))
             ttk.Button(side, text="Stop", width=14, command=self.on_stop).pack(fill="x", pady=2)
             ttk.Button(side, text="Close", width=14, command=self.on_close).pack(fill="x", pady=2)
+
+        # ---------- شريط زراير الملفات: سحب الزرار يمين وشمال
+        def _tb_pack(self):
+            for k in self._tb_order:
+                try:
+                    self._tb[k].pack_forget()
+                except Exception:
+                    pass
+            for i, k in enumerate(self._tb_order):
+                self._tb[k].pack(side="left", padx=(0 if i == 0 else 6, 0))
+
+        def _tb_press(self, k, e):
+            self._tb_state = {"key": k, "x": e.x_root, "moved": False}
+            return "break"
+
+        def _tb_drag(self, k, e):
+            st = getattr(self, "_tb_state", None)
+            if not st or st.get("key") != k:
+                return "break"
+            if not st["moved"] and abs(e.x_root - st["x"]) < 8:
+                return "break"
+            st["moved"] = True
+            self._tb_slide(k, e.x_root)
+            return "break"
+
+        def _tb_slide(self, k, x_root):
+            try:
+                x = x_root - self._tbar.winfo_rootx()
+                order = list(self._tb_order)
+                i = order.index(k)
+                tgt, hit = i, False
+                for j, key in enumerate(order):
+                    w = self._tb[key]
+                    if not w.winfo_ismapped():
+                        continue
+                    if w.winfo_x() <= x <= w.winfo_x() + w.winfo_width():
+                        tgt, hit = j, True
+                        break
+                if not hit:
+                    last, first = self._tb[order[-1]], self._tb[order[0]]
+                    if x > last.winfo_x() + last.winfo_width():
+                        tgt = len(order) - 1
+                    elif x < first.winfo_x():
+                        tgt = 0
+                if tgt != i:
+                    order.pop(i)
+                    order.insert(tgt, k)
+                    self._tb_order = order
+                    self._tb_pack()
+            except Exception:
+                pass
+
+        def _tb_release(self, k, e):
+            st = getattr(self, "_tb_state", None)
+            self._tb_state = None
+            if st and st.get("key") == k:
+                if st["moved"]:
+                    try:
+                        self.save_now()
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        self._tb[k].invoke()
+                    except Exception:
+                        pass
+            return "break"
+
 
         def _show_handling(self):
             for k, p in self.panels.items():
@@ -3555,9 +3647,10 @@ if tk is not None:
                 copies0 = max(1, int(self.v["copies"].get()))
             except Exception:
                 copies0 = 1
-            v_copies, v_whole = tk.StringVar(value=str(copies0)), tk.BooleanVar(value=False)
+            v_copies = tk.StringVar(value=str(copies0))
             v_all = tk.IntVar(value=1)                 # الوضع الافتراضي: وجهين (÷2)
             rowvars, cells, sig, dmode = {}, {}, [None], [1]
+            kinds_map = {}
             big = tkfont.Font(font=self.f_bold)
             big.configure(size=18)
             COLS = (("File", 0), ("Pages", 1), ("", 2), ("", 3), ("", 4), ("", 5), ("Price (EGP)", 6))
@@ -3569,8 +3662,6 @@ if tk is not None:
             e_price = ttk.Entry(top, textvariable=self.sheet_price, width=9, justify="center")
             e_price.pack(side="left", padx=6)
             ttk.Label(top, text="EGP  (جنيه)      e.g. 0.50 = 50 piasters").pack(side="left")
-            ttk.Checkbutton(top, text="Round up to whole sheets", variable=v_whole,
-                            command=lambda: recalc()).pack(side="right")
             e_cop = ttk.Entry(top, textvariable=v_copies, width=5, justify="center")
             e_cop.pack(side="right", padx=(4, 16))
             ttk.Label(top, text="Copies:").pack(side="right")
@@ -3599,10 +3690,12 @@ if tk is not None:
                 fr.columnconfigure(1, minsize=70)
                 for c in (2, 3, 4, 5):
                     fr.columnconfigure(c, minsize=122)
-                fr.columnconfigure(6, minsize=100)
+                fr.columnconfigure(6, minsize=64)
+                fr.columnconfigure(7, minsize=100)
             ttk.Label(hdr, text="File", font=self.f_bold).grid(row=0, column=0, sticky="w", padx=4)
             ttk.Label(hdr, text="Pages", font=self.f_bold).grid(row=0, column=1)
-            ttk.Label(hdr, text="Price (EGP)", font=self.f_bold, anchor="e").grid(row=0, column=6, sticky="e", padx=4)
+            ttk.Label(hdr, text="Sheets", font=self.f_bold).grid(row=0, column=6)
+            ttk.Label(hdr, text="Price (EGP)", font=self.f_bold, anchor="e").grid(row=0, column=7, sticky="e", padx=4)
 
             def apply_all():
                 dmode[0] = max(0, v_all.get())
@@ -3613,7 +3706,16 @@ if tk is not None:
             for i, (nm, div) in enumerate(PRICE_MODES):
                 ttk.Radiobutton(hdr, text="%s  (\u00f7%d)" % (nm, div), variable=v_all, value=i,
                                 command=apply_all).grid(row=0, column=2 + i, sticky="w")
-            ttk.Separator(hdr, orient="horizontal").grid(row=1, column=0, columnspan=7, sticky="ew", pady=(4, 0))
+
+            def auto_all():
+                for f, var in rowvars.items():
+                    var.set(2 if kinds_map.get(f) == "slides" else 1)
+                v_all.set(-1)
+                recalc()
+
+            ttk.Button(hdr, text="Auto by file type  (\u0623\u0648\u062a\u0648\u0645\u0627\u062a\u064a\u0643 \u062d\u0633\u0628 \u0627\u0644\u0646\u0648\u0639)",
+                       command=auto_all).grid(row=1, column=0, columnspan=8, sticky="w", pady=(6, 0))
+            ttk.Separator(hdr, orient="horizontal").grid(row=2, column=0, columnspan=8, sticky="ew", pady=(4, 0))
 
             # ---- تحت: الإجمالي
             foot = ttk.Frame(win)
@@ -3632,7 +3734,7 @@ if tk is not None:
                 price = parse_money(self.sheet_price.get())
                 cps = parse_money(v_copies.get())
                 copies = int(cps) if (cps is not None and cps >= 1) else 1
-                whole = v_whole.get()
+                whole = True   # الورق بيتحسب ورق كامل دايماً، مش كسور
                 total, n_pages, n_sheets, n_files, pending = Decimal("0"), 0, Decimal("0"), 0, 0
                 new_map = {}
                 for f, w in cells.items():
@@ -3642,10 +3744,13 @@ if tk is not None:
                         for r in w["radios"]:
                             r.config(text="-")
                         w["price"].config(text="-")
+                        w["sheets"].config(text="-")
                         continue
                     for i, (nm, div) in enumerate(PRICE_MODES):
                         w["radios"][i].config(text=fmt_money(calc_price(pages, div, price, copies, whole)[1]))
+                    self.price_mode[f] = rowvars[f].get()
                     sheets, amt = calc_price(pages, PRICE_MODES[rowvars[f].get()][1], price, copies, whole)
+                    w["sheets"].config(text=fmt_sheets(sheets))
                     w["price"].config(text=fmt_money(amt))
                     new_map[f] = amt
                     total += amt
@@ -3673,23 +3778,35 @@ if tk is not None:
                 for ch in inner.winfo_children():
                     ch.destroy()
                 cells.clear()
+                self.config(cursor="watch")
+                self.update_idletasks()
+                try:
+                    kinds = {f: self._kind_of(f) for f in self.files}
+                finally:
+                    self.config(cursor="")
+                kinds_map.clear()
+                kinds_map.update(kinds)
                 for r, f in enumerate(self.files):
-                    var = rowvars.setdefault(f, tk.IntVar(value=dmode[0]))
+                    slide = kinds.get(f) == "slides"
+                    var = rowvars.setdefault(f, tk.IntVar(value=self.price_mode.get(f, 2 if slide else 1)))
                     w = {"radios": []}
-                    ttk.Label(inner, text=short_text(os.path.basename(f), 38), anchor="w").grid(
-                        row=r, column=0, sticky="ew", padx=4, pady=3)
+                    ttk.Label(inner, text="%s   (%s)" % (short_text(os.path.basename(f), 32),
+                                                         "سلايد" if slide else "مستند"),
+                              anchor="w").grid(row=r, column=0, sticky="ew", padx=4, pady=3)
                     pg = self.pages.get(f)
                     ttk.Label(inner, text="..." if pg is None else str(pg), anchor="center").grid(row=r, column=1)
                     for i in range(len(PRICE_MODES)):
                         rb = ttk.Radiobutton(inner, text="-", variable=var, value=i, command=recalc)
                         rb.grid(row=r, column=2 + i, sticky="w")
                         w["radios"].append(rb)
+                    w["sheets"] = ttk.Label(inner, text="-", anchor="center")
+                    w["sheets"].grid(row=r, column=6)
                     w["price"] = ttk.Label(inner, text="-", font=self.f_bold, anchor="e")
-                    w["price"].grid(row=r, column=6, sticky="e", padx=4)
+                    w["price"].grid(row=r, column=7, sticky="e", padx=4)
                     cells[f] = w
                 if not self.files:
                     ttk.Label(inner, text="No files yet - add the files to the main list and they appear here.",
-                              anchor="w").grid(row=0, column=0, columnspan=7, sticky="ew", padx=4, pady=12)
+                              anchor="w").grid(row=0, column=0, columnspan=8, sticky="ew", padx=4, pady=12)
                 recalc()
 
             def poll():
@@ -3749,6 +3866,13 @@ if tk is not None:
                     d.close()
                 except Exception:
                     pass
+
+        def _kind_of(self, f):
+            k = self.kind_cache.get(f)
+            if k is None:
+                k = self._file_kind(f)
+                self.kind_cache[f] = k
+            return k
 
         def _slide_dialog(self, head, lang0=None):
             """نافذة السلايدات: ٢ ولا ٤، وعربي ولا إنجليزي. ترجع {"n": "2"|"4", "lang": "ar"|"en"} أو None."""
@@ -4210,22 +4334,58 @@ if tk is not None:
                 self.save_now()
 
         # ---------- عدد صفحات كل ملف + الإجمالي
-        def _row_text(self, f):
+        def _row_parts(self, f):
+            """اسم الملف، والنص اللي بيتحاذى على اليمين (عدد الصفحات)."""
             name = os.path.basename(f)
             n = self.pages.get(f)
             if f in self.locked and not n:
-                return name + "   (password required - double-click to enter it)"
+                return name, "password"
             if n is not None:
-                return name + "   (%d page%s)" % (n, "" if n == 1 else "s")
+                return name, "%d page%s" % (n, "" if n == 1 else "s")
             if os.path.splitext(f)[1].lower() in OFFICE:
                 st = self.office_state.get(f)
-                return name + ("   (converting...)" if st == "pending" else
-                               "   (conversion failed)" if st == "failed" else "   (...)")
-            return name + "   (...)"
+                return name, ("converting..." if st == "pending" else
+                              "conversion failed" if st == "failed" else "...")
+            return name, "..."
+
+        def _list_font(self):
+            f = self.lb_files.cget("font")
+            key = str(f)
+            if getattr(self, "_lbf_key", None) != key:
+                self._lbf = None
+                try:
+                    if isinstance(f, str) and f in tkfont.names(self):
+                        self._lbf = tkfont.nametofont(f, root=self)
+                    else:
+                        self._lbf = tkfont.Font(root=self, font=f)
+                except Exception:
+                    self._lbf = None
+                self._lbf_key = key
+            return self._lbf
+
+        def _row_text(self, f):
+            """الصف: الاسم على الشمال، وعدد الصفحات في عمود واحد على اليمين."""
+            name, tail = self._row_parts(f)
+            fnt = self._list_font()
+            if not fnt:
+                return name + "   " + tail
+            try:
+                sp = fnt.measure(" ") or 4
+                nw, tw = fnt.measure(name), fnt.measure(tail)
+                target = getattr(self, "_row_px", 0) or 360
+                k = int(round((target - nw - tw) / float(sp)))
+                if k < 2:
+                    k = 2
+                return name + (" " * k) + tail
+            except Exception:
+                return name + "   " + tail
 
         def _refresh_row(self, f):
             if f in self.files:
                 i = self.files.index(f)
+                if getattr(self, "_ft", False):
+                    self.lb_files.set_row(i, *self._row_parts(f))
+                    return
                 was = i in self.lb_files.curselection()
                 self.lb_files.delete(i)
                 self.lb_files.insert(i, self._row_text(f))
@@ -4323,7 +4483,21 @@ if tk is not None:
             threading.Thread(target=work, daemon=True).start()
 
         def _refresh_files(self):
+            if getattr(self, "_ft", False):
+                self.lb_files.set_rows([self._row_parts(f) for f in self.files])
+                self._update_total()
+                if self.files:
+                    self.lb_files.selection_set(0)
+                    self.load_doc(self.files[0])
+                else:
+                    self.load_doc(None)
+                return
             self.lb_files.delete(0, "end")
+            try:
+                w = self.lb_files.winfo_width()
+                self._row_px = (w - 26) if w > 140 else 360
+            except Exception:
+                self._row_px = 360
             for f in self.files:
                 self.lb_files.insert("end", self._row_text(f))
             self._update_total()
@@ -5023,6 +5197,246 @@ if tk is not None:
             except queue.Empty:
                 pass
             self.after(150, self._drain)
+
+
+class FileTable(tk.Frame):
+    """قايمة ملفات بخطوط بين الصفوف، بنفس أوامر الـ Listbox اللي البرنامج بيستخدمها."""
+
+    PAD = 10
+
+    def __init__(self, master, height=9, **kw):
+        super().__init__(master, **kw)
+        self._rows = []
+        self._sel = set()
+        self._fg_over = {}
+        self._first = 0
+        self._vis = max(1, height)
+        self._bg, self._fg = "#ffffff", "#1a1a1a"
+        self._selbg, self._selfg = "#cfe3f7", "#1a1a1a"
+        self._border = "#a0a0a0"
+        self._on_sel = None
+        self._on_dbl = None
+        self._on_drop_cb = None
+        self._font = tkfont.nametofont("TkDefaultFont")
+        self.ROW = max(20, int(self._font.metrics("linespace")) + 10)
+        self.cv = tk.Canvas(self, highlightthickness=1, bd=0, bg=self._bg, width=120,
+                            height=max(3, height) * self.ROW,
+                            highlightbackground=self._border, highlightcolor=self._border)
+        self.sb = ttk.Scrollbar(self, orient="vertical", command=self._scroll)
+        self.sb.pack(side="right", fill="y")
+        self.cv.pack(side="left", fill="both", expand=True)
+        self.cv.bind("<Configure>", lambda e: self._draw())
+        self.cv.bind("<Button-1>", self._click)
+        self.cv.bind("<Double-Button-1>", self._dbl)
+        self.cv.bind("<MouseWheel>", self._wheel)
+        self.cv.bind("<Button-4>", lambda e: self._scroll("scroll", -1, "units"))
+        self.cv.bind("<Button-5>", lambda e: self._scroll("scroll", 1, "units"))
+        try:
+            if HAS_DND:
+                for w in (self, self.cv):
+                    w.drop_target_register(DND_FILES)
+                super().dnd_bind("<<Drop>>", self._drop_event)
+                self.cv.dnd_bind("<<Drop>>", self._drop_event)
+        except Exception:
+            pass
+
+    # ---------- أوامر متوافقة مع الـ Listbox
+    def bind(self, seq=None, func=None, add=None):
+        if seq == "<<ListboxSelect>>":
+            self._on_sel = func
+            return None
+        if seq == "<Double-Button-1>":
+            self._on_dbl = func
+            return None
+        if seq == "<<Drop>>":
+            self._on_drop_cb = func
+            return None
+        return super().bind(seq, func, add)
+
+    def dnd_bind(self, seq=None, func=None, add=None):
+        if seq == "<<Drop>>":
+            self._on_drop_cb = func
+        return None
+
+    def _drop_event(self, e):
+        if self._on_drop_cb:
+            try:
+                return self._on_drop_cb(e)
+            except Exception:
+                pass
+        return None
+
+    def cget(self, key):
+        if key == "font":
+            return self._font
+        return super().cget(key)
+
+    def config(self, **kw):
+        for src, dst in (("bg", "_bg"), ("background", "_bg"), ("fg", "_fg"), ("foreground", "_fg"),
+                         ("selectbackground", "_selbg"), ("selectforeground", "_selfg"),
+                         ("highlightbackground", "_border"), ("highlightcolor", "_border")):
+            if src in kw:
+                setattr(self, dst, kw.pop(src))
+        for junk in ("borderwidth", "highlightthickness", "relief", "font"):
+            kw.pop(junk, None)
+        try:
+            self.cv.configure(bg=self._bg, highlightbackground=self._border, highlightcolor=self._border)
+            super().configure(bg=self._bg)
+        except Exception:
+            pass
+        if kw:
+            try:
+                super().configure(**kw)
+            except Exception:
+                pass
+        self._draw()
+
+    configure = config
+
+    def set_rows(self, rows):
+        self._rows = [(str(a), str(b)) for a, b in rows]
+        self._sel = set(i for i in self._sel if i < len(self._rows))
+        self._clamp()
+        self._draw()
+
+    def set_row(self, i, name, tail):
+        if 0 <= i < len(self._rows):
+            self._rows[i] = (str(name), str(tail))
+            self._draw()
+
+    def insert(self, index, value):
+        if isinstance(value, (tuple, list)):
+            name, tail = value[0], value[1]
+        else:
+            name, tail = self._split(str(value))
+        row = (str(name), str(tail))
+        if index == "end" or not isinstance(index, int) or index >= len(self._rows):
+            self._rows.append(row)
+        else:
+            self._rows.insert(max(0, index), row)
+        self._clamp()
+        self._draw()
+
+    def delete(self, first, last=None):
+        if last is None:
+            if isinstance(first, int) and 0 <= first < len(self._rows):
+                del self._rows[first]
+                self._sel = set((i - 1 if i > first else i) for i in self._sel if i != first)
+        else:
+            self._rows = []
+            self._sel = set()
+            self._fg_over = {}
+        self._clamp()
+        self._draw()
+
+    def curselection(self):
+        return tuple(sorted(i for i in self._sel if i < len(self._rows)))
+
+    def selection_set(self, i):
+        if isinstance(i, (list, tuple, set)):
+            self._sel = set(int(x) for x in i)
+        else:
+            self._sel = {int(i)}
+        self._draw()
+
+    def selection_clear(self, *a):
+        self._sel = set()
+        self._draw()
+
+    def itemconfig(self, i, **kw):
+        if "foreground" in kw:
+            self._fg_over[int(i)] = kw["foreground"]
+            self._draw()
+
+    def nearest(self, y):
+        if not self._rows:
+            return 0
+        i = self._first + int(max(0, y) // self.ROW)
+        return max(0, min(i, len(self._rows) - 1))
+
+    def size(self):
+        return len(self._rows)
+
+    # ---------- الرسم والحركة
+    @staticmethod
+    def _split(text):
+        t = str(text).rstrip()
+        for k in range(len(t) - 1, 0, -1):
+            if t[k] == " " and t[k - 1] == " ":
+                return t[:k].rstrip(), t[k:].strip()
+        return t, ""
+
+    def _clamp(self):
+        mx = max(0, len(self._rows) - max(1, self._vis))
+        self._first = max(0, min(self._first, mx))
+
+    def _draw(self):
+        cv = self.cv
+        try:
+            self.ROW = max(20, int(self._font.metrics("linespace")) + 10)
+            cv.delete("all")
+            w = cv.winfo_width() or 200
+            h = cv.winfo_height() or (self._vis * self.ROW)
+            self._vis = max(1, int(h // self.ROW))
+            self._clamp()
+            n = len(self._rows)
+            for k in range(self._vis):
+                i = self._first + k
+                if i >= n:
+                    break
+                y0, y1 = k * self.ROW, (k + 1) * self.ROW
+                if i in self._sel:
+                    cv.create_rectangle(0, y0, w, y1, fill=self._selbg, outline="")
+                name, tail = self._rows[i]
+                fg = self._selfg if i in self._sel else self._fg_over.get(i, self._fg)
+                mid = (y0 + y1) // 2
+                cv.create_text(self.PAD, mid, text=name, anchor="w", font=self._font, fill=fg)
+                if tail:
+                    cv.create_text(w - self.PAD, mid, text=tail, anchor="e", font=self._font, fill=fg)
+                cv.create_line(0, y1, w, y1, fill=self._border)
+            total = max(1, n)
+            self.sb.set(self._first / float(total), min(1.0, (self._first + self._vis) / float(total)))
+        except Exception:
+            pass
+
+    def _scroll(self, *args):
+        if not args:
+            return
+        if args[0] == "moveto":
+            self._first = int(round(float(args[1]) * max(1, len(self._rows))))
+        elif args[0] == "scroll":
+            step = int(args[1])
+            if len(args) > 2 and args[2] == "pages":
+                step *= max(1, self._vis)
+            self._first += step
+        self._clamp()
+        self._draw()
+
+    def _wheel(self, e):
+        d = getattr(e, "delta", 0) or 0
+        if d:
+            self._first -= int(d / 120)
+        self._clamp()
+        self._draw()
+        return "break"
+
+    def _click(self, e):
+        i = self.nearest(e.y)
+        if 0 <= i < len(self._rows):
+            self._sel = {i}
+            self._draw()
+            if self._on_sel:
+                try:
+                    self._on_sel(None)
+                except Exception:
+                    pass
+
+    def _dbl(self, e):
+        if self._on_dbl:
+            try:
+                self._on_dbl(e)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
