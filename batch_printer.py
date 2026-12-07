@@ -13,6 +13,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -922,8 +923,9 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=Non
                            outline="black", width=max(1, int(geo.dpi / 150)))
         if S["bleed"]:
             draw_marks(draw, pl["x"], pl["y"], pl["w"], pl["h"], geo.dpi)
-    if S["bw"] or S["gray"]:     # الورق أسود وأبيض خالص، والصور بس رمادي
+    if S["bw"] or S["gray"]:     # أبيض وأسود خالص: الكلام والصور
         img = bw_page(img)
+        img = img.convert("L").convert("1")      # الصور كمان بتبقى أبيض وأسود بتدريج نقطي
     return img
 
 
@@ -1018,6 +1020,123 @@ DONE_JOB = 0x80 | 0x100 | 0x1000
 # حالات شغل الطابعة اللي تهم المستخدم (JOB_STATUS_*)
 JOB_NOTES = ((0x40, "Paper out"), (0x20, "Offline"), (0x2, "Printer error"),
              (0x400, "Needs attention"), (0x200, "Printer blocked"))
+
+
+# ====================================================================
+#  عدّاد الورق من الماكينة نفسها (SNMP)
+# ====================================================================
+SNMP_OID_PAGES = "1.3.6.1.2.1.43.10.2.1.4.1.1"      # prtMarkerLifeCount
+
+
+def _ber_len(n):
+    if n < 0x80:
+        return bytes([n])
+    b = int(n).to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def _ber_int(v):
+    if v == 0:
+        return b"\x02\x01\x00"
+    b = int(v).to_bytes((int(v).bit_length() + 8) // 8, "big", signed=True)
+    return b"\x02" + _ber_len(len(b)) + b
+
+
+def _ber_oid(oid):
+    parts = [int(x) for x in oid.split(".")]
+    out = bytearray([40 * parts[0] + parts[1]])
+    for p in parts[2:]:
+        if p < 0x80:
+            out.append(p)
+        else:
+            chunk = []
+            while p:
+                chunk.insert(0, p & 0x7F)
+                p >>= 7
+            for i in range(len(chunk) - 1):
+                chunk[i] |= 0x80
+            out.extend(chunk)
+    return b"\x06" + _ber_len(len(out)) + bytes(out)
+
+
+def _ber_seq(*items):
+    body = b"".join(items)
+    return b"\x30" + _ber_len(len(body)) + body
+
+
+def _tlv(data, i):
+    tag = data[i]
+    i += 1
+    l = data[i]
+    i += 1
+    if l & 0x80:
+        n = l & 0x7F
+        l = int.from_bytes(data[i:i + n], "big")
+        i += n
+    return tag, data[i:i + l], i + l
+
+
+def snmp_pages(host, community="public", oid=SNMP_OID_PAGES, timeout=0.7):
+    """عدد الورق الكلي اللي الماكينة طبعته من أول ما اشتغلت (أو None لو مش عارفين)."""
+    try:
+        req_id = int(time.time() * 1000) & 0x7FFFFFFF
+        varbind = _ber_seq(_ber_oid(oid), b"\x05\x00")
+        vbl = _ber_seq(varbind)
+        fields = _ber_int(req_id) + _ber_int(0) + _ber_int(0) + vbl
+        pdu = b"\xa0" + _ber_len(len(fields)) + fields
+        comm = community.encode("utf-8")
+        packet = _ber_seq(_ber_int(1), b"\x04" + _ber_len(len(comm)) + comm, pdu)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.settimeout(timeout)
+            s.sendto(packet, (host, 161))
+            data = s.recvfrom(4096)[0]
+        finally:
+            s.close()
+        _, body, _ = _tlv(data, 0)
+        i = 0
+        _, _, i = _tlv(body, i)                  # version
+        _, _, i = _tlv(body, i)                  # community
+        _, pdu_body, i = _tlv(body, i)           # PDU
+        j = 0
+        _, _, j = _tlv(pdu_body, j)              # request id
+        _, err, j = _tlv(pdu_body, j)            # error status
+        _, _, j = _tlv(pdu_body, j)              # error index
+        _, vb_list, j = _tlv(pdu_body, j)
+        _, vb, _ = _tlv(vb_list, 0)
+        m = 0
+        _, _, m = _tlv(vb, m)                    # OID
+        tag, val, m = _tlv(vb, m)                # القيمة
+        if tag in (0x02, 0x41, 0x42, 0x43, 0x46) and val:
+            return int.from_bytes(val, "big", signed=(tag == 0x02))
+    except Exception:
+        return None
+    return None
+
+
+def printer_host(name):
+    """IP الماكينة من منفذها في ويندوز، أو None لو المنفذ مش شبكة."""
+    try:
+        h = win32print.OpenPrinter(name)
+        try:
+            info = win32print.GetPrinter(h, 2)
+        finally:
+            win32print.ClosePrinter(h)
+        port = (info.get("pPortName") or "").strip()
+    except Exception:
+        return None
+    if not port:
+        return None
+    m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", port)
+    if m:
+        return m.group(1)
+    up = port.upper()
+    if any(k in up for k in ("USB", "LPT", "COM", "PORTPROMPT", "FILE", "WSD", "\\")):
+        return None
+    try:
+        return socket.gethostbyname(port)
+    except Exception:
+        return None
 
 
 def job_note(status):
@@ -1411,6 +1530,57 @@ PRICE_MODES = (("Single side", 1), ("Double sides", 2), ("2 slides", 4), ("4 sli
 TB_DEFAULT = ("number", "smart", "sizes", "crop", "merge", "price")   # ترتيب زراير شريط الملفات
 
 
+def _zip_name(info):
+    """اسم الملف جوه الـ zip، مع تصليح العربي اللي بيتكتب بترميز الويندوز القديم."""
+    n = info.filename
+    if getattr(info, "flag_bits", 0) & 0x800:
+        return n
+    try:
+        return n.encode("cp437").decode("cp1256")
+    except Exception:
+        return n
+
+
+def unzip_files(zip_path):
+    """يفك الملف المضغوط في مجلد مؤقت ويرجّع الملفات اللي البرنامج بيعرفها."""
+    import zipfile
+    try:
+        st = os.stat(zip_path)
+        base = os.path.join(tempfile.gettempdir(), "batch_print_zip",
+                            "%s_%d_%d" % (os.path.splitext(os.path.basename(zip_path))[0],
+                                          int(st.st_mtime), int(st.st_size)))
+    except Exception:
+        return []
+
+    def scan():
+        out = []
+        for dp, _dn, fs in os.walk(base):
+            for n in sorted(fs):
+                if os.path.splitext(n)[1].lower() in EXTS and not n.startswith("~$"):
+                    out.append(os.path.join(dp, n))
+        return out
+
+    if os.path.isdir(base):
+        return scan()
+    try:
+        os.makedirs(base, exist_ok=True)
+        with zipfile.ZipFile(zip_path) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                name = _zip_name(info).replace("\\", "/")
+                parts = [x for x in name.split("/") if x not in ("", ".", "..")]
+                if not parts:
+                    continue
+                dst = os.path.join(base, *parts)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with zf.open(info) as src_, open(dst, "wb") as fh:
+                    shutil.copyfileobj(src_, fh)
+    except Exception:
+        return []
+    return scan()
+
+
 def parse_money(text):
     """يقرا مبلغ مكتوب بأي شكل: 0.5 / 0,5 / ٠٫٥ (أرقام عربي). يرجّع Decimal أو None لو مش مفهوم."""
     t = str(text or "").strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
@@ -1698,6 +1868,10 @@ class ReportModel:
                 ev.append(("machine_failed", printer))
         return ev + self._check_all_done()
 
+    def drop(self, printer):
+        """يشيل صف الماكينة من الجدول خالص."""
+        self.rows.pop(printer, None)
+
     def finalize(self, stopped=False):
         """آخر التشغيل: أي صف لسه مستني يتقفل."""
         now = self.clock()
@@ -1891,6 +2065,13 @@ class Runner:
     def _watch(self, printer, plans, sent_all, n_files):
         """يراقب طابور الطابعة: كام ورقة اتطبعت فعلًا، ونحن في أنهي نسخة وصفحة، وفي مشكلة (ورق/أوفلاين)؟"""
         first_seen = {}
+        host, c0 = None, None
+        try:                              # عدّاد الورق من الماكينة نفسها
+            host = printer_host(printer)
+            if host:
+                c0 = snmp_pages(host)
+        except Exception:
+            host, c0 = None, None
         while not self.stop.is_set():
             try:
                 jobs = enum_jobs(printer)
@@ -1924,6 +2105,23 @@ class Runner:
                          copy=copy_position(i, pl["n_sheets"], pl["copies"], pl["together"])[0],
                          page=pl["labels"][i] if i < len(pl["labels"]) else "", done=p, total=pl["total"],
                          frac=(done_all / est) if est else 0.0, printed_all=done_all, files_done=files_done)
+            elif host and c0 is not None and snap:
+                # الدرايفر مابيبلّغش بعدد الصفحات: نقراها من عدّاد الماكينة
+                c = snmp_pages(host)
+                if c is not None and c >= c0:
+                    p_all = c - c0
+                    idx, base = 0, 0
+                    while idx < len(snap) - 1 and p_all - base >= snap[idx]["total"]:
+                        base += snap[idx]["total"]
+                        idx += 1
+                    pl = snap[idx]
+                    p = max(0, min(p_all - base, pl["total"]))
+                    i = max(0, min(p, pl["total"] - 1))
+                    est = total_all + max(0, n_files - len(snap)) * (total_all / float(len(snap)))
+                    d.update(numbers=True, file=pl["file"], file_i=pl["file_i"], copies=pl["copies"],
+                             copy=copy_position(i, pl["n_sheets"], pl["copies"], pl["together"])[0],
+                             page=pl["labels"][i] if i < len(pl["labels"]) else "", done=p, total=pl["total"],
+                             frac=(p_all / est) if est else 0.0, printed_all=p_all, files_done=idx)
             self.emit(("rep", "phys", printer, d))
             if left == 0 and sent_all.is_set():
                 return
@@ -1961,6 +2159,12 @@ class Runner:
                         continue
                 break
             label = job["name"] + self.pages_label(job["pages"])
+            try:            # السعر بيتحسب على نوع الطباعة اللي اتبعت بيه الملف
+                _m = self._mode_for(job["path"], S)
+                self.printed_mode[job["path"]] = _m
+                self.price_mode[job["path"]] = _m
+            except Exception:
+                pass
             tile("printing...")
             rep("start", file=label, index=done + 1)
             def on_prog(d, idx=done + 1):
@@ -2670,6 +2874,31 @@ if tk is not None:
                       SEL="#2f6fdb", SELFG="#ffffff", CANVAS="#0e0f10", TROUGH="#232427", ACTIVE="#34363a",
                       PRESSED="#404247", TILE="#1f2022", TILEBORDER="#4a4b50", TILESUB="#8b8d92",
                       GO="#2f6fdb", GOACTIVE="#4b86ec", DARK=1),
+        # ---- ثيمات جديدة
+        "Paper": dict(BG="#f7f5f0", FIELD="#ffffff", BORDER="#ddd8cc", BTN="#efebe2", FG="#1e1c18", FG2="#6b6558",
+                      SEL="#b07d3a", SELFG="#ffffff", CANVAS="#e9e5da", TROUGH="#e6e1d5", ACTIVE="#e8e3d7",
+                      PRESSED="#d9d2c1", TILE="#ffffff", TILEBORDER="#d5cec0", TILESUB="#8a8272",
+                      GO="#b07d3a", GOACTIVE="#c4904a", DARK=0),
+        "Ocean": dict(BG="#eef3f6", FIELD="#fbfdfe", BORDER="#c3d2da", BTN="#e2ecf1", FG="#14242e", FG2="#4e6673",
+                      SEL="#0f6f8c", SELFG="#ffffff", CANVAS="#dfeaf0", TROUGH="#dde9ef", ACTIVE="#d8e6ee",
+                      PRESSED="#c7dae4", TILE="#fbfdfe", TILEBORDER="#b7cbd6", TILESUB="#70899a",
+                      GO="#0f6f8c", GOACTIVE="#1487a8", DARK=0),
+        "Graphite": dict(BG="#f2f3f5", FIELD="#ffffff", BORDER="#d0d4d9", BTN="#e7eaee", FG="#14181d", FG2="#5a626d",
+                         SEL="#2563eb", SELFG="#ffffff", CANVAS="#e4e7eb", TROUGH="#e3e6ea", ACTIVE="#dee2e7",
+                         PRESSED="#cfd4da", TILE="#ffffff", TILEBORDER="#c6cbd2", TILESUB="#79828e",
+                         GO="#2563eb", GOACTIVE="#3b7bf6", DARK=0),
+        "Clay": dict(BG="#f6efea", FIELD="#fffaf7", BORDER="#dcc9bd", BTN="#efe1d7", FG="#2a1c14", FG2="#6d5647",
+                     SEL="#a4552f", SELFG="#ffffff", CANVAS="#eae0d7", TROUGH="#e9dfd5", ACTIVE="#e7dbd0",
+                     PRESSED="#d8c8ba", TILE="#fffaf7", TILEBORDER="#d2bfb0", TILESUB="#8c7466",
+                     GO="#a4552f", GOACTIVE="#bb663a", DARK=0),
+        "Forest": dict(BG="#1c2420", FIELD="#232d28", BORDER="#3a4a42", BTN="#26312b", FG="#e2ece5", FG2="#9db3a6",
+                       SEL="#2f8f63", SELFG="#ffffff", CANVAS="#141a17", TROUGH="#232d28", ACTIVE="#2e3a33",
+                       PRESSED="#3a4a42", TILE="#232d28", TILEBORDER="#45574d", TILESUB="#7d9086",
+                       GO="#2f8f63", GOACTIVE="#3ba876", DARK=1),
+        "Night": dict(BG="#1e1b2b", FIELD="#272338", BORDER="#403a5c", BTN="#2b2740", FG="#e8e4f5", FG2="#a49dc2",
+                      SEL="#7c5cff", SELFG="#ffffff", CANVAS="#16131f", TROUGH="#272338", ACTIVE="#332e4b",
+                      PRESSED="#403a5c", TILE="#272338", TILEBORDER="#4b4470", TILESUB="#8a83a8",
+                      GO="#7c5cff", GOACTIVE="#9377ff", DARK=1),
     }
     SIZES = {"Small": 8, "Normal": 9, "Large": 11, "Extra large": 13}
 
@@ -2717,6 +2946,7 @@ if tk is not None:
         def __init__(self, master, app):
             super().__init__(master)
             self.app, self.model, self.widgets, self.empty = app, ReportModel(), {}, None
+            self._drop_timers, self._ran = {}, False
             self.columnconfigure(0, weight=1)
             self.rowconfigure(1, weight=1)
             top = ttk.Frame(self)
@@ -2760,7 +2990,33 @@ if tk is not None:
                                         "(copy / page / sheet / progress / time).")
             self.empty.grid(row=2, column=0, columnspan=9, sticky="ew", pady=10)
 
+        def _cancel_drops(self):
+            for t in self._drop_timers.values():
+                try:
+                    self.after_cancel(t)
+                except Exception:
+                    pass
+            self._drop_timers = {}
+
+        def _schedule_drops(self):
+            """أي ماكينة خلصت صفها بيتشال من الجدول بعد دقيقتين."""
+            for p, r in list(self.model.rows.items()):
+                if r["state"] in self.model.ACTIVE or p in self._drop_timers:
+                    continue
+                self._drop_timers[p] = self.after(120000, lambda p=p: self._drop_row(p))
+
+        def _drop_row(self, p):
+            self._drop_timers.pop(p, None)
+            w = self.widgets.pop(p, None)
+            if w:
+                for x in w["all"]:
+                    x.destroy()
+            self.model.drop(p)
+            self._refresh_summary()
+
         def reset(self, printers):
+            self._cancel_drops()
+            self._ran = True
             for w in self.widgets.values():
                 for x in w["all"]:
                     x.destroy()
@@ -2823,7 +3079,7 @@ if tk is not None:
         def _refresh_summary(self):
             m = self.model
             if not m.rows:
-                self.lb_sum.configure(text="No print job yet")
+                self.lb_sum.configure(text="No machine is printing now" if self._ran else "No print job yet")
                 self.bar_all.configure(value=0)
                 return
             sm = m.summary()
@@ -2848,11 +3104,13 @@ if tk is not None:
             if printer in self.widgets:
                 self._refresh_row(printer)
             self._refresh_summary()
+            self._schedule_drops()
             return events
 
         def finalize(self, stopped=False):
             events = self.model.finalize(stopped)
             self.refresh()
+            self._schedule_drops()
             return events
 
         def tick(self):
@@ -2866,7 +3124,7 @@ if tk is not None:
     class App(BaseTk):
         def __init__(self):
             super().__init__()
-            self.title("Print   -   v44")
+            self.title("Print   -   v58")
             self._set_app_icon()
             self.cfg = load_settings()
             self.theme = self.cfg.get("theme") if self.cfg.get("theme") in THEMES else "White"
@@ -2885,6 +3143,10 @@ if tk is not None:
             g = self.cfg.get("groups")
             self.groups = {str(k): [x for x in v if isinstance(x, str)]
                            for k, v in (g.items() if isinstance(g, dict) else []) if isinstance(v, list)}
+            self.prop_printer = str(self.cfg.get("prop_printer") or "")
+            fg = self.cfg.get("file_groups")
+            self.file_groups = {str(k): [x for x in v if isinstance(x, str)]
+                                for k, v in (fg.items() if isinstance(fg, dict) else {}) if isinstance(v, list)}
             self.tiles, self.printers, self._cols = {}, [], 0
             self._hover_tile = None
             self._toasts = []
@@ -2896,6 +3158,7 @@ if tk is not None:
             self.price_mode = {int(k) if str(k).isdigit() else k: v
                                 for k, v in (self.cfg.get("price_mode") or {}).items()}
             self.kind_cache = {}
+            self.printed_mode = {}          # نوع الطباعة اللي كل ملف اتبعت بيه فعلاً (لحساب السعر)
             self._price_win = None
             self.all_printers = []
             self.hidden = set(x for x in (self.cfg.get("hidden") or []) if isinstance(x, str))
@@ -3177,7 +3440,9 @@ if tk is not None:
                     "price_mode": dict(self.price_mode),
                     "sash_main": self.cfg.get("sash_main"), "sash_v": self.cfg.get("sash_v"),
                     "slide_cfg": self._slide_cfg,
-                    "sel": sorted(self.sel), "geometry": self.geometry(), "groups": self.groups, "hidden": sorted(self.hidden),
+                    "sel": sorted(self.sel), "geometry": self.geometry(), "groups": self.groups,
+                    "file_groups": self.file_groups, "prop_printer": self.prop_printer,
+                    "hidden": sorted(self.hidden),
                     "labels": self.labels, "aliases": self.aliases,
                     "tb_order": list(getattr(self, "_tb_order", ()))}
 
@@ -3529,14 +3794,29 @@ if tk is not None:
                 self._process_passwords()
 
         def _on_delete_key(self, event=None):
-            """زرار Delete: يحذف الطابعة اللي الماوس واقف على اسمها (من القائمة بس)."""
+            """زرار Delete: يمسح الملفات المختارة من القايمة، أو الطابعة اللي الماوس عليها."""
             w = self.focus_get()
             if isinstance(w, (tk.Entry, tk.Text, tk.Listbox, ttk.Entry, ttk.Spinbox)):
                 return      # المستخدم بيكتب أو بيمسح في خانة تانية
+            try:
+                sel = self.lb_files.curselection()
+            except Exception:
+                sel = ()
+            try:
+                in_list = w is self.lb_files.cv
+            except Exception:
+                in_list = False
+            if sel and in_list:
+                self.remove_sel()
+                return "break"
             n = self._hover_tile
             if n and n in self.printers:
                 self._hover_tile = None
                 self._remove_printers([n])
+                return "break"
+            if sel:
+                self.remove_sel()
+                return "break"
 
         # ---------- المتغيرات
         def _make_vars(self):
@@ -3625,8 +3905,8 @@ if tk is not None:
             ttk.Button(top, text="Refresh", command=self.load_printers).grid(row=0, column=3)
             cb_bw = ttk.Checkbutton(top, text="Print as black & white", variable=v["gray"])
             cb_bw.grid(row=0, column=4, padx=10)
-            self._tip(cb_bw, "Sends text as pure black and white (1-bit): faster, less ink. "
-                             "Pictures inside the page stay grayscale so they still look like pictures.")
+            self._tip(cb_bw, "Everything prints pure black and white (1-bit): text and pictures. "
+                             "Faster, less ink.")
             ce = ttk.Checkbutton(top, text="Enhance quality (تحسين جودة)", variable=v["enhance"])
             ce.grid(row=0, column=5, padx=6)
             self._tip(ce, "Scanner-style cleanup for photographed / scanned pages: auto-crop to the paper, straighten tilt / perspective, white background, sharper text")
@@ -3769,7 +4049,10 @@ if tk is not None:
             fl.columnconfigure(0, weight=1)
             fl.rowconfigure(1, weight=1)
             tbar = ttk.Frame(fl)
-            tbar.grid(row=0, column=0, columnspan=5, sticky="w", padx=4, pady=(2, 0))
+            tbar.grid(row=0, column=0, columnspan=3, sticky="w", padx=4, pady=(2, 0))
+            self.btn_groups = ttk.Button(fl, text="Groups  \u25be", width=12, command=self.toggle_file_groups)
+            self.btn_groups.grid(row=0, column=3, sticky="e", padx=(0, 6), pady=(2, 0))
+            self._tip(self.btn_groups, "جروبات ملفات: احفظ مجموعة PDFs باسم، ودوس عليها تنزل في اللسته على طول")
             self._tbar = tbar
             self._tb = {
                 "number": ttk.Checkbutton(tbar, text="#  Number", variable=v["number"], style="Seg.Toolbutton", width=11),
@@ -3796,7 +4079,7 @@ if tk is not None:
                 _w.bind("<B1-Motion>", lambda e, k=_k: self._tb_drag(k, e))
                 _w.bind("<ButtonRelease-1>", lambda e, k=_k: self._tb_release(k, e))
             lbf = ttk.Frame(fl)
-            lbf.grid(row=1, column=0, columnspan=5, sticky="nsew", padx=4, pady=4)
+            lbf.grid(row=1, column=0, columnspan=4, sticky="nsew", padx=4, pady=4)
             self._ft = True
             try:
                 self.lb_files = FileTable(lbf, height=12)
@@ -3812,41 +4095,34 @@ if tk is not None:
                 self.lb_files.on_move = self._move_file
             except Exception:
                 pass
+            try:
+                self.lb_files.cv.bind("<Delete>", self._on_delete_key)
+            except Exception:
+                pass
             self.lb_files.bind("<<ListboxSelect>>", self._on_file_select)
             self.lb_files.bind("<Double-Button-1>", self._on_file_dblclick)
             for i, (t, c) in enumerate((("Add Files", self.add_files), ("Add Folder", self.add_folder),
                                         ("Remove", self.remove_sel), ("Clear", self.clear))):
                 ttk.Button(fl, text=t, command=c, width=10).grid(row=2, column=i, padx=2, pady=(0, 4))
-            b_big = ttk.Button(fl, text="Big list", width=9, command=self._toggle_big_list)
-            b_big.grid(row=2, column=4, padx=(2, 4), pady=(0, 4))
-            self._tip(b_big, "كبّر قايمة الملفات تخد المكان كله عشان تشوف كل الملفات. دوس تاني ترجع.")
             self.lb_total = ttk.Label(fl, text="Total: 0 pages in 0 files")
-            self.lb_total.grid(row=3, column=0, columnspan=5, sticky="w", padx=6, pady=(0, 4))
+            self.lb_total.grid(row=3, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 4))
 
-            dp = ttk.LabelFrame(rt)
-            self._dp_frame = dp
-            dp.grid(row=1, column=0, sticky="ew", pady=4)
-            dp.columnconfigure(0, weight=1)
-            dp.columnconfigure(1, weight=1)
-            ttk.Checkbutton(dp, text="Print on both sides of paper", variable=v["duplex"]).grid(
-                row=0, column=0, columnspan=2, sticky="w")
-            ttk.Radiobutton(dp, text="Flip on long edge", variable=v["flip"], value="long").grid(
-                row=1, column=0, sticky="w", padx=18)
-            ttk.Radiobutton(dp, text="Flip on short edge", variable=v["flip"], value="short").grid(
-                row=1, column=1, sticky="w")
-            ttk.Checkbutton(dp, text="Auto-Rotate", variable=v["autorotate"]).grid(row=2, column=0, sticky="w", padx=18)
-            ttk.Checkbutton(dp, text="Auto-Center", variable=v["autocenter"]).grid(row=2, column=1, sticky="w")
+            dp = ttk.Frame(fl)
+            dp.grid(row=4, column=0, columnspan=4, sticky="ew", padx=6, pady=(0, 2))
+            ttk.Checkbutton(dp, text="Print on both sides", variable=v["duplex"]).pack(side="left")
+            ttk.Radiobutton(dp, text="long edge", variable=v["flip"], value="long").pack(side="left", padx=(10, 0))
+            ttk.Radiobutton(dp, text="short edge", variable=v["flip"], value="short").pack(side="left")
+            v["autorotate"].set(True)      # شغالين دايمًا ومخفيين
+            v["autocenter"].set(True)
 
-            of = ttk.LabelFrame(rt, text="Page options")
-            self._of_frame = of
-            of.grid(row=2, column=0, sticky="ew")
-            of.columnconfigure(1, weight=1)
-            ttk.Label(of, text="Orientation:").grid(row=0, column=0, sticky="e", padx=6, pady=3)
+            of = ttk.Frame(fl)
+            of.grid(row=5, column=0, columnspan=4, sticky="ew", padx=6, pady=(0, 6))
+            ttk.Label(of, text="Orientation:").pack(side="left")
             ttk.Combobox(of, textvariable=v["orient"], values=list(ORIENTS), state="readonly",
-                         width=24).grid(row=0, column=1, sticky="ew", padx=(0, 6))
-            ttk.Label(of, text="Print what:").grid(row=1, column=0, sticky="e", padx=6, pady=3)
+                         width=14).pack(side="left", padx=(2, 14))
+            ttk.Label(of, text="Print what:").pack(side="left")
             ttk.Combobox(of, textvariable=v["what"], values=list(WHATS), state="readonly",
-                         width=24).grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=(0, 3))
+                         width=16).pack(side="left", padx=(2, 0))
 
             self.pw_v.add(main, stretch="always", minsize=300)
 
@@ -3864,6 +4140,11 @@ if tk is not None:
             self.cb_group.bind("<<ComboboxSelected>>", lambda e: self._apply_group())
             ttk.Button(h1, text="Save selection as group", command=self._save_group).pack(side="left", padx=2)
             ttk.Button(h1, text="Delete group", command=self._delete_group).pack(side="left", padx=2)
+            bt_props = ttk.Button(h1, text="\u2699  Printer settings", command=self.group_props)
+            bt_props.pack(side="left", padx=(10, 2))
+            bt_props.bind("<Button-3>", self._props_menu)
+            self._tip(bt_props, "إعدادات الطابعة: بيسألك مرة واحدة إعدادات أي مكنة تفتح، وبعد كده بيفتح نفسها "
+                                "على طول، وأي تعديل بيتطبق على كل المكن. (كليك يمين = تغيير المكنة)")
             ttk.Button(h1, text="Add printer...", command=self._add_printers).pack(side="right", padx=2)
             ttk.Button(h1, text="Clear selection", command=self._clear_tiles).pack(side="right", padx=2)
             ttk.Button(h1, text="Select all printers", command=self._select_all_tiles).pack(side="right", padx=2)
@@ -4509,7 +4790,14 @@ if tk is not None:
                 kinds_map.update(kinds)
                 for r, f in enumerate(self.files):
                     slide = kinds.get(f) == "slides"
-                    var = rowvars.setdefault(f, tk.IntVar(value=self.price_mode.get(f, 2 if slide else 1)))
+                    pm = self.printed_mode.get(f)
+                    if pm is not None and f in rowvars:
+                        try:
+                            rowvars[f].set(pm)
+                        except Exception:
+                            pass
+                    var = rowvars.setdefault(f, tk.IntVar(
+                        value=pm if pm is not None else self.price_mode.get(f, 2 if slide else 1)))
                     w = {"radios": []}
                     ttk.Label(inner, text="%s   (%s)" % (short_text(os.path.basename(f), 32),
                                                          "سلايد" if slide else "مستند"),
@@ -4532,7 +4820,8 @@ if tk is not None:
 
             def poll():
                 try:
-                    cur = (tuple(self.files), tuple(self.pages.get(f) for f in self.files))
+                    cur = (tuple(self.files), tuple(self.pages.get(f) for f in self.files),
+                           tuple(sorted(self.printed_mode.items())))
                     if cur != sig[0]:
                         sig[0] = cur
                         rebuild()
@@ -4594,6 +4883,25 @@ if tk is not None:
                 k = self._file_kind(f)
                 self.kind_cache[f] = k
             return k
+
+        def _mode_for(self, path, S):
+            """نوع الطباعة اللي الملف هيتطبع بيه فعلاً: سلايد ٢ / سلايد ٤ / وجهين / وش واحد."""
+            try:
+                kind = self._kind_of(path)
+            except Exception:
+                kind = "doc"
+            if S.get("smart") and kind == "slides":
+                return 3 if str((self._slide_cfg or {}).get("n", "4")) == "4" else 2
+            if S.get("handling") == "multi":
+                try:
+                    n = int(S.get("multi_n") or 1)
+                except Exception:
+                    n = 1
+                if n >= 4:
+                    return 3
+                if n == 2:
+                    return 2
+            return 1 if S.get("duplex") else 0
 
         def _slide_dialog(self, head, lang0=None):
             """نافذة السلايدات: ٢ ولا ٤، وعربي ولا إنجليزي. ترجع {"n": "2"|"4", "lang": "ar"|"en"} أو None."""
@@ -5008,15 +5316,37 @@ if tk is not None:
         # ---------- ملفات
         def add_paths(self, paths):
             added, new = 0, []
+            todo = []
             for p in paths:
                 p = os.path.abspath(p)
-                items = [os.path.join(p, n) for n in sorted(os.listdir(p))] if os.path.isdir(p) else [p]
-                for f in items:
-                    if (os.path.isfile(f) and os.path.splitext(f)[1].lower() in EXTS
-                            and not os.path.basename(f).startswith("~$") and f not in self.files):
-                        self.files.append(f)
-                        new.append(f)
-                        added += 1
+                if os.path.isdir(p):
+                    todo.extend(os.path.join(p, n) for n in sorted(os.listdir(p)))
+                else:
+                    todo.append(p)
+            items = []
+            for f in todo:            # ملف مضغوط من الواتساب: نفكّه ونضيف اللي جواه
+                if f.lower().endswith(".zip") and os.path.isfile(f):
+                    got = unzip_files(f)
+                    if got:
+                        items.extend(got)
+                        try:
+                            self.log.insert("end", "ZIP %s: %d file(s)\n" % (os.path.basename(f), len(got)))
+                            self.log.yview_moveto(1)
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            self.log.insert("end", "ZIP %s: مفيش ملفات مفهومة جواه\n" % os.path.basename(f))
+                        except Exception:
+                            pass
+                    continue
+                items.append(f)
+            for f in items:
+                if (os.path.isfile(f) and os.path.splitext(f)[1].lower() in EXTS
+                        and not os.path.basename(f).startswith("~$") and f not in self.files):
+                    self.files.append(f)
+                    new.append(f)
+                    added += 1
             if added:
                 self._refresh_files()
                 self._count_pages_async(new)
@@ -5029,7 +5359,8 @@ if tk is not None:
 
         def add_files(self):
             pats = " ".join("*" + e for e in sorted(EXTS))
-            self.add_paths(filedialog.askopenfilenames(filetypes=[("Supported files", pats)]))
+            self.add_paths(filedialog.askopenfilenames(
+                filetypes=[("Supported files", pats), ("Zip", "*.zip"), ("All files", "*.*")]))
 
         def add_folder(self):
             d = filedialog.askdirectory()
@@ -5202,20 +5533,6 @@ if tk is not None:
                 except Exception:
                     pass
             threading.Thread(target=work, daemon=True).start()
-
-        def _toggle_big_list(self):
-            """قايمة الملفات تخد المكان كله، وخيارات الورق تتخبى مؤقتًا."""
-            self._big_list = not getattr(self, "_big_list", False)
-            for fr in (getattr(self, "_dp_frame", None), getattr(self, "_of_frame", None)):
-                if fr is None:
-                    continue
-                try:
-                    if self._big_list:
-                        fr.grid_remove()
-                    else:
-                        fr.grid()
-                except Exception:
-                    pass
 
         def _move_file(self, src, dst):
             """سحب ملف لفوق أو لتحت في القايمة بيغيّر ترتيب الطباعة."""
@@ -5858,6 +6175,83 @@ if tk is not None:
             self.v_group.set(name)
             self.save_now()
 
+        def group_props(self):
+            """إعدادات الطابعة: يسأل مرة واحدة إعدادات أي مكنة، وبعد كده بيفتح نفسها، والتعديل بيتطبق على الكل."""
+            name = getattr(self, "prop_printer", "") or ""
+            if name not in self.printers:
+                name = self._ask_prop_printer()
+                if not name:
+                    return
+                self.prop_printer = name
+                self.save_now()
+            self.open_props(name)
+            dm = self.dm_store.get(name)
+            if dm is None:
+                return
+            for p in self.printers:
+                self.dm_store[p] = dm
+            try:
+                self.log.insert("end", "Printer settings from '%s' applied to %d printer(s)\n"
+                                % (self.aliases.get(name) or name, len(self.printers)))
+            except Exception:
+                pass
+
+        def _props_menu(self, event):
+            m = tk.Menu(self, tearoff=0)
+            m.add_command(label="Change printer...", command=self._change_prop_printer)
+            try:
+                m.tk_popup(event.x_root, event.y_root)
+            finally:
+                try:
+                    m.grab_release()
+                except Exception:
+                    pass
+
+        def _change_prop_printer(self):
+            self.prop_printer = ""
+            self.save_now()
+            self.group_props()
+
+        def _ask_prop_printer(self):
+            """سؤال مرة واحدة: إعدادات أي مكنة تفتح؟"""
+            if not self.printers:
+                messagebox.showinfo("Printer settings", "No printers in the list.")
+                return ""
+            P = self.pal
+            win = tk.Toplevel(self)
+            win.title("Printer settings")
+            win.configure(bg=P["BG"])
+            win.transient(self)
+            win.resizable(False, False)
+            ttk.Label(win, text="Open the settings of which printer?",
+                      padding=(12, 12, 12, 4)).grid(row=0, column=0, sticky="w")
+            labels = [self.aliases.get(p) or p for p in self.printers]
+            var = tk.StringVar(value=labels[0])
+            ttk.Combobox(win, textvariable=var, state="readonly", width=36,
+                         values=labels).grid(row=1, column=0, sticky="ew", padx=12)
+            res = {"v": ""}
+
+            def ok(_e=None):
+                lab = var.get()
+                for p in self.printers:
+                    if (self.aliases.get(p) or p) == lab:
+                        res["v"] = p
+                        break
+                win.destroy()
+
+            bt = ttk.Frame(win)
+            bt.grid(row=2, column=0, sticky="e", padx=12, pady=10)
+            ttk.Button(bt, text="Open settings", command=ok).pack(side="right")
+            ttk.Button(bt, text="Cancel", command=win.destroy).pack(side="right", padx=6)
+            win.bind("<Return>", ok)
+            win.bind("<Escape>", lambda e: win.destroy())
+            try:
+                win.grab_set()
+            except Exception:
+                pass
+            self.wait_window(win)
+            return res["v"]
+
         def _delete_group(self):
             name = self.v_group.get()
             if name in self.groups and messagebox.askyesno("Delete group", "Delete the group '%s'?" % name):
@@ -5865,6 +6259,164 @@ if tk is not None:
                 self.cb_group["values"] = sorted(self.groups)
                 self.v_group.set("")
                 self.save_now()
+
+        # ---------- جروبات الملفات (لافتة صغيرة تحت زرار Groups)
+        def _close_file_groups(self):
+            w, self._fg_win = getattr(self, "_fg_win", None), None
+            if w is not None:
+                try:
+                    w.destroy()
+                except Exception:
+                    pass
+
+        def toggle_file_groups(self):
+            if getattr(self, "_fg_win", None) is not None:
+                self._close_file_groups()
+            else:
+                self._open_file_groups()
+
+        def _open_file_groups(self):
+            self._close_file_groups()
+            b, P = self.btn_groups, self.pal
+            try:
+                x, y = b.winfo_rootx(), b.winfo_rooty() + b.winfo_height() + 2
+            except Exception:
+                x, y = 200, 200
+            w = tk.Toplevel(self)
+            w.wm_overrideredirect(True)
+            w.configure(bg=P["BG2"] if "BG2" in P else P["BG"])
+            box = ttk.Frame(w, padding=(8, 6))
+            box.pack()
+            ttk.Label(box, text="Groups", font=self.f_bold).pack(anchor="w", pady=(0, 4))
+            names = sorted(self.file_groups)
+            if not names:
+                ttk.Label(box, text="No groups yet", foreground=P["FG2"]).pack(anchor="w", pady=(2, 4))
+            for nm in names:
+                row = ttk.Frame(box)
+                row.pack(fill="x", pady=1)
+                bt = ttk.Button(row, text=nm, width=24, command=lambda n=nm: self.apply_file_group(n))
+                bt.pack(side="left")
+                ttk.Label(row, text="%d files" % len(self.file_groups[nm]),
+                          foreground=P["FG2"]).pack(side="left", padx=(8, 2))
+                for x_ in (row, bt):
+                    x_.bind("<Button-3>", lambda e, n=nm: self._file_group_menu(n, e))
+            ttk.Separator(box).pack(fill="x", pady=(6, 4))
+            ttk.Button(box, text="+   New group", width=24,
+                       command=self.new_file_group).pack(anchor="w")
+            w.update_idletasks()
+            ww, sw = w.winfo_reqwidth(), self.winfo_screenwidth()
+            if x + ww > sw - 6:
+                x = max(0, sw - ww - 6)
+            w.geometry("+%d+%d" % (x, y))
+            w.bind("<Escape>", lambda e: self._close_file_groups())
+            self._fg_win = w
+            if not getattr(self, "_fg_bound", False):
+                try:
+                    self.bind_all("<Button-1>", self._fg_click_away, add="+")
+                    self._fg_bound = True
+                except Exception:
+                    pass
+
+        def _fg_click_away(self, e):
+            """أي دوسة بره اللافته بتقفلها."""
+            w = getattr(self, "_fg_win", None)
+            if w is None:
+                return
+            try:
+                if str(e.widget).startswith(str(w)):
+                    return
+            except Exception:
+                pass
+            if e.widget is getattr(self, "btn_groups", None):
+                return
+            self._close_file_groups()
+
+        def apply_file_group(self, name):
+            """يفضي اللسته ويحط ملفات الجروب بس."""
+            self._close_file_groups()
+            paths = list(self.file_groups.get(name) or [])
+            good = [f for f in paths if os.path.isfile(f)]
+            missing = [f for f in paths if not os.path.isfile(f)]
+            self.files = []
+            self._reset_slide_cfg()
+            if good:
+                self.files = good
+                self._refresh_files()
+                self._count_pages_async(good)
+                self._convert_async([f for f in good if os.path.splitext(f)[1].lower() in OFFICE])
+            else:
+                self._refresh_files()
+            try:
+                self.log.insert("end", "Group '%s': %d file(s) in the list\n" % (name, len(good)))
+            except Exception:
+                pass
+            if missing:
+                messagebox.showwarning(
+                    "Groups", "Some files in '%s' are no longer where they were:\n\n%s"
+                    % (name, "\n".join(os.path.basename(m) for m in missing[:8])))
+
+        def new_file_group(self):
+            self._close_file_groups()
+            pats = " ".join("*" + e for e in sorted(EXTS))
+            files = filedialog.askopenfilenames(parent=self, filetypes=[("Supported files", pats)])
+            if not files:
+                return
+            name = simpledialog.askstring("New group", "Group name:", parent=self)
+            if not name or not name.strip():
+                return
+            self.file_groups[name.strip()] = [os.path.abspath(f) for f in files]
+            self.save_now()
+            self._open_file_groups()
+
+        def _file_group_menu(self, name, event):
+            m = tk.Menu(self, tearoff=0)
+            m.add_command(label="Rename...", command=lambda: self._rename_file_group(name))
+            m.add_command(label="Add files...", command=lambda: self._add_to_file_group(name))
+            m.add_command(label="Replace with current list", command=lambda: self._replace_file_group(name))
+            m.add_separator()
+            m.add_command(label="Delete group", command=lambda: self._delete_file_group(name))
+            try:
+                m.tk_popup(event.x_root, event.y_root)
+            finally:
+                try:
+                    m.grab_release()
+                except Exception:
+                    pass
+
+        def _rename_file_group(self, name):
+            new = simpledialog.askstring("Rename group", "New name:", initialvalue=name, parent=self)
+            if not new or not new.strip() or new.strip() == name:
+                return
+            self.file_groups[new.strip()] = self.file_groups.pop(name, [])
+            self.save_now()
+            self._open_file_groups()
+
+        def _add_to_file_group(self, name):
+            pats = " ".join("*" + e for e in sorted(EXTS))
+            files = filedialog.askopenfilenames(parent=self, filetypes=[("Supported files", pats)])
+            if not files:
+                return
+            cur = self.file_groups.setdefault(name, [])
+            for f in files:
+                f = os.path.abspath(f)
+                if f not in cur:
+                    cur.append(f)
+            self.save_now()
+            self._open_file_groups()
+
+        def _replace_file_group(self, name):
+            if not self.files:
+                messagebox.showinfo("Groups", "The list is empty, add files first.")
+                return
+            self.file_groups[name] = [os.path.abspath(f) for f in self.files]
+            self.save_now()
+            self._open_file_groups()
+
+        def _delete_file_group(self, name):
+            if messagebox.askyesno("Delete group", "Delete the group '%s'?" % name):
+                self.file_groups.pop(name, None)
+                self.save_now()
+                self._open_file_groups()
 
         def open_cleanup(self):
             """تنظيف على طول بالترتيب، ولو حاجة محتاجة صلاحيات بيطلبها مرة واحدة ويكمّل."""
@@ -6494,6 +7046,10 @@ class FileTable(tk.Frame):
             pass
 
     def _click(self, e):
+        try:
+            self.cv.focus_set()
+        except Exception:
+            pass
         self._drag_i = self.nearest(e.y)
         self._drag_y = e.y
         self._drag_to = None
