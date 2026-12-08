@@ -4536,21 +4536,21 @@ if tk is not None:
             self.v_theme.set(new)
             self.set_theme(new)
 
-    def _bind_esc_close(self, win, on_close=None):
-        """أي شاشة منبثقة في البرنامج تتقفل بزرار Esc في الكيبورد."""
-        def _esc(_e=None):
+        def _bind_esc_close(self, win, on_close=None):
+            """أي شاشة منبثقة في البرنامج تتقفل بزرار Esc في الكيبورد."""
+            def _esc(_e=None):
+                try:
+                    if on_close is not None:
+                        on_close()
+                    elif win.winfo_exists():
+                        win.destroy()
+                except Exception:
+                    pass
+                return "break"
             try:
-                if on_close is not None:
-                    on_close()
-                elif win.winfo_exists():
-                    win.destroy()
+                win.bind("<Escape>", _esc)
             except Exception:
                 pass
-            return "break"
-        try:
-            win.bind("<Escape>", _esc)
-        except Exception:
-            pass
 
         def open_settings(self):
             if getattr(self, "_dlg", None) is not None:
