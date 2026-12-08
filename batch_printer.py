@@ -4,6 +4,7 @@ Batch Print - نافذة طباعة PDF كاملة (مثل Foxit/Acrobat) + تو
 المتطلبات (للتشغيل من الكود): pip install pymupdf pywin32 pillow
 """
 import collections
+import concurrent.futures as _futures
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, InvalidOperation
 import inspect
 import io
@@ -365,23 +366,60 @@ def _font(size, bold=False):
 PAGE_NUMBER_PT = 16      # حجم خط رقم الصفحة (بالنقطة) - كبير يبان
 
 
-def draw_page_number(tile, number, sc):
+def doc_text_size(doc, pages=None, limit=3):
+    """أشهر مقاس خط في الملف (بالنقطة) - عشان رقم الصفحة يطلع بنفس حجم الكلام المكتوب."""
+    try:
+        idxs = list(pages if pages is not None else range(len(doc)))[:limit]
+    except Exception:
+        idxs = []
+    weight = {}
+    for i in idxs:
+        try:
+            d = doc[int(i)].get_text("dict")
+        except Exception:
+            continue
+        for b in d.get("blocks", []):
+            for ln in b.get("lines", []):
+                for sp in ln.get("spans", []):
+                    t = (sp.get("text") or "").strip()
+                    if not t:
+                        continue
+                    try:
+                        sz = round(float(sp.get("size") or 0), 1)
+                    except Exception:
+                        continue
+                    if sz <= 0:
+                        continue
+                    weight[sz] = weight.get(sz, 0) + len(t)
+    if not weight:
+        return None
+    return max(weight.items(), key=lambda kv: kv[1])[0]
+
+
+def draw_page_number(tile, number, sc, pt=None):
     """يكتب رقم الصفحة في منتصف أسفل الصفحة (sc = بكسل لكل point)."""
+    try:
+        pt = float(pt) if pt else float(PAGE_NUMBER_PT)
+    except Exception:
+        pt = float(PAGE_NUMBER_PT)
+    pt = max(6.0, min(40.0, pt))
     d = ImageDraw.Draw(tile)
-    font = _font(max(10, int(PAGE_NUMBER_PT * sc)), bold=True)
+    font = _font(max(8, int(round(pt * sc))), bold=True)
     text = str(number)
     try:
         w = d.textlength(text, font=font)
     except Exception:
         w = len(text) * 6 * sc
-    d.text(((tile.width - w) / 2, tile.height - int((PAGE_NUMBER_PT + 22) * sc)), text, fill=(40, 40, 40), font=font)
+    d.text(((tile.width - w) / 2, tile.height - int((pt + 22) * sc)), text, fill=(40, 40, 40), font=font)
 
 
 PRICE_STAMP_PT = 12      # حجم خط السعر المطبوع على أول ورقة
 
 
 def draw_price_box(img, text, geo):
-    """مربع صغير بالسعر في أعلى يمين أول ورقة (geo.dpi = بكسل لكل بوصة)."""
+    """مربع صغير بالسعر في أعلى يمين أول ورقة (geo.dpi = بكسل لكل بوصة). بيرجّع الصورة."""
+    if img.mode != "RGB":
+        img = img.convert("RGB")       # الطباعة أبيض وأسود بترجّع صورة mode 1 ومش بتقبل ألوان
     d = ImageDraw.Draw(img)
     k = geo.dpi / 72.0
     font = _font(max(9, int(PRICE_STAMP_PT * k)))
@@ -395,9 +433,10 @@ def draw_price_box(img, text, geo):
     inset = max(4, int(10 / 25.4 * geo.dpi))    # بعيد 1 سم عن الحرف عشان ما يتقصّش
     x0 = max(geo.l, geo.r - bw - inset)
     y0 = geo.t + inset
-    d.rectangle([x0, y0, x0 + bw, y0 + bh], fill="white",
+    d.rectangle([x0, y0, x0 + bw, y0 + bh], fill=(255, 255, 255),
                 outline=(70, 70, 70), width=max(1, int(geo.dpi / 300)))
     d.text((x0 + pad_x, y0 + pad_y - ty), text, fill=(30, 30, 30), font=font)
+    return img
 
 
 def price_for(path, S):
@@ -465,8 +504,27 @@ _GAIN = [min(255, int(21675 / max(i, 85))) for i in range(256)]   # 85*255 / ل�
 _X3 = [min(255, i * 3) for i in range(256)]
 
 
-def _enhance_pil(img):
+def _enh_p(p):
+    """إعدادات التحسين: حدة، وأقصى بياض للورقة، وقوة التباين، وإزالة النقط، والنمط."""
+    p = p or {}
+    try:
+        sharp = max(0.0, min(2.0, float(p.get("sharp", 70)) / 100.0 * 1.2))
+    except Exception:
+        sharp = 0.84
+    try:
+        paper = max(180.0, min(255.0, float(p.get("paper", 236))))
+    except Exception:
+        paper = 236.0
+    try:
+        gamma = max(0.6, min(2.6, float(p.get("gamma", 1.35))))
+    except Exception:
+        gamma = 1.35
+    return sharp, paper, gamma, bool(p.get("despeckle", True)), str(p.get("mode") or "color")
+
+
+def _enhance_pil(img, p=None):
     """النسخة الاحتياطية (من غير OpenCV): خلفية بيضاء + إزالة الظلال واللون الأصفر."""
+    sharp, paper, gamma, despeckle, mode = _enh_p(p)
     img = img.convert("RGB")
     w, h = img.size
     sw, sh = max(8, w // 8), max(8, h // 8)
@@ -487,16 +545,26 @@ def _enhance_pil(img):
         chans.append(c.point([min(255, int(i * k)) for i in range(256)]))
     out = Image.merge("RGB", chans)
     # 3) منحنى تباين: الورقة أبيض صريح والحروف أغمق
-    lut = [255 if i >= 225 else int(255 * (i / 225.0) ** 1.6) for i in range(256)]
+    wh = int(max(180, min(254, paper)))
+    lut = [255 if i >= wh else int(255 * (i / float(wh)) ** (gamma * 1.2)) for i in range(256)]
     out = out.point(lut * 3)
-    return out.filter(ImageFilter.UnsharpMask(radius=1.5, percent=130, threshold=2))
+    if mode == "gray":
+        out = out.convert("L").convert("RGB")
+    elif mode == "bw":
+        out = out.convert("L").point(lambda v: 255 if v > 140 else 0).convert("RGB")
+    if despeckle:
+        out = out.filter(ImageFilter.MedianFilter(3))
+    if sharp > 0.02:
+        out = out.filter(ImageFilter.UnsharpMask(radius=1.5, percent=int(60 + sharp * 55), threshold=2))
+    return out
 
 
-def _enhance_cv(img, dpi=None):
+def _enhance_cv(img, dpi=None, p=None):
     """تحسين صور الموبايل بأسلوب السكانر الاحترافي:
     1) نقدّر إضاءة الورقة في كل نقطة (من نسخة مصغرة) ونشيل الظلال والإضاءة المش متساوية،
     2) نوازن لون الورقة (المصفر) مرة واحدة على الصفحة كلها من غير ما نبوّظ ألوان الصور والمربعات الغامقة،
     3) نضبط المستويات: الورقة أبيض صريح والحبر أغمق، 4) نوضّح حواف الحروف حسب دقة الصورة."""
+    sharp, paper_w, gamma, despeckle, mode = _enh_p(p)
     rgb = np.array(img.convert("RGB"))
     h, w = rgb.shape[:2]
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -540,28 +608,39 @@ def _enhance_cv(img, dpi=None):
     g2 = cv2.cvtColor(cv2.resize(out, (max(16, int(w * k)), max(16, int(h * k))), interpolation=cv2.INTER_AREA),
                       cv2.COLOR_BGR2GRAY)
     black = float(np.clip(np.percentile(g2, 0.4), 0, 110))
-    white = 236.0
+    white = paper_w
+    if white - black < 25:
+        white = black + 25
     x = np.arange(256, dtype=np.float32)
-    lut = (255.0 * np.clip((x - black) / (white - black), 0, 1) ** 1.35).astype(np.uint8)
+    lut = (255.0 * np.clip((x - black) / (white - black), 0, 1) ** gamma).astype(np.uint8)
     cv2.LUT(out, lut, dst=out)
+    if despeckle:
+        out = cv2.medianBlur(out, 3)
     # ---- 4) توضيح الحواف بقوة تناسب دقة الصورة
     est = float(dpi) if dpi else max(h, w) / 11.7
     sigma = float(np.clip(est / 200.0, 0.8, 3.0))
-    soft = cv2.GaussianBlur(out, (0, 0), sigma)
-    cv2.addWeighted(out, 1.9, soft, -0.9, 0, dst=out)
-    del soft
+    if sharp > 0.02:
+        soft = cv2.GaussianBlur(out, (0, 0), sigma)
+        cv2.addWeighted(out, 1.0 + sharp, soft, -sharp, 0, dst=out)
+        del soft
+    if mode == "gray":
+        out = cv2.cvtColor(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+    elif mode == "bw":
+        g = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
+        _, b = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        out = cv2.cvtColor(b, cv2.COLOR_GRAY2BGR)
     cv2.cvtColor(out, cv2.COLOR_BGR2RGB, dst=out)
     return Image.fromarray(out)
 
 
-def enhance_image(img, dpi=None):
+def enhance_image(img, dpi=None, p=None):
     """تحسين الصور المتصورة: OpenCV لو موجود (أحسن بكتير)، وإلا النسخة الاحتياطية."""
     if HAS_CV:
         try:
-            return _enhance_cv(img, dpi)
+            return _enhance_cv(img, dpi, p)
         except Exception:
             pass
-    return _enhance_pil(img)
+    return _enhance_pil(img, p)
 
 
 # ====================================================================
@@ -933,13 +1012,13 @@ def bw_page(img):
     return out
 
 
-def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=None):
+def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=None, num_pt=None):
     page_renderer = page_renderer or render_page
     img = Image.new("RGB", (max(1, int(geo.W)), max(1, int(geo.H))), "white")
     draw = ImageDraw.Draw(img)
     for pl in sheet:
         page = doc[pl["page"]]
-        fx = scan_fix(doc, pl["page"]) if S.get("enhance") else None
+        fx = scan_fix(doc, pl["page"]) if (S.get("enhance") and S.get("enhance_crop", True)) else None
         if fx:      # صورة موبايل: قص الورقة + تعديل الميل، وبعدين التحسين
             tile = warp_page(page_renderer(page, pl["sc"], None, S["markups"]), fx, pl["sc"])
             if pl["clip"]:
@@ -949,11 +1028,11 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=Non
         else:
             tile = page_renderer(page, pl["sc"], pl["clip"], S["markups"])
         if S.get("enhance") and page_is_scan(page):
-            tile = enhance_image(tile, dpi=pl["sc"] * 72.0)
+            tile = enhance_image(tile, dpi=pl["sc"] * 72.0, p=S.get("enh_params"))
             if stats is not None:
                 stats.setdefault("enh", set()).add(pl["page"])
         if number and not pl["clip"]:
-            draw_page_number(tile, pl["page"] + 1, pl["sc"])
+            draw_page_number(tile, pl["page"] + 1, pl["sc"], num_pt)
         if pl["rot"]:
             tile = tile.rotate(-90, expand=True)
         img.paste(tile, (int(round(pl["x"])), int(round(pl["y"]))))
@@ -1156,6 +1235,7 @@ def snmp_pages(host, community="public", oid=SNMP_OID_PAGES, timeout=0.7):
 SNMP_COMMUNITIES = ("public", "private")
 _SNMP_OK = {}          # host -> community اللي ردّت
 SNMP_BASE = {}         # printer -> عدّاد المكنة قبل ما نبدأ نطبع
+PRINTER_IP = {}        # printer -> IP اتكتب بالإيد (للمنافذ اللي مش فيها IP زي WSD)
 
 
 def snmp_pages_any(host, timeout=1.2):
@@ -1209,8 +1289,137 @@ def port_ip(port):
     return None
 
 
+OID_SYSNAME = "1.3.6.1.2.1.1.5.0"          # اسم المكنة في الشبكة
+OID_MODEL = "1.3.6.1.2.1.25.3.2.1.3.1"     # موديل المكنة
+_DISCOVERED = None                          # {ip: اسم/موديل} لكل ماكينة بترد SNMP على الشبكة
+
+
+def _snmp_get(host, oid, community="public", timeout=0.5):
+    """طلب SNMP واحد؛ بيرجّع (نوع القيمة، البايتات)."""
+    try:
+        req_id = int(time.time() * 1000) & 0x7FFFFFFF
+        varbind = _ber_seq(_ber_oid(oid), b"\x05\x00")
+        vbl = _ber_seq(varbind)
+        fields = _ber_int(req_id) + _ber_int(0) + _ber_int(0) + vbl
+        pdu = b"\xa0" + _ber_len(len(fields)) + fields
+        comm = community.encode("utf-8")
+        packet = _ber_seq(_ber_int(1), b"\x04" + _ber_len(len(comm)) + comm, pdu)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.settimeout(timeout)
+            s.sendto(packet, (host, 161))
+            data = s.recvfrom(4096)[0]
+        finally:
+            s.close()
+        _, body, _ = _tlv(data, 0)
+        i = 0
+        _, _, i = _tlv(body, i)
+        _, _, i = _tlv(body, i)
+        _, pdu_body, i = _tlv(body, i)
+        j = 0
+        _, _, j = _tlv(pdu_body, j)
+        _, _, j = _tlv(pdu_body, j)
+        _, _, j = _tlv(pdu_body, j)
+        _, vb_list, j = _tlv(pdu_body, j)
+        _, vb, _ = _tlv(vb_list, 0)
+        m = 0
+        _, _, m = _tlv(vb, m)
+        tag, val, m = _tlv(vb, m)
+        return tag, val
+    except Exception:
+        return None, None
+
+
+def snmp_str(host, oid, timeout=0.5):
+    tag, val = _snmp_get(host, oid, timeout=timeout)
+    if tag in (0x04, 0x0C, 0x13) and val:
+        try:
+            return val.decode("utf-8", "ignore").strip()
+        except Exception:
+            return ""
+    return ""
+
+
+def _lan_prefix():
+    try:
+        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sk.connect(("8.8.8.8", 80))
+            ip = sk.getsockname()[0]
+        finally:
+            sk.close()
+    except Exception:
+        return None
+    if not ip or ip.startswith("127."):
+        return None
+    return ip.rsplit(".", 1)[0]
+
+
+def discover_printers(force=False):
+    """بيدوّر على كل ماكينة بترد SNMP على الشبكة المحلية؛ النتيجة بتتحفظ للتشغيل كله."""
+    global _DISCOVERED
+    if _DISCOVERED is not None and not force:
+        return _DISCOVERED
+    found, pre = {}, _lan_prefix()
+    if pre:
+        hosts = ["%s.%d" % (pre, n) for n in range(1, 255)]
+
+        def probe(h):
+            d = snmp_str(h, OID_SYSNAME, timeout=0.35) or snmp_str(h, OID_MODEL, timeout=0.35)
+            return h, d
+        try:
+            with _futures.ThreadPoolExecutor(max_workers=64) as ex:
+                for h, d in ex.map(probe, hosts):
+                    if d:
+                        found[h] = d
+        except Exception:
+            pass
+    _DISCOVERED = found
+    return found
+
+
+def _name_score(name, desc):
+    a = re.findall(r"[a-z0-9]+", (name or "").lower())
+    b = re.findall(r"[a-z0-9]+", (desc or "").lower())
+    if not a or not b:
+        return 0
+    skip = {"printer", "the", "and", "for", "new", "copy", "office"}
+    hit = 0
+    for t in a:
+        if t in skip or len(t) < 3:
+            continue
+        for u in b:
+            if t == u or (len(t) >= 4 and (t in u or u in t)):
+                hit += 1
+                break
+    return hit
+
+
+def find_ip_for(name):
+    """IP المكنة على الشبكة بمطابقة اسمها أو موديلها (للمنافذ اللي مش مكتوب فيها IP زي WSD)."""
+    try:
+        found = discover_printers()
+    except Exception:
+        return None
+    if not found:
+        return None
+    scored = sorted(((_name_score(name, d), ip) for ip, d in found.items()), reverse=True)
+    best_s, best = scored[0]
+    if best_s < 1:
+        return None
+    if len(scored) > 1 and scored[1][0] == best_s:
+        return None            # أكتر من ماكينة بنفس الدرجة: مش هنخمّن
+    return best
+
+
 def printer_host(name):
     """IP الماكينة من منفذها في ويندوز، أو None لو المنفذ مش شبكة."""
+    try:
+        manual = (PRINTER_IP.get(name) or "").strip()
+    except Exception:
+        manual = ""
+    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", manual or ""):
+        return manual
     try:
         h = win32print.OpenPrinter(name)
         try:
@@ -1229,7 +1438,16 @@ def printer_host(name):
     if ip:
         return ip
     up = port.upper()
-    if any(k in up for k in ("USB", "LPT", "COM", "PORTPROMPT", "FILE", "WSD", "\\")):
+    if any(k in up for k in ("USB", "LPT", "COM", "PORTPROMPT", "FILE")):
+        return None
+    ip = find_ip_for(name)                 # منفذ شبكة (غالبًا WSD): ندوّر على المكنة في الشبكة
+    if ip:
+        try:
+            PRINTER_IP[name] = ip
+        except Exception:
+            pass
+        return ip
+    if "WSD" in up or "\\" in up:
         return None
     try:
         return socket.gethostbyname(port)
@@ -1515,6 +1733,9 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
         check_printer_ready(printer)
     doc = open_doc(path)
     S = smart_settings(S, doc, path)
+    if S.get("enhance_files") is not None:      # التحسين لكل ملف لوحده
+        S = dict(S)
+        S["enhance"] = path in S["enhance_files"]
     dc = None
     try:
         n = doc.page_count
@@ -1606,6 +1827,7 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
                     labels=[sheet_pages_label(x) for x in seq])))
             except Exception:
                 pass
+        num_pt = doc_text_size(doc, pages) if number else None
         prev, dib, sent = None, None, 0
         report(0, force=True)
         for idx, sh in enumerate(seq):
@@ -1613,9 +1835,9 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
                 break
             report(sent)
             if sh is not prev:
-                img = render_sheet(doc, sh, geo, S, number=number, stats=stats)
+                img = render_sheet(doc, sh, geo, S, number=number, stats=stats, num_pt=num_pt)
                 if price_text and idx == 0:
-                    draw_price_box(img, price_text, geo)
+                    img = draw_price_box(img, price_text, geo)
                 dib = ImageWin.Dib(img)
                 prev = sh
             _dev(dc.StartPage)
@@ -1966,14 +2188,14 @@ class GroupCard(tk.Canvas):
     def __init__(self, master, name, count_text, pal, w=148, h=52,
                  on_click=None, on_menu=None, **kw):
         import tkinter.font as _tkf
-        self._name = name
+        self._gname = name
         self._count = count_text
         self._pal = pal or {}
         self._click = on_click
         self._menu = on_menu
         self._hover = False
-        self._w = w
-        self._h = h
+        self._cw = w
+        self._ch = h
         try:
             self._fb = _tkf.Font(family="Segoe UI", size=12, weight="bold")
             self._fs = _tkf.Font(family="Segoe UI", size=10)
@@ -1984,9 +2206,9 @@ class GroupCard(tk.Canvas):
         self.bind("<Enter>", self._enter, add="+")
         self.bind("<Leave>", self._leave, add="+")
         if self._click is not None:
-            self.bind("<Button-1>", lambda e: self._click(self._name), add="+")
+            self.bind("<Button-1>", lambda e: self._click(self._gname), add="+")
         if self._menu is not None:
-            self.bind("<Button-3>", lambda e: self._menu(self._name, e), add="+")
+            self.bind("<Button-3>", lambda e: self._menu(self._gname, e), add="+")
         self.draw()
 
     def _enter(self, e=None):
@@ -2005,7 +2227,7 @@ class GroupCard(tk.Canvas):
     def draw(self):
         P = self._pal
         self.delete("all")
-        w, h = self._w, self._h
+        w, h = self._cw, self._ch
         if self._hover:
             bg, fg, edge = P.get("ACTIVE", "#464b54"), P.get("FG", "#eeeeee"), P.get("SEL", "#3f6cb4")
         else:
@@ -2014,7 +2236,7 @@ class GroupCard(tk.Canvas):
         x, y, s = 12, 13, 17
         self.create_rectangle(x, y + 3, x + s, y + s - 2, outline=fg)
         self.create_rectangle(x, y + 1, x + int(s * 0.45), y + 3, outline=fg, fill=fg)
-        self.create_text(w - 12, 18, text=self._name, anchor="e", fill=fg, font=self._fb)
+        self.create_text(w - 12, 18, text=self._gname, anchor="e", fill=fg, font=self._fb)
         self.create_text(w - 12, 37, text=self._count, anchor="e",
                          fill=P.get("FG2", "#a3a9b2"), font=self._fs)
 
@@ -2161,7 +2383,7 @@ class ReportModel:
         for p in printers:
             self.rows[p] = dict(state="waiting", file="", file_i=0, files=0, finished=0, fails=0, busy=False,
                                 copy=0, copies=0, page="", done=0, total=0, sheets=0, t0=None, t1=None, err="",
-                                sent_done=0, sent_total=0, phys_ok=False, phys_frac=0.0, phys_sheets=0,
+                                sent_done=0, sent_total=0, src="send", phys_ok=False, phys_frac=0.0, phys_sheets=0,
                                 phys_files=0, note="", last_note="")
         self.t0, self.t_end, self.files_total, self.announced = self.clock(), None, 0, False
 
@@ -2312,8 +2534,22 @@ class ReportModel:
         return "%d / %d" % (r["copy"], r["copies"]) if r["copies"] else "-"
 
     @staticmethod
-    def sheet_text(r):
-        return "%d / %d" % (r["done"], r["total"]) if r["total"] else "-"
+    def sent_text(r):
+        """اللي البرنامج بعته للمكنة."""
+        if r["sent_total"]:
+            return "%d / %d" % (r["sent_done"], r["sent_total"])
+        if r["total"]:
+            return "%d / %d" % (r["done"], r["total"])
+        return "-"
+
+    @staticmethod
+    def printed_text(r):
+        """اللي المكنة طبعته فعلًا (من عدّادها على الشبكة)."""
+        if r["phys_ok"] and r["total"]:
+            return "%d / %d" % (r["done"], r["total"])
+        if r["state"] == "done" and r["total"]:
+            return "%d / %d" % (r["done"], r["total"])
+        return "?" if r["state"] == "printing" else "-"
 
     def time_text(self, r):
         if r["t0"] is None:
@@ -2325,9 +2561,11 @@ class Runner:
     """يوزع الشغل على الطابعات: ثابت / ذكي (حسب السرعة) / مع نقل تلقائي لو طابعة وقفت."""
 
     def __init__(self, S, items, printers, cur, stop, emit, dm_store, print_fn=None, count_pages=None,
-                 copies_by_path=None):
+                 copies_by_path=None, mode_for=None, printed_mode=None, price_mode=None):
         self.S, self.items, self.printers, self.cur = S, items, printers, cur
         self.stop, self.emit, self.dm_store = stop, emit, dm_store
+        self._mode_for = mode_for              # دالة App اللي بتحدد نوع الطباعة لكل ملف
+        self.printed_mode, self.price_mode = printed_mode, price_mode
         self.print_fn = print_fn or print_job
         self.count_pages = count_pages or self._count_pages
         self.lock = threading.Lock()
@@ -2453,6 +2691,7 @@ class Runner:
                     c0 = snmp_pages_any(host)
         except Exception:
             host, c0 = None, None
+        host_t = 0.0
         try:                              # عدّاد ويندوز نفسه (بيشتغل على USB كمان)
             w0 = wmi_pages(printer)
         except Exception:
@@ -2472,6 +2711,16 @@ class Runner:
             elif idle_since is None:
                 idle_since = now
             snap = list(plans)
+            if host is None and snap and now - host_t >= 4.0:
+                host_t = now                 # يمكن يكون اتكتب الـ IP وهو بيطبع
+                try:
+                    host = printer_host(printer)
+                    if host:
+                        c0 = SNMP_BASE.get(printer)
+                        if c0 is None:
+                            c0 = snmp_pages_any(host)
+                except Exception:
+                    host, c0 = None, None
             done_all = total_all = files_done = left = 0
             note, cur = "", None
             for pl in snap:
@@ -2596,9 +2845,12 @@ class Runner:
                 S_job = dict(S)
                 S_job["copies"] = _c
             try:            # السعر بيتحسب على نوع الطباعة اللي اتبعت بيه الملف
-                _m = self._mode_for(job["path"], S_job)
-                self.printed_mode[job["path"]] = _m
-                self.price_mode[job["path"]] = _m
+                if self._mode_for is not None:
+                    _m = self._mode_for(job["path"], S_job)
+                    if self.printed_mode is not None:
+                        self.printed_mode[job["path"]] = _m
+                    if self.price_mode is not None:
+                        self.price_mode[job["path"]] = _m
             except Exception:
                 pass
             tile("printing...")
@@ -3375,8 +3627,8 @@ if tk is not None:
         COLORS = dict(waiting="#8a8f98", printing="#d98c00", done="#2f9e5f", partial="#d98c00",
                       failed="#d9534f", stopped="#8a8f98", idle="#8a8f98")
         BAR = dict(done="RepDone", partial="RepWarn", stopped="RepWarn", failed="RepErr")
-        HEAD = (("", "center"), ("Printer", "w"), ("File", "w"), ("Copy", "center"), ("Page", "center"),
-                ("Sheet", "center"), ("Progress", "w"), ("Status", "w"), ("Time", "e"))
+        HEAD = (("", "center"), ("Printer", "w"), ("File", "w"), ("Copy", "center"), ("Sent", "center"),
+                ("Printed", "center"), ("Progress", "w"), ("Status", "w"), ("Time", "e"))
         KEYS = ("dot", "name", "file", "copy", "page", "sheet", "box", "status", "time")
 
         def __init__(self, master, app):
@@ -3498,10 +3750,13 @@ if tk is not None:
             col = "#d9534f" if (r["state"] == "printing" and r["note"]) else self.COLORS.get(r["state"], "#8a8f98")
             frac = m.row_frac(r)
             w["dot"].configure(foreground=col)
-            w["file"].configure(text=short_text(m.file_text(r), 44))
+            ftxt = m.file_text(r)
+            if r["page"]:
+                ftxt += "   " + str(r["page"])
+            w["file"].configure(text=short_text(ftxt, 44))
             w["copy"].configure(text=m.copy_text(r))
-            w["page"].configure(text=r["page"] or "-")
-            w["sheet"].configure(text=m.sheet_text(r))
+            w["page"].configure(text=m.sent_text(r))
+            w["sheet"].configure(text=m.printed_text(r))
             w["pct"].configure(text="%d%%" % int(round(frac * 100)))
             w["bar"].configure(value=frac * 100)
             style = self.BAR.get(r["state"], "Rep")
@@ -3564,7 +3819,7 @@ if tk is not None:
     class App(BaseTk):
         def __init__(self):
             super().__init__()
-            self.title("Print   -   v117")
+            self.title("Print   -   v120")
             self._set_app_icon()
             self.cfg = load_settings()
             self.hidden_themes = set(t for t in (self.cfg.get("hidden_themes") or []) if t in THEMES)
@@ -3587,6 +3842,11 @@ if tk is not None:
             self.groups = {str(k): [x for x in v if isinstance(x, str)]
                            for k, v in (g.items() if isinstance(g, dict) else []) if isinstance(v, list)}
             self.prop_printer = str(self.cfg.get("prop_printer") or "")
+            pi = self.cfg.get("printer_ip")
+            if isinstance(pi, dict):
+                for k, v in pi.items():
+                    if isinstance(v, str) and v.strip():
+                        PRINTER_IP[str(k)] = v.strip()
             fc = self.cfg.get("file_copies")
             self.file_copies = {}
             if isinstance(fc, dict):
@@ -3619,6 +3879,15 @@ if tk is not None:
             self.aliases = {str(k): str(v) for k, v in (self.cfg.get("aliases") or {}).items()} \
                 if isinstance(self.cfg.get("aliases"), dict) else {}
             self._renamable = {}
+            self.enh_files = set(x for x in (self.cfg.get("enh_files") or []) if isinstance(x, str))
+            ec = self.cfg.get("enh_cfg") if isinstance(self.cfg.get("enh_cfg"), dict) else {}
+            self.enh_cfg = dict(sharp=70, paper=236, gamma=135, despeckle=True, crop=True, mode="color")
+            for k in list(self.enh_cfg):
+                if k in ec:
+                    try:
+                        self.enh_cfg[k] = type(self.enh_cfg[k])(ec[k])
+                    except Exception:
+                        pass
             self.tile = 100
             self.f_bold = tkfont.Font(weight="bold", size=9)
             self.f_small = tkfont.Font(size=8)
@@ -3921,6 +4190,11 @@ if tk is not None:
             self.hidden = set()
             self.labels.clear()
             self.aliases.clear()
+            for i in getattr(self, "_renamable_tabs", {}).values():
+                try:
+                    i["nb"].tab(i["tab"], text=i["orig"])
+                except Exception:
+                    pass
             for i in self._renamable.values():
                 i["w"].config(text=i["orig"])
                 if i["width"] and i["w"].winfo_class() in ("TButton", "TCheckbutton", "TRadiobutton"):
@@ -3958,6 +4232,8 @@ if tk is not None:
                     "hidden": sorted(self.hidden),
                     "labels": self.labels, "aliases": self.aliases,
                     "file_copies": dict(getattr(self, "file_copies", {})),
+                    "enh_files": sorted(self.enh_files), "enh_cfg": dict(self.enh_cfg),
+                    "printer_ip": dict(PRINTER_IP),
                     "printer_order": (list(self.printers) if getattr(self, "printers", None)
                                       else self.cfg.get("printer_order")),
                     "tb_order": (list(self._tb_order) if getattr(self, "_tb_order", None)
@@ -4398,6 +4674,23 @@ if tk is not None:
                 what=S(value="Document"),
                 split=S(value="files"), dist_mode=S(value="chunk"), notify=B(value=True))
 
+        def _enh_params(self):
+            c = self.enh_cfg
+            try:
+                gm = float(c.get("gamma", 135)) / 100.0
+            except Exception:
+                gm = 1.35
+            return dict(sharp=float(c.get("sharp", 70)), paper=float(c.get("paper", 236)), gamma=gm,
+                        despeckle=bool(c.get("despeckle", True)), mode=str(c.get("mode", "color")))
+
+        def _sync_enh(self):
+            """الشيك بوكس الداخلي بيتبع الملف المختار: محسّن ولا لأ."""
+            try:
+                f = self.selected_file()
+                self.v["enhance"].set(bool(f and f in self.enh_files))
+            except Exception:
+                pass
+
         def settings(self):
             g = lambda k: self.v[k].get()
 
@@ -4412,6 +4705,8 @@ if tk is not None:
                 copies = 1
             return dict(
                 copies=copies, collate=g("collate"), gray=g("gray"), bw=False, number=g("number"), enhance=g("enhance"),
+                enhance_files=set(self.enh_files), enh_params=self._enh_params(),
+                enhance_crop=bool(self.enh_cfg.get("crop", True)),
                 dpi=DPIS.get(g("dpi"), 200), bleed=False,
                 range=g("range"), pages_text=g("pages_text"), subset=SUBSETS[g("subset")], reverse=g("reverse"),
                 handling=g("handling"),
@@ -4591,9 +4886,10 @@ if tk is not None:
             cb_bw.grid(row=0, column=4, padx=10)
             self._tip(cb_bw, "Everything prints pure black and white (1-bit): text and pictures. "
                              "Faster, less ink.")
-            ce = ttk.Checkbutton(top, text="Enhance quality (تحسين جودة)", variable=v["enhance"])
+            ce = ttk.Button(top, text="Enhance quality (تحسين جودة)", command=self.open_enhance)
             ce.grid(row=0, column=5, padx=6)
-            self._tip(ce, "Scanner-style cleanup for photographed / scanned pages: auto-crop to the paper, straighten tilt / perspective, white background, sharper text")
+            self._tip(ce, "Scanner-style cleanup for photographed / scanned pages: auto-crop to the paper, "
+                          "straighten tilt / perspective, white background, sharper text")
             ttk.Label(top, text="Copies:").grid(row=1, column=0, sticky="e", padx=4, pady=3)
             ttk.Spinbox(top, from_=1, to=999, textvariable=v["copies"], width=6).grid(row=1, column=1, sticky="w")
             ttk.Checkbutton(top, text="Collate", variable=v["collate"]).grid(row=1, column=2)
@@ -4805,8 +5101,8 @@ if tk is not None:
                 sbar.pack(side="right", fill="y")
             self.lb_files.pack(side="left", fill="both", expand=True)
             try:
-                self.lb_files.on_move = self._move_file
-                self.lb_files.on_copy_change = self._on_copy_change
+                self.lb_files._on_move = self._move_file
+                self.lb_files._on_copy_change = self._on_copy_change
                 self.lb_files._on_kind = self._toggle_kind
             except Exception:
                 pass
@@ -5104,10 +5400,21 @@ if tk is not None:
         # ---------- إعادة تسمية الزراير والخانات (كليك يمين)
         def _setup_renaming(self):
             skip = {self.lb_zoom, self.lb_doc, self.lb_paper, self.lb_page, self.lb_num, self.lb_total}
+            self._renamable_tabs = {}
+            classes = ("TButton", "TCheckbutton", "TRadiobutton", "TLabelframe", "TLabel",
+                       "Button", "Checkbutton", "Radiobutton", "Label", "Labelframe")
             for w in self._walk(self):
                 cls = w.winfo_class()
-                if cls not in ("TButton", "TCheckbutton", "TRadiobutton", "TLabelframe", "TLabel") or w in skip:
+                if cls == "TNotebook":          # أسماء التابات
+                    self._setup_tabs(w)
                     continue
+                if cls not in classes or w in skip:
+                    continue
+                try:
+                    if w.bind("<Button-3>"):     # عنده كليك يمين بتاعه (مكنة/ملف/جروب)
+                        continue
+                except Exception:
+                    pass
                 try:
                     text = str(w.cget("text"))
                 except tk.TclError:
@@ -5124,6 +5431,49 @@ if tk is not None:
                 if key in self.labels:
                     self._set_label(path, self.labels[key])
                 w.bind("<Button-3>", lambda e, p=path: self._label_menu(e, p), add="+")
+
+        def _setup_tabs(self, nb):
+            try:
+                for tab in nb.tabs():
+                    cur = str(nb.tab(tab, "text"))
+                    key = "TNotebook:" + cur
+                    self._renamable_tabs[(str(nb), tab)] = dict(nb=nb, tab=tab, key=key, orig=cur)
+                    if key in self.labels:
+                        nb.tab(tab, text=self.labels[key])
+            except Exception:
+                pass
+            try:
+                nb.bind("<Button-3>", lambda e, n=nb: self._tab_menu(e, n), add="+")
+            except Exception:
+                pass
+
+        def _tab_menu(self, e, nb):
+            try:
+                el = str(nb.identify(e.x, e.y))
+                if not el.startswith("tab"):
+                    return
+                cur = str(nb.tab(el, "text"))
+            except Exception:
+                return
+            info = self._renamable_tabs.get((str(nb), el))
+            orig = info["orig"] if info else cur
+            new = simpledialog.askstring("Rename", "New name (write it in Arabic or anything you like):",
+                                         initialvalue=cur, parent=self)
+            if new is None:
+                return
+            new = new.strip()
+            if not new or new == orig:
+                self.labels.pop("TNotebook:" + cur, None)
+                self.labels.pop("TNotebook:" + orig, None)
+                nb.tab(el, text=orig)
+                if info:
+                    info["key"] = "TNotebook:" + orig
+            else:
+                self.labels["TNotebook:" + orig] = new
+                nb.tab(el, text=new)
+                if info:
+                    info["key"] = "TNotebook:" + orig
+            self.save_now()
 
         def _set_label(self, path, text):
             info = self._renamable[path]
@@ -6216,10 +6566,37 @@ if tk is not None:
             self._refresh_files()
             if not self.files:
                 self._reset_slide_cfg()
+                self._apply_text_defaults()
+
+        TEXT_DEFAULTS = dict(handling="scale", scale_mode="fit", multi_n="2", multi_order="Horizontal",
+                             multi_border=True, multi_gap="0", smart=False, duplex=True, flip="long",
+                             autorotate=True, autocenter=True, orient="Auto portrait/landscape",
+                             range="all", pages_text="", subset="All pages in range", reverse=False,
+                             paper_by_pdf=False, split="files")
+
+        def _apply_text_defaults(self):
+            """مسح الملفات بيرجّع إعدادات النص العادي (A4) بدل إعدادات السلايد."""
+            for k, val in self.TEXT_DEFAULTS.items():
+                var = self.v.get(k)
+                if var is None:
+                    continue
+                try:
+                    var.set(val)
+                except Exception:
+                    pass
+            try:
+                self._show_handling()
+            except Exception:
+                pass
 
         def clear(self):
             self.files = []
             self._reset_slide_cfg()
+            self._apply_text_defaults()
+            try:                       # دفعة جديدة: نلغي المكن اللي كان متحدد
+                self._clear_tiles()
+            except Exception:
+                pass
             self._refresh_files()
 
         def _reset_slide_cfg(self):
@@ -6540,17 +6917,153 @@ if tk is not None:
                 self.load_doc(self.files[0])
             else:
                 self.load_doc(None)
+            self._sync_enh()
 
         def _on_file_select(self, ev):
             sel = self.lb_files.curselection()
             if sel and sel[0] < len(self.files):
                 self.load_doc(self.files[sel[0]])
+            self._sync_enh()
 
         def selected_file(self):
             sel = self.lb_files.curselection()
             return self.files[sel[0]] if sel else (self.files[0] if self.files else None)
 
         # ---------- المعاينة
+        def open_enhance(self):
+            """نافذة تحسين الصور: معاينة قبل/بعد وإعدادات، وOK تطبّق على الملف المختار."""
+            f = self.selected_file()
+            if not f or not self.doc:
+                messagebox.showwarning("Enhance", "اختار ملف فيه صفحات الأول")
+                return
+            cfg = self.enh_cfg
+            win = tk.Toplevel(self)
+            win.title("تحسين الصور")
+            win.transient(self)
+            left = ttk.Frame(win)
+            left.pack(side="left", fill="both", expand=True, padx=(10, 6), pady=10)
+            right = ttk.Frame(win)
+            right.pack(side="left", fill="y", padx=(6, 10), pady=10)
+            cv = tk.Canvas(left, width=430, height=560, bg="#d9d9d9", highlightthickness=0)
+            cv.pack(fill="both", expand=True)
+            state = {"photo": None, "after": True, "job": None}
+
+            v_sharp = tk.IntVar(value=int(cfg.get("sharp", 70)))
+            v_paper = tk.IntVar(value=int(cfg.get("paper", 236)))
+            v_gamma = tk.IntVar(value=int(cfg.get("gamma", 135)))
+            v_spec = tk.BooleanVar(value=bool(cfg.get("despeckle", True)))
+            v_crop = tk.BooleanVar(value=bool(cfg.get("crop", True)))
+            v_mode = tk.StringVar(value=str(cfg.get("mode", "color")))
+
+            def params():
+                try:
+                    gm = max(0.6, min(2.6, float(v_gamma.get()) / 100.0))
+                except Exception:
+                    gm = 1.35
+                return dict(sharp=float(v_sharp.get()), paper=float(v_paper.get()), gamma=gm,
+                            despeckle=bool(v_spec.get()), mode=v_mode.get())
+
+            def render():
+                try:
+                    idx = min(max(0, int(self.cur) - 1), self.doc.page_count - 1)
+                    page = self.doc[idx]
+                    sc = 1.7
+                    img = render_page(page, sc, None, False)
+                    if v_crop.get():
+                        try:
+                            fx = scan_fix(self.doc, idx)
+                            if fx:
+                                img = warp_page(img, fx, sc)
+                        except Exception:
+                            pass
+                    if state["after"]:
+                        img = enhance_image(img, dpi=sc * 72.0, p=params())
+                    cw, chh = max(160, cv.winfo_width()), max(160, cv.winfo_height())
+                    w, h = img.size
+                    k = min(cw / float(w), chh / float(h), 1.0)
+                    if k < 1.0:
+                        img = img.resize((max(1, int(w * k)), max(1, int(h * k))), Image.LANCZOS)
+                    state["photo"] = ImageTk.PhotoImage(img)
+                    cv.delete("all")
+                    cv.create_image(cw // 2, chh // 2, image=state["photo"])
+                except Exception as e:
+                    cv.delete("all")
+                    cv.create_text(16, 16, anchor="nw", text="مش قادر يعرض الصفحة: %s" % e)
+
+            def schedule(*_a):
+                if state["job"]:
+                    try:
+                        win.after_cancel(state["job"])
+                    except Exception:
+                        pass
+                state["job"] = win.after(280, render)
+
+            def row(label, var, lo, hi):
+                ttk.Label(right, text=label).pack(anchor="w", pady=(8, 0))
+                tk.Scale(right, from_=lo, to=hi, orient="horizontal", length=210, variable=var,
+                         showvalue=True, command=schedule).pack(anchor="w")
+
+            row("الحدة", v_sharp, 0, 150)
+            row("بياض الورقة", v_paper, 200, 255)
+            row("قوة التباين", v_gamma, 80, 220)
+            ttk.Checkbutton(right, text="إزالة النقط والبقع", variable=v_spec,
+                            command=schedule).pack(anchor="w", pady=(10, 0))
+            ttk.Checkbutton(right, text="قص الحواف وتعديل الميل", variable=v_crop,
+                            command=schedule).pack(anchor="w", pady=(4, 0))
+            ttk.Label(right, text="النتيجة:").pack(anchor="w", pady=(10, 0))
+            for txt, val in (("ألوان", "color"), ("رمادي", "gray"), ("أبيض وأسود", "bw")):
+                ttk.Radiobutton(right, text=txt, value=val, variable=v_mode,
+                                command=schedule).pack(anchor="w")
+
+            bar = ttk.Frame(win)
+            bar.pack(side="bottom", fill="x", padx=10, pady=(0, 10))
+
+            def toggle():
+                state["after"] = not state["after"]
+                b_prev.config(text="الأصل" if state["after"] else "بعد التحسين")
+                render()
+
+            b_prev = ttk.Button(bar, text="الأصل", command=toggle)
+            b_prev.pack(side="left")
+
+            def keep_cfg():
+                self.enh_cfg.update(sharp=int(v_sharp.get()), paper=int(v_paper.get()),
+                                    gamma=int(v_gamma.get()), despeckle=bool(v_spec.get()),
+                                    crop=bool(v_crop.get()), mode=v_mode.get())
+
+            def apply_one():
+                keep_cfg()
+                self.enh_files.add(f)
+                self._sync_enh()
+                self.save_now()
+                win.destroy()
+
+            def apply_all():
+                keep_cfg()
+                for x in self.files:
+                    self.enh_files.add(x)
+                self._sync_enh()
+                self.save_now()
+                win.destroy()
+
+            def drop_one():
+                self.enh_files.discard(f)
+                self._sync_enh()
+                self.save_now()
+                win.destroy()
+
+            ttk.Button(bar, text="OK", command=apply_one).pack(side="right", padx=(6, 0))
+            ttk.Button(bar, text="طبّق على كل الملفات", command=apply_all).pack(side="right", padx=(6, 0))
+            if f in self.enh_files:
+                ttk.Button(bar, text="شيل التحسين من الملف", command=drop_one).pack(side="right", padx=(6, 0))
+            win.bind("<Escape>", lambda e: win.destroy())
+            cv.bind("<Configure>", lambda e: schedule())
+            try:
+                win.grab_set()
+            except tk.TclError:
+                pass
+            win.after(350, render)
+
         def load_doc(self, path):
             if self.doc:
                 try:
@@ -6577,6 +7090,7 @@ if tk is not None:
                     self.log.insert("end", "Cannot open %s: %s" % (os.path.basename(path), e))
             self.slider.config(from_=1, to=max(1, len(self.sizes)))
             self.slider.set(1)
+            self._sync_enh()
             self.schedule_preview()
 
         def _needs_numbers(self, S):
@@ -6626,7 +7140,8 @@ if tk is not None:
                 for sh in build_sheets(sizes, pages, geo, S):
                     if any(p["page"] == cur for p in sh):
                         try:
-                            img = render_sheet(self.doc, sh, geo, S, number=self._needs_numbers(S)).convert("RGB")
+                            img = render_sheet(self.doc, sh, geo, S, number=self._needs_numbers(S),
+                                               num_pt=doc_text_size(self.doc, pages)).convert("RGB")
                         except Exception:
                             pass
                         pl = [p for p in sh if p["page"] == cur][0]
@@ -6703,6 +7218,7 @@ if tk is not None:
                 for n in list(self.tiles):
                     self.set_tile_status(n, "")
                 self.report.reset(printers)
+                self.after(1200, lambda ps=list(printers): self._ask_missing_ips(ps))
                 self._stops = []
             self.nb.select(self.report)
             stop = threading.Event()
@@ -7073,10 +7589,71 @@ if tk is not None:
                     e.set()
                 self.log.insert("end", "Stopping after the current file...")
 
+        def _ask_missing_ips(self, printers):
+            """لو البرنامج مش عارف يوصل لعدّاد ماكينة، يسأل عن الـ IP مرة واحدة ويحفظه."""
+            holder = {}
+
+            def work():
+                out = []
+                for p in printers:
+                    try:
+                        if (PRINTER_IP.get(p) or "").strip():
+                            continue
+                        if printer_host(p):
+                            continue
+                        out.append(p)
+                    except Exception:
+                        pass
+                holder["out"] = out
+
+            threading.Thread(target=work, daemon=True).start()
+
+            def poll():                     # نسأل من الترابط الرئيسي بس
+                if "out" not in holder:
+                    self.after(250, poll)
+                    return
+                if holder["out"]:
+                    self._ip_dialog(holder["out"])
+
+            self.after(250, poll)
+
+        def _ip_dialog(self, printers):
+            w = tk.Toplevel(self)
+            w.title("Printer IP")
+            w.transient(self)
+            w.resizable(False, False)
+            ttk.Label(w, text="The program can't read the machine counter for these printers.\n"
+                              "Type the printer's IP once and it will remember it.",
+                      justify="left").grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(10, 6))
+            vars_ = {}
+            for i, p in enumerate(printers, start=1):
+                ttk.Label(w, text=short_text(self.aliases.get(p) or p, 30)).grid(
+                    row=i, column=0, sticky="w", padx=(10, 8), pady=2)
+                var = tk.StringVar()
+                ttk.Entry(w, textvariable=var, width=18).grid(row=i, column=1, sticky="w", padx=(0, 10), pady=2)
+                vars_[p] = var
+            bar = ttk.Frame(w)
+            bar.grid(row=len(printers) + 1, column=0, columnspan=2, sticky="e", padx=10, pady=(8, 10))
+
+            def save():
+                for p, var in vars_.items():
+                    val = (var.get() or "").strip()
+                    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", val):
+                        PRINTER_IP[p] = val
+                try:
+                    self.save_now()
+                except Exception:
+                    pass
+                w.destroy()
+
+            ttk.Button(bar, text="Save", command=save).pack(side="left", padx=(0, 6))
+            ttk.Button(bar, text="Later", command=w.destroy).pack(side="left")
+            w.grab_set()
+
         def _run(self, S, files, printers, cur, stop):
             com = False
             try:
-                items = []
+                items, enh_print = [], set()
                 for f in files:
                     if stop.is_set():
                         break
@@ -7097,15 +7674,23 @@ if tk is not None:
                                 self.q.put("FAIL convert %s: %s" % (name, e))
                                 continue
                         items.append((pdf, name))
+                        if f in self.enh_files:
+                            enh_print.add(pdf)
                     else:
                         items.append((f, name))
+                        if f in self.enh_files:
+                            enh_print.add(f)
                 if items and not stop.is_set():
+                    S = dict(S)
+                    S["enhance_files"] = enh_print
                     locks = [_printer_lock(p) for p in sorted(set(printers))]
                     for lk in locks:
                         lk.acquire()
                     try:
                         Runner(S, items, printers, cur, stop, self.q.put, self.dm_store,
-                               copies_by_path=self._copies_for(items, files)).run()
+                               copies_by_path=self._copies_for(items, files),
+                               mode_for=self._mode_for, printed_mode=self.printed_mode,
+                               price_mode=self.price_mode).run()
                     finally:
                         for lk in reversed(locks):
                             lk.release()
