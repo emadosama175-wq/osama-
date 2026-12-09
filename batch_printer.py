@@ -116,12 +116,12 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "178"
+VERSION = "181"
 
 
 def app_version():
     """رقم النسخة اللي هو شغالها: من اسم الملف لو اسمه فيه رقم نسخة، وإلا الثابت اللي فوق."""
-    try:                       # batch_print_v178.py -> 178 (لو غيّر اسم الملف، الثابت هو اللي يمشي)
+    try:                       # batch_print_v181.py -> 181 (لو غيّر اسم الملف، الثابت هو اللي يمشي)
         m = re.search(r"[_-]v(\d{1,4})\.py$", os.path.basename(os.path.abspath(__file__)), re.I)
         if m:
             return m.group(1)
@@ -1139,7 +1139,22 @@ def bw_page(img):
     return out
 
 
-def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=None, num_pt=None):
+SS_MAX = 3.0             # أقصى مضاعفة لرسم المعاينة قبل التنعيم (يعني حوالي ٢٥٠-٣٠٠ نقطة)
+SS_MAX_MP = 40.0          # أقصى حجم للصورة الوسيطة (ميجابكسل) عشان الرام ما تتقلش
+
+
+def _ss_factor(w, h, cap_mp=SS_MAX_MP, top=SS_MAX):
+    """أكبر مضاعفة تخلي الصورة الوسيطة تحت الحد، ومش أقل من ١."""
+    try:
+        (w, h) = (max(1.0, float(w)), max(1.0, float(h)))
+        f = math.sqrt((cap_mp * 1e6) / (w * h))
+    except Exception:
+        return 1.0
+    return max(1.0, min(top, f))
+
+
+def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=None, num_pt=None,
+                 ss=False):
     page_renderer = page_renderer or render_page
     img = Image.new("RGB", (max(1, int(geo.W)), max(1, int(geo.H))), "white")
     draw = ImageDraw.Draw(img)
@@ -1148,8 +1163,11 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=Non
         _crop = S.get("enhance_crop", 100)
         _crop = (100.0 if _crop is True else (0.0 if _crop is False else float(_crop or 0)))
         fx = scan_fix(doc, pl["page"]) if (S.get("enhance") and _crop > 0) else None
+        _ss = (_ss_factor(pl["w"], pl["h"])
+               if (ss and S.get("enhance") and (fx or page_is_scan(page))) else 1.0)
+        _sc = pl["sc"] * _ss   # المعاينة بترسم أعلى وتنعّم في الآخر، عشان التحسين يبقى زي الطباعة
         if fx:      # صورة موبايل: قص الورقة + تعديل الميل، وبعدين التحسين
-            tile = warp_page(page_renderer(page, pl["sc"], None, S["markups"]), fx, pl["sc"])
+            tile = warp_page(page_renderer(page, _sc, None, S["markups"]), fx, _sc)
             tile = _trim_paper(tile)                 # الحواف الغامقة الزايدة
             tile = _straighten_page(tile)            # الميل اللي فاضل
             if _crop > 1:                            # «قص أكتر»: شريط زيادة بسيط
@@ -1159,22 +1177,26 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=Non
                 if _dx or _dy:
                     tile = tile.crop((_dx, _dy, _tw - _dx, _th - _dy))
             if pl["clip"]:
-                tile = tile.crop(tuple(int(round(v * pl["sc"])) for v in pl["clip"]))
+                tile = tile.crop(tuple(int(round(v * _sc)) for v in pl["clip"]))
             if stats is not None:
                 stats.setdefault("crop", set()).add(pl["page"])
         else:
-            tile = page_renderer(page, pl["sc"], pl["clip"], S["markups"])
+            tile = page_renderer(page, _sc, pl["clip"], S["markups"])
             if S.get("enhance") and _crop > 0 and page_is_scan(page):
                 tile = _trim_paper(tile)             # الحواف الغامقة حتى لو القص التلقائي مش لاقي حدود
         _rc = (S.get("enh_rects") or {}).get(pl["page"]) if S.get("enhance") else None
         if _rc:
             tile = crop_norm(tile, _rc)              # التحديد اليدوي للصفحة دي
         if S.get("enhance") and page_is_scan(page):
-            tile = enhance_image(tile, dpi=pl["sc"] * 72.0, p=S.get("enh_params"))
+            tile = enhance_image(tile, dpi=_sc * 72.0, p=S.get("enh_params"))
             if stats is not None:
                 stats.setdefault("enh", set()).add(pl["page"])
         if number and not pl["clip"]:
-            draw_page_number(tile, pl["page"] + 1, pl["sc"], num_pt)
+            draw_page_number(tile, pl["page"] + 1, _sc, num_pt)
+        if _ss > 1.0:              # نرجّع الصفحة لمقاس الشاشة بتنعيم، بعد ما التحسين اتعمل على الأصل
+            _tw, _th = tile.size
+            tile = tile.resize((max(1, int(round(_tw / _ss))), max(1, int(round(_th / _ss)))),
+                               Image.LANCZOS)
         if pl["rot"]:
             tile = tile.rotate(-90, expand=True)
         img.paste(tile, (int(round(pl["x"])), int(round(pl["y"]))))
@@ -1195,7 +1217,8 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=Non
 PV_CACHE_MAX = 16          # عدد صور المعاينة اللي تتخزن في الرام (كل واحدة بحجم الكانفس)
 PV_ZOOM_MIN, PV_ZOOM_MAX = 1.0, 4.0   # أقل وأكبر تكبير للمعاينة بعجلة الماوس (١ = على قد المكان)
 PV_ZOOM_STEP = 1.1                    # خطوة كل ضغطة عجلة (١٠٪)
-KIND_MENU_CELL = 18                  # بكسل: خلية النوع في اللافته الصغيرة اللي بتفتح جنب الحرف
+PV_ZOOM_READ = 1.4                    # دبل كليك على المعاينة: تكبير للقراية (١٤٠٪)
+KIND_MENU_CELL = 24                  # بكسل: خلية النوع في اللافته الصغيرة اللي بتفتح جنب الحرف
 KIND_ORDER = ("doc", "slides", "booklet")   # ترتيب الخلايا في اللافته: T ثم S ثم B
 KIND_COLORS = {"doc": "#2f6fb5", "slides": "#d97706", "booklet": "#6d28d9"}
 KIND_LETTERS = {"doc": "T", "slides": "S", "booklet": "B"}
@@ -1318,7 +1341,8 @@ def preview_render(doc, sizes, cur, S, cw, ch, num_pt=None, numbered=False):
             if not hit:
                 continue
             try:
-                img = render_sheet(doc, sh, geo, S, number=numbered, num_pt=num_pt).convert("RGB")
+                img = render_sheet(doc, sh, geo, S, number=numbered, num_pt=num_pt,
+                                   ss=True).convert("RGB")
             except Exception:
                 err = True
             zoom = "%.2f%%" % (hit[0]["sc"] / (dpi / 72.0) * 100)
@@ -5851,7 +5875,7 @@ if tk is not None:
             self.canvas.bind("<MouseWheel>", self._pv_wheel)          # العجلة على المعاينة = تكبير
             self.canvas.bind("<Button-4>", lambda e: self._pv_wheel(e, 1))
             self.canvas.bind("<Button-5>", lambda e: self._pv_wheel(e, -1))
-            self.canvas.bind("<Double-Button-1>", lambda e: (self._pv_zoom_reset(), "break")[1])
+            self.canvas.bind("<Double-Button-1>", self._pv_dbl)   # دبل كليك: تكبير للقراية ورجوع
             self.canvas.bind("<ButtonPress-1>", self._pv_pan_start)     # سحب الورقة بالإيد
             self.canvas.bind("<B1-Motion>", self._pv_pan_move)
             self.canvas.bind("<ButtonRelease-1>", self._pv_pan_end)
@@ -8652,7 +8676,14 @@ if tk is not None:
 
             def page_image(idx):
                 """صورة الصفحة زي ما هتتطبع: قص الورقة + تعديل الميل + التحديد اليدوي."""
-                sc = 1.7
+                sc = 1.7                              # لو أي حاجة فشلت: نفس القديم بالظبط
+                try:                                  # نفس قاعدة المعاينة: ٣ أضعاف مقاس العرض
+                    _pw, _ph = float(self.doc[idx].rect.width), float(self.doc[idx].rect.height)
+                    _cw, _ch = max(160, cv.winfo_width()), max(160, cv.winfo_height())
+                    _fit = min(_cw / max(1.0, _pw), _ch / max(1.0, _ph))
+                    sc = max(1.2, min(4.2, _fit * _ss_factor(_pw * _fit, _ph * _fit)))
+                except Exception:
+                    sc = 1.7
                 img = render_page(self.doc[idx], sc, None, False)
                 if v_crop.get() > 0:
                     try:
@@ -9104,6 +9135,22 @@ if tk is not None:
             self._pv_zoom = PV_ZOOM_MIN
             self._pv_anchor = None
             self.schedule_preview(0)
+
+        def _pv_dbl(self, e=None):
+            """دبل كليك على المعاينة: من قد المكان يكبّر للقراية، ومن أي تكبير يرجع لقد المكان."""
+            try:
+                z0 = float(self._pv_zoom)
+            except Exception:
+                z0 = PV_ZOOM_MIN
+            self._pv_drag = None                 # دبل كليك وسط سحب: السحب يخلص الأول
+            if z0 > PV_ZOOM_MIN + 1e-6:          # زوّم: رجّع على قد المكان زي الأول بالظبط
+                self._pv_zoom_reset()
+                return "break"
+            cw, ch = self._pv_box()
+            self._pv_zoom = min(PV_ZOOM_MAX, max(PV_ZOOM_MIN, PV_ZOOM_READ))
+            self._pv_anchor = (cw // 2, 0, 0.5, 0.0)   # نص الورقة أفقي، وأولها فوق
+            self.schedule_preview(0)
+            return "break"
 
         def _pv_can_pan(self):
             """الورقة أكبر من المكان؟ يعني في حاجة تتسحب."""
@@ -10910,6 +10957,7 @@ class FileTable(tk.Frame):
         self._menu_cur = ""
         self._menu_cells = {}          # kind -> (x1, y1, x2, y2) على الكانفس
         self._menu_box = None
+        self._menu_hover = None        # الخلية اللي تحت الماوس (ولا None)
         self._drop_check = None   # (x_root, y_root) -> True لو الماوس فوق خانة Pages
         self._on_drag_out = None  # (رقم الملف) لما الملف يتسحب على خانة Pages
         self.COPW = 62
@@ -10928,6 +10976,8 @@ class FileTable(tk.Frame):
         self.cv.bind("<Configure>", lambda e: self._draw())
         self.cv.bind("<Button-1>", self._click)
         self.cv.bind("<Escape>", self._esc)          # Esc يقفل اللافته من غير أي تغيير
+        self.cv.bind("<Motion>", self._hover)        # الخلية اللي تحت الماوس تبان
+        self.cv.bind("<Leave>", self._leave)
         self.cv.bind("<B1-Motion>", self._motion)
         self.cv.bind("<ButtonRelease-1>", self._release)
         self.cv.bind("<Double-Button-1>", self._dbl)
@@ -11369,7 +11419,7 @@ class FileTable(tk.Frame):
                                    font=self._font, fill="#1b3f77")
                     self._copy_hits[i] = (x1, x2, y0, y1)
                 cv.create_line(0, y1, w, y1, fill=self._border)
-            self._draw_kind_menu(cv, w)      # لافته النوع فوق الصف، جوّه نفس الكانفس
+            self._draw_kind_menu(cv, w, h)   # لافته النوع فوق الصف، جوّه نفس الكانفس
             if self._drag_to is not None and 0 <= self._drag_to < n and self._drag_i is not None:
                 k = self._drag_to - self._first
                 edge = 1 if self._drag_to > self._drag_i else 0
@@ -11451,11 +11501,7 @@ class FileTable(tk.Frame):
             pass
         if self._menu is not None:      # اللافته مفتوحة: يا اختيار يا قفل، ومفيش أي حاجة تانية
             mi, mcur = self._menu, self._menu_cur
-            hit = None
-            for _k, _b in (self._menu_cells or {}).items():
-                if _b[0] <= e.x <= _b[2] and _b[1] <= e.y <= _b[3]:
-                    hit = _k
-                    break
+            hit = self._cell_at(e.x, e.y)     # نفس الخلايا اللي اترسمت، بنفس الأرقام
             self.close_kind_menu()
             self._drag_i = None
             if hit and self._on_kind_pick:
@@ -11525,6 +11571,7 @@ class FileTable(tk.Frame):
         self._menu_cur = (self._kinds[i] if i < len(self._kinds) else "") or "doc"
         self._menu_cells = {}
         self._menu_box = None
+        self._menu_hover = None
         self._draw()
         return bool(self._menu_cells)
 
@@ -11535,6 +11582,7 @@ class FileTable(tk.Frame):
         self._menu = None
         self._menu_cells = {}
         self._menu_box = None
+        self._menu_hover = None
         if redraw:
             self._draw()
 
@@ -11544,8 +11592,8 @@ class FileTable(tk.Frame):
         self.close_kind_menu()
         return "break"
 
-    def _draw_kind_menu(self, cv, w):
-        """T / S / B مرسومين على الكانفس جنب مربع الحرف، فوق الصف نفسه."""
+    def _draw_kind_menu(self, cv, w, h=None):
+        """T فوق، S في النص، B تحت: خلايا ٢٤ سودا، واللي تحت الماوس بلونه، على نفس الكانفس."""
         self._menu_cells = {}
         self._menu_box = None
         if self._menu is None:
@@ -11554,27 +11602,55 @@ class FileTable(tk.Frame):
         if mid is None:                     # الصف خرج من الشوف: مفيش لافته
             self._menu = None
             return
-        (cell, gap, pad) = (KIND_MENU_CELL, 5, 3)
-        bw = pad * 2 + cell * 3 + gap * 2
-        bh = pad * 2 + cell
-        x0 = self.PAD + 20                  # على يمين مربع الحرف
+        (cell, gap, pad) = (KIND_MENU_CELL, 4, 4)
+        bw = pad * 2 + cell                 # 32
+        bh = pad * 2 + cell * 3 + gap * 2   # 88
+        x0 = self.PAD + 18                  # لازقة في الحرف: ٤ بكسل بعده
         if x0 + bw > w - 4:                 # قايمة ضيقة: تفضل جوّه الشاشة
             x0 = max(2, w - 4 - bw)
-        top = mid - bh // 2
-        cv.create_rectangle(x0, top, x0 + bw, top + bh, fill="#ffffff", outline="#a0a0a0")
+        top = mid - bh // 2                 # في نص سطر الحرف
+        if h:
+            top = max(2, min(top, h - bh - 2))   # وما تطلعش فوق ولا تحت الكانفس
+        else:
+            top = max(2, top)
+        cv.create_rectangle(x0, top, x0 + bw, top + bh, fill="#f6f7f9", outline="#9aa3ad")
         for (n, kind) in enumerate(KIND_ORDER):
-            cx = x0 + pad + n * (cell + gap)
-            cy = top + pad
+            cx = x0 + pad
+            cy = top + pad + n * (cell + gap)
             col = KIND_COLORS.get(kind, "#9aa3ad")
-            cv.create_rectangle(cx, cy, cx + cell, cy + cell, fill=col, outline=col)
-            if kind == self._menu_cur:      # النوع الحالي معلّم بحلقة غامقة
-                cv.create_rectangle(cx - 2, cy - 2, cx + cell + 2, cy + cell + 2,
-                                    outline="#1a1a1a", width=2)
+            fill = col if kind == self._menu_hover else "#1a1a1a"   # أسود، وبلونه تحت الماوس
+            cv.create_rectangle(cx, cy, cx + cell, cy + cell, fill=fill, outline=fill)
+            if kind == self._menu_cur:      # النوع الحالي: إطار أبيض رفيع جوّه الخلية، باين على الأسود وعلى اللون
+                cv.create_rectangle(cx + 1, cy + 1, cx + cell - 1, cy + cell - 1,
+                                    outline="#ffffff", width=1)
             cv.create_text(cx + cell / 2.0, cy + cell / 2.0,
                            text=KIND_LETTERS.get(kind, "?"),
                            font=getattr(self, "_bfont", self._font), fill="#ffffff")
             self._menu_cells[kind] = (cx, cy, cx + cell, cy + cell)
         self._menu_box = (x0, top, x0 + bw, top + bh)
+
+    def _cell_at(self, x, y):
+        """الخلية اللي النقطة دي جوّاها (ولا None)."""
+        for (kind, b) in (self._menu_cells or {}).items():
+            if b[0] <= x <= b[2] and b[1] <= y <= b[3]:
+                return kind
+        return None
+
+    def _hover(self, e):
+        """الماوس بيتحرك واللافته مفتوحة: الخلية اللي تحته تبان أوضح."""
+        if self._menu is None:
+            return None
+        hit = self._cell_at(e.x, e.y)
+        if hit != self._menu_hover:
+            self._menu_hover = hit
+            self._draw()
+        return None
+
+    def _leave(self, e):
+        """الماوس خرج من القايمة: مفيش خلية معلّمة."""
+        if self._menu is not None and self._menu_hover is not None:
+            self._menu_hover = None
+            self._draw()
 
 if __name__ == "__main__":
     try:
