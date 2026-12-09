@@ -128,6 +128,22 @@ BOOKS = {"Both sides": "both", "Front side only": "front", "Back side only": "ba
 DPIS = {"Draft (150 dpi)": 150, "Normal (200 dpi)": 200, "High (300 dpi)": 300, "Very high (600 dpi)": 600}
 
 
+def _tbl(val, table, default):
+    """قيمة من قايمة اللوحة: لو اللي في اللوحة مش بالظبط زي الخيارات (حروف كبيرة/صغيرة،
+    أو قيمة قديمة محفوظة) نرجّع الخيار الصح بدل ما الكود يقع."""
+    s = str(val or "").strip()
+    if s in table:
+        return s
+    low = s.lower()
+    for k in table:
+        if k.lower() == low:
+            return k
+    for k, v in table.items():
+        if str(v).lower() == low:
+            return k
+    return default
+
+
 # ====================================================================
 #  المحرك: اختيار الصفحات + التخطيط (Scale / Tile / Multiple / Booklet)
 # ====================================================================
@@ -1163,7 +1179,10 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=Non
 PV_CACHE_MAX = 16          # عدد صور المعاينة اللي تتخزن في الرام (كل واحدة بحجم الكانفس)
 PV_ZOOM_MIN, PV_ZOOM_MAX = 1.0, 4.0   # أقل وأكبر تكبير للمعاينة بعجلة الماوس (١ = على قد المكان)
 PV_ZOOM_STEP = 1.1                    # خطوة كل ضغطة عجلة (١٠٪)
-KIND_SCREEN_DELAY = 600               # مللي: شاشة النوع بتستنى سكون بعد آخر دوسة (نص ثانية)
+KIND_MENU_CELL = 18                  # بكسل: خلية النوع في اللافته الصغيرة اللي بتفتح جنب الحرف
+KIND_ORDER = ("doc", "slides", "booklet")   # ترتيب الخلايا في اللافته: T ثم S ثم B
+KIND_COLORS = {"doc": "#2f6fb5", "slides": "#d97706", "booklet": "#6d28d9"}
+KIND_LETTERS = {"doc": "T", "slides": "S", "booklet": "B"}
 
 
 def file_stamp(path):
@@ -4201,9 +4220,10 @@ if tk is not None:
             self.photo, self._after = None, None
             # تكبير المعاينة بعجلة الماوس: ١ = الورقة على قد المكان، والعرض اللي كان ظاهر
             self._pv_zoom, self._pv_anchor, self._pv_shown = PV_ZOOM_MIN, None, (0, 0, 0.0, 0.0)
+            self._pv_drag = None           # سحب الورقة بالإيد جوه المعاينة (وقت التكبير)
             self._sort_pending = False     # في تغيير نوع مستني الترتيب: الصف مايتحركش تحت إيده
-            # شاشة النوع (سلايد/بوكلت) مستنية سكون: مين ومين قبله (للرجوع لو لغى)
-            self._kind_screen_job, self._kind_screen_for, self._kind_screen_prev = None, None, None
+            # لافته النوع الصغيرة (T/S/B) اللي بتفتح جنب الحرف: نافذتها وهي مفتوحة
+            self._kind_menu_win = None
             self.pages, self.num_cache, self.doc_path = {}, {}, None
             # كاش المعاينة: صور جاهزة + مقاسات الملفات + رسم الملف اللي جنبه في الخلفية
             self._pv_photo, self._pv_img, self._pv_meta = collections.OrderedDict(), collections.OrderedDict(), {}
@@ -5567,19 +5587,22 @@ if tk is not None:
                 enhance_crop=(100.0 if self.enh_cfg.get("crop") is True else
                               (0.0 if self.enh_cfg.get("crop") is False else float(self.enh_cfg.get("crop", 100) or 0))),
                 dpi=DPIS.get(g("dpi"), 200), bleed=False,
-                range=g("range"), pages_text=g("pages_text"), subset=SUBSETS[g("subset")], reverse=g("reverse"),
+                range=g("range"), pages_text=g("pages_text"),
+                subset=SUBSETS[_tbl(g("subset"), SUBSETS, "All pages in range")], reverse=g("reverse"),
                 handling=g("handling"),
                 scale_mode=("fit" if g("scale_mode") == "reduce" else g("scale_mode")),
                 custom_pct=num("custom_pct", 100),
                 paper_by_pdf=False, tile_pct=num("tile_pct", 100),
                 tile_overlap_mm=max(0, num("tile_overlap", 5)),
-                multi_n=int(num("multi_n", 2)), multi_order=ORDERS[g("multi_order")],
+                multi_n=int(num("multi_n", 2)),
+                multi_order=ORDERS[_tbl(g("multi_order"), ORDERS, "Horizontal")],
                 multi_border=g("multi_border"), multi_gap_mm=max(0, num("multi_gap", 5)),
-                booklet_sub=BOOKS[g("booklet_sub")],
+                booklet_sub=BOOKS[_tbl(g("booklet_sub"), BOOKS, "Both sides")],
                 duplex=g("duplex"), flip=g("flip"),
                 bind=("right" if str(g("bind")).strip().lower() == "right" else "left"),
                 autorotate=g("autorotate"), autocenter=g("autocenter"),
-                orient=ORIENTS[g("orient")], markups=WHATS[g("what")],
+                orient=ORIENTS[_tbl(g("orient"), ORIENTS, "Auto portrait/landscape")],
+                markups=WHATS[_tbl(g("what"), WHATS, "Document")],
                 split=g("split"), dist_mode="chunk", smart=g("smart"),
                 kind_map=dict(self.kind_override),
                 kind_lang=dict(getattr(self, "_booklet_lang", {}) or {}),
@@ -5814,6 +5837,9 @@ if tk is not None:
             self.canvas.bind("<Button-4>", lambda e: self._pv_wheel(e, 1))
             self.canvas.bind("<Button-5>", lambda e: self._pv_wheel(e, -1))
             self.canvas.bind("<Double-Button-1>", lambda e: (self._pv_zoom_reset(), "break")[1])
+            self.canvas.bind("<ButtonPress-1>", self._pv_pan_start)     # سحب الورقة بالإيد
+            self.canvas.bind("<B1-Motion>", self._pv_pan_move)
+            self.canvas.bind("<ButtonRelease-1>", self._pv_pan_end)
             self.lb_page = ttk.Label(pv, text="Page 0 of 0")
             self.lb_page.grid(row=4, column=0, columnspan=3, pady=(0, 0))
             self.lb_num = ttk.Label(pv, text="")
@@ -5984,7 +6010,7 @@ if tk is not None:
             try:
                 self.lb_files._on_move = self._move_file
                 self.lb_files._on_copy_change = self._on_copy_change
-                self.lb_files._on_kind = self._toggle_kind
+                self.lb_files._on_kind = self._kind_menu
             except Exception:
                 pass
             try:
@@ -7088,7 +7114,7 @@ if tk is not None:
                 if new == "doc":
                     v["handling"].set("scale")
                     v["scale_mode"].set("fit")
-                    v["orient"].set("portrait")
+                    v["orient"].set("Portrait")
                     v["flip"].set("long")
                 elif new == "booklet":
                     v["handling"].set("booklet")
@@ -7105,66 +7131,161 @@ if tk is not None:
                     v["multi_border"].set(True)
                     v["multi_gap"].set("5")
                     v["flip"].set("long" if n == "2" else "short")
-                    v["orient"].set("portrait" if n == "2" else "landscape")
+                    v["orient"].set("Portrait" if n == "2" else "Landscape")
             except Exception:
                 pass
 
-        def _cancel_kind_screen(self):
-            """يلغي شاشة النوع اللي مستنية (لو في واحدة)."""
-            job = getattr(self, "_kind_screen_job", None)
-            self._kind_screen_job = None
-            self._kind_screen_for = None
-            self._kind_screen_prev = None
-            if job:
-                try:
-                    self.after_cancel(job)
-                except Exception:
-                    pass
-
-        def _schedule_kind_screen(self, f, kind, prev=None):
-            """بعد سكون KIND_SCREEN_DELAY من آخر دوسة: تفتح شاشة النوع اللي وقف عليه بس.
-            كل دوسة على النوع بتلغي اللي قبلها، فالمار بالسلايد في طريقه للبوكلت مش بيفتح شاشة سلايد."""
-            self._cancel_kind_screen()
-            if kind not in ("slides", "booklet"):
-                return                          # T ملهاش شاشة
-            if kind == "slides":
-                try:
-                    self._slide_asked_key = None    # نسمح للسؤال يشتغل تاني على النوع ده
-                except Exception:
-                    pass
-            self._kind_screen_for, self._kind_screen_prev = f, prev
+        def _kind_menu(self, i, x_root, y_mid):
+            """دوسة على حرف النوع: لافته صغيرة جنبه فيها T و S و B، والدوسة على واحدة تحدد النوع."""
+            self._kind_menu_close()
             try:
-                self._kind_screen_job = self.after(KIND_SCREEN_DELAY, self._open_kind_screen)
-            except Exception:
-                self._kind_screen_job = None
+                if getattr(self, "running", False) or not (0 <= i < len(self.files)):
+                    return
+                f = self.files[i]
+                cur = self._kind_quick(f) or "doc"
+                cell, gap, pad = KIND_MENU_CELL, 5, 3
+                bw, bh = pad * 2 + cell * 3 + gap * 2, pad * 2 + cell
+                x, y = int(x_root), int(y_mid) - bh // 2
+                try:                                   # ما تطلعش بره الشاشة
+                    x = max(2, min(x, self.winfo_screenwidth() - bw - 4))
+                    y = max(2, min(y, self.winfo_screenheight() - bh - 4))
+                except Exception:
+                    pass
+                win = tk.Toplevel(self)
+                self._kind_menu_win = win
+                win.wm_overrideredirect(True)          # زي باقي النوافذ الصغيرة في البرنامج
+                try:
+                    win.transient(self)
+                    win.wm_attributes("-topmost", True)
+                except Exception:
+                    pass
+                win.geometry("%dx%d+%d+%d" % (bw, bh, x, y))
+                cv = tk.Canvas(win, width=bw, height=bh, highlightthickness=0, bd=0, bg="#ffffff")
+                cv.pack()
+                cv.create_rectangle(0, 0, bw - 1, bh - 1, outline="#a0a0a0")   # نفس إطار القايمة
+                for k, kind in enumerate(KIND_ORDER):
+                    x0 = pad + k * (cell + gap)
+                    col = KIND_COLORS.get(kind, "#9aa3ad")
+                    cv.create_rectangle(x0, pad, x0 + cell, pad + cell, fill=col, outline=col)
+                    if kind == cur:                    # النوع الحالي معلّم بحلقة غامقة
+                        cv.create_rectangle(x0 - 2, pad - 2, x0 + cell + 2, pad + cell + 2,
+                                            outline="#1a1a1a", width=2)
+                    cv.create_text(x0 + cell / 2.0, pad + cell / 2.0, text=KIND_LETTERS.get(kind, "?"),
+                                   font=self.f_bold, fill="#ffffff")
 
-        def _open_kind_screen(self):
-            """شاشة النوع اللي وقف عليه: مرة واحدة، على نفس الملف، وبعد ما يخلص دوس."""
-            self._kind_screen_job = None
-            f, prev = getattr(self, "_kind_screen_for", None), getattr(self, "_kind_screen_prev", None)
-            self._kind_screen_for = None
-            if not f or f not in self.files or getattr(self, "running", False):
-                return
-            try:                                # في نافذة تانية مفتوحة (سعر، إعدادات)؟ مفيش شاشة فوقها
-                _g = self.grab_current()
-                if _g is not None and _g is not self:
-                    return
+                def _pick(e, _i=i, _cur=cur):
+                    k = (int(e.x) - pad) // (cell + gap)
+                    x0 = pad + k * (cell + gap)
+                    if 0 <= k < 3 and x0 <= int(e.x) <= x0 + cell and pad <= int(e.y) <= pad + cell:
+                        self._kind_menu_close()
+                        self._set_kind(_i, KIND_ORDER[k], _cur)
+                        return "break"
+                    self._kind_menu_close()            # بره الخلايا: مفيش أي تغيير
+                    return "break"
+
+                cv.bind("<Button-1>", _pick)
+                win.bind("<Button-1>", lambda e: self._kind_menu_close())    # دوسة بره اللافته
+                win.bind("<Escape>", lambda e: self._kind_menu_close())
+                try:
+                    win.update_idletasks()  # النافذة تظهر الأول، عشان تاخد الماوس صح
+                except Exception:
+                    pass
+                try:
+                    win.grab_set()          # أي دوسة بره بتوصل هنا: القايمة والاختيار مايتلمسوش
+                except Exception:
+                    pass
+                try:
+                    win.focus_force()
+                except Exception:
+                    pass
+                win.bind("<FocusOut>", lambda e: self._kind_menu_close())    # الماوس راح بره
+            except Exception:
+                self._kind_menu_close()
+
+        def _kind_menu_close(self):
+            """تقفل لافته النوع (لو مفتوحة). مفيش أي تغيير في النوع ولا في القايمة."""
+            win = getattr(self, "_kind_menu_win", None)
+            self._kind_menu_win = None
+            if win is not None:
+                for step in (win.grab_release, win.destroy):
+                    try:
+                        step()
+                    except Exception:
+                        pass
+            try:
+                if getattr(self, "_ft", False):
+                    self.lb_files.cv.focus_set()
             except Exception:
                 pass
-            try:                                # راح لملف تاني؟ الشاشة مش بتظهر فوق ملف غيره
-                sel = self.lb_files.curselection()
-                if sel and sel[0] < len(self.files) and self.files[sel[0]] != f:
+
+        def _set_kind(self, i, kind, prev=None):
+            """النوع اللي اختاره من اللافته: يتحدد على طول، وشاشته تفتح على طول من غير أي استنى."""
+            try:
+                if not (0 <= i < len(self.files)) or getattr(self, "running", False):
                     return
+                f = self.files[i]
+                prev = prev or self._kind_quick(f) or "doc"
+                blang = None
+                if kind == "booklet":       # البوكلت بإيده: النوع بيتحط على طول، والشاشة على طول
+                    blang = getattr(self, "_booklet_job_lang", None)
+                    if blang:              # باقي الدفعة: من غير سؤال، بنفس اختيار الدفعة
+                        try:               # ولو غيّر التجليد في اللوحة، الجديد هو اللي يمشي
+                            _b = str(self.v["bind"].get()).strip().lower()
+                            blang = "ar" if _b == "right" else "en"
+                        except Exception:
+                            pass
+                    else:                  # أول ملف في الدفعة: بنفس آخر اختيار، والشاشة تأكده
+                        try:
+                            blang = (getattr(self, "_booklet_lang", None) or {}).get(f) \
+                                or getattr(self, "_booklet_last", "ar") or "ar"
+                        except Exception:
+                            blang = "ar"
+                    try:
+                        self._booklet_lang[f] = blang     # لكل ملف اختياره، متعبّي من اختيار الدفعة
+                    except Exception:
+                        pass
+                    try:                       # البوكلت بيشتغل بـ Smart: نشغّله لو مقفول (من هنا بس)
+                        if not self.v["smart"].get():
+                            self.v["smart"].set(True)
+                            self.log.insert("end", "Smart print ON: booklet needs it.\n")
+                            self.log.yview_moveto(1)
+                    except Exception:
+                        pass
+                self.kind_override[f] = kind
+                self.kind_cache[f] = kind
+                self._learn_kind(f, kind)              # يتعلم المقاس من تصحيحه
+                self._apply_kind_panel(kind, blang)    # إعدادات النوع تظهر على اللوحة على طول
+                self.save_now()
+                # مفيش ترتيب دلوقتي: الصف يفضل مكانه بنفس الاختيار والنسخ والعلامة،
+                # والترتيب بيتعمل أول ما يروح لملف تاني (أو عند الطباعة، الترتيب اللي شايفه هو اللي بيتطبع)
+                self._sort_pending = True
+                self._refresh_files(i)
+                self._update_total()
+                self.schedule_preview()
+                if kind == "slides":                   # سؤال السلايد يتسأل تاني للملف ده
+                    self._slide_asked_key = None
+                self._kind_screen_now(f, prev)         # شاشة النوع على طول (T مش بتفتح حاجة)
+                try:
+                    self.log.insert("end", "%s  ->  %s\n" % (
+                        os.path.basename(f),
+                        {"slides": "S (slides)", "doc": "T (document)"}.get(
+                            kind, "B (booklet, %s)" % ("right" if blang == "ar" else "left"))))
+                    self.log.yview_moveto(1)
+                except Exception:
+                    pass
             except Exception:
                 pass
+
+        def _kind_screen_now(self, f, prev=None):
+            """شاشة النوع اللي اختاره من اللافته: سلايد ولا بوكلت، على طول من غير استنى."""
             kind = self._kind_quick(f)
             if kind == "booklet":
                 if getattr(self, "_booklet_job_lang", None):
-                    return                      # الدفعة اتسألت خلاص: مفيش سؤال تاني
+                    return
                 _l0 = (getattr(self, "_booklet_lang", None) or {}).get(f) \
                     or getattr(self, "_booklet_last", "ar") or "ar"
                 blang = self._booklet_dialog(os.path.basename(f), _l0)
-                if not blang:                   # لغى: الملف يرجع نوعه اللي كان عليه
+                if not blang:
                     self._revert_kind(f, prev)
                     return
                 self._booklet_job_lang = blang
@@ -7205,64 +7326,6 @@ if tk is not None:
                 try:
                     self.log.insert("end", "%s  ->  %s (booklet cancelled)\n" % (
                         os.path.basename(f), {"slides": "S (slides)"}.get(prev, "T (document)")))
-                    self.log.yview_moveto(1)
-                except Exception:
-                    pass
-            except Exception:
-                pass
-
-        def _toggle_kind(self, i):
-            """دوسة على مربع النوع: مستند (T) -> سلايد (S) -> بوكلت (B) -> مستند (T)."""
-            try:
-                if not (0 <= i < len(self.files)):
-                    return
-                f = self.files[i]
-                self._cancel_kind_screen()     # أي شاشة نوع مستنية بتتلغي مع الدوسة الجديدة
-                cur = self._kind_quick(f) or "doc"
-                new = {"doc": "slides", "slides": "booklet", "booklet": "doc"}.get(cur, "slides")
-                blang = None
-                if new == "booklet":       # البوكلت بإيده: النوع بيتحط على طول، والشاشة بعد السكون
-                    blang = getattr(self, "_booklet_job_lang", None)
-                    if blang:              # باقي الدفعة: من غير سؤال، بنفس اختيار الدفعة
-                        try:               # ولو غيّر التجليد في اللوحة، الجديد هو اللي يمشي
-                            _b = str(self.v["bind"].get()).strip().lower()
-                            blang = "ar" if _b == "right" else "en"
-                        except Exception:
-                            pass
-                    else:                  # أول ملف في الدفعة: بنفس آخر اختيار، والشاشة تأكده
-                        try:
-                            blang = (getattr(self, "_booklet_lang", None) or {}).get(f) \
-                                or getattr(self, "_booklet_last", "ar") or "ar"
-                        except Exception:
-                            blang = "ar"
-                    try:
-                        self._booklet_lang[f] = blang     # لكل ملف اختياره، متعبّي من اختيار الدفعة
-                    except Exception:
-                        pass
-                    try:                       # البوكلت بيشتغل بـ Smart: نشغّله لو مقفول (من هنا بس)
-                        if not self.v["smart"].get():
-                            self.v["smart"].set(True)
-                            self.log.insert("end", "Smart print ON: booklet needs it.\n")
-                            self.log.yview_moveto(1)
-                    except Exception:
-                        pass
-                self.kind_override[f] = new
-                self.kind_cache[f] = new
-                self._learn_kind(f, new)          # يتعلم المقاس من تصحيحه
-                self._apply_kind_panel(new, blang)   # إعدادات النوع تظهر على اللوحة على طول
-                self.save_now()
-                # مفيش ترتيب دلوقتي: الصف يفضل مكانه بنفس الاختيار والنسخ والعلامة،
-                # والترتيب بيتعمل أول ما يروح لملف تاني (أو عند الطباعة، الترتيب اللي شايفه هو اللي بيتطبع)
-                self._sort_pending = True
-                self._refresh_files(i)
-                self._update_total()
-                self.schedule_preview()
-                self._schedule_kind_screen(f, new, cur)   # شاشة النوع بعد ما يخلص دوس
-                try:
-                    self.log.insert("end", "%s  ->  %s\n" % (
-                        os.path.basename(f),
-                        {"slides": "S (slides)", "doc": "T (document)"}.get(
-                            new, "B (booklet, %s)" % ("right" if blang == "ar" else "left"))))
                     self.log.yview_moveto(1)
                 except Exception:
                     pass
@@ -8327,7 +8390,6 @@ if tk is not None:
                 f = self.files.pop(src)
                 self.files.insert(dst, f)
                 self._sort_pending = False     # سحب بإيده: الترتيب اللي عمله هو اللي يمشي
-                self._cancel_kind_screen()     # ومش واقف على الملف ده خلاص
                 if getattr(self, "_ft", False):
                     self._apply_list()
                     self.lb_files.selection_set(dst)
@@ -8543,9 +8605,6 @@ if tk is not None:
             sel = self.lb_files.curselection()
             if sel and sel[0] < len(self.files):
                 f = self.files[sel[0]]
-                # راح لملف تاني قبل ما الشاشة تفتح؟ تتلغي، مش تفتح فوق ملف غيره
-                if getattr(self, "_kind_screen_for", None) not in (None, f):
-                    self._cancel_kind_screen()
                 # راح لملف تاني؟ الترتيب اللي اتأجل وقت تغيير النوع بيتعمل دلوقتي
                 if getattr(self, "_sort_pending", False) and self._sort_after_change(f):
                     return
@@ -9042,6 +9101,7 @@ if tk is not None:
                 ax, ay = int(e.x), int(e.y)
             except Exception:
                 ax, ay = 0, 0
+            self._pv_drag = None          # عجلة وسط سحب: السحب يخلص والتكبير يمشي عادي
             self._pv_zoom_step(ax, ay, PV_ZOOM_STEP if sign > 0 else (1.0 / PV_ZOOM_STEP))
             return "break"
 
@@ -9078,6 +9138,57 @@ if tk is not None:
             self._pv_zoom = PV_ZOOM_MIN
             self._pv_anchor = None
             self.schedule_preview(0)
+
+        def _pv_can_pan(self):
+            """الورقة أكبر من المكان؟ يعني في حاجة تتسحب."""
+            try:
+                W, H = int(self._pv_shown[0]), int(self._pv_shown[1])
+                cw, ch = self._pv_box()
+                return W > cw or H > ch
+            except Exception:
+                return False
+
+        def _pv_pan_start(self, e):
+            """دوسة بالإيد على المعاينة: نبدأ نسحب الورقة زي ورقة على الترابيزة."""
+            if not self._pv_can_pan():
+                return None                    # على قد المكان: مفيش حاجة تتسحب، زي الأول
+            try:
+                W, H, ox, oy = self._pv_shown
+                self._pv_drag = (int(e.x), int(e.y), float(ox), float(oy))
+                self.canvas.config(cursor="fleur")      # مؤشر السحب يبان
+            except Exception:
+                self._pv_drag = None
+                return None
+            return "break"
+
+        def _pv_pan_move(self, e):
+            """السحب: الورقة تمشي مع الإيد، وبتقف عند طرفها (مفيش فراغ بعد الورقة)."""
+            d = getattr(self, "_pv_drag", None)
+            if not d:
+                return None
+            try:
+                W, H, _ox, _oy = self._pv_shown
+                cw, ch = self._pv_box()
+                x0, y0, ox0, oy0 = d
+                ox = ox0 - (int(e.x) - x0)
+                oy = oy0 - (int(e.y) - y0)
+                ox = min(max(0.0, ox), max(0.0, float(W - cw)))
+                oy = min(max(0.0, oy), max(0.0, float(H - ch)))
+                self.canvas.xview_moveto(0.0 if W <= cw else ox / float(W))
+                self.canvas.yview_moveto(0.0 if H <= ch else oy / float(H))
+                self._pv_shown = (W, H, ox, oy)
+            except Exception:
+                return None
+            return "break"
+
+        def _pv_pan_end(self, e=None):
+            """ساب الإيد: المؤشر يرجع عادي، والسحب يخلص."""
+            self._pv_drag = None
+            try:
+                self.canvas.config(cursor="")
+            except Exception:
+                pass
+            return "break"
 
         def _pv_file_enh(self, S, path=None):
             """التحسين والتحديد اليدوي بتاع الملف المفتوح بس - زي الطباعة بالظبط."""
@@ -9310,7 +9421,20 @@ if tk is not None:
 
         def refresh_preview(self):
             self._after = None
-            S0 = self.settings()
+            try:
+                S0 = self.settings()
+                self._pv_last_S0 = S0
+            except Exception as e:      # إعداد في اللوحة مش صالح: المعاينة تفضل شغالة مش تتجمد
+                S0 = getattr(self, "_pv_last_S0", None)
+                if str(e) != getattr(self, "_pv_err_last", None):
+                    self._pv_err_last = str(e)
+                    try:
+                        self.log.insert("end", "Preview settings: %s\n" % e)
+                        self.log.yview_moveto(1)
+                    except Exception:
+                        pass
+                if S0 is None:
+                    return
             S = S0
             if self.doc is not None:      # المعاينة بإعدادات الملف نفسه (سلايد ٢/٤ ولا تكست)
                 try:
@@ -9367,7 +9491,7 @@ if tk is not None:
             if not self.files:
                 messagebox.showwarning("Print", "Add files first")
                 return
-            self._cancel_kind_screen()    # رايح يطبع: مفيش شاشة نوع تفتح فوق الشغل
+            self._kind_menu_close()       # رايح يطبع: مفيش لافته نوع مفتوحة فوق الشغل
             self.save_now()
             S = self.settings()
             files = list(self.files)
@@ -11227,14 +11351,13 @@ class FileTable(tk.Frame):
                 name_x = self.PAD
                 kind = self._kinds[i] if i < len(self._kinds) else ""
                 if kind:
-                    col = {"doc": "#2f6fb5", "slides": "#d97706",
-                           "booklet": "#6d28d9"}.get(kind, "#9aa3ad")
-                    ch = {"doc": "T", "slides": "S", "booklet": "B"}.get(kind, "?")
+                    col = KIND_COLORS.get(kind, "#9aa3ad")   # نفس ألوان لافته النوع
+                    ch = KIND_LETTERS.get(kind, "?")
                     bx1, bx2 = self.PAD - 2, self.PAD + 14
                     cv.create_rectangle(bx1, mid - 8, bx2, mid + 8, fill=col, outline=col)
                     cv.create_text((bx1 + bx2) / 2.0, mid, text=ch,
                                    font=getattr(self, "_bfont", self._font), fill="#ffffff")
-                    self._kind_hits[i] = (bx1, bx2, y0, y1)
+                    self._kind_hits[i] = (bx1, bx2, y0, y1, mid)   # + وسط الخلية للافته
                     name_x = bx2 + 6
                 if done:      # اتعمل: علامة ✔ والدوس عليها يرجّعه
                     dx1, dx2 = name_x - 2, name_x + 14
@@ -11358,9 +11481,12 @@ class FileTable(tk.Frame):
             return "break"
         kbox = self._kind_hits.get(i)
         if kbox and kbox[0] - 2 <= e.x <= kbox[1] + 2:
+            # دوسة على حرف النوع: اللافته تفتح على يمينه، وعلى مستوى سطره.
+            # مش بنغيّر النوع هنا، ومش بنلمس الاختيار ولا السكرول.
             if self._on_kind:
                 try:
-                    self._on_kind(i)
+                    self._on_kind(i, self.cv.winfo_rootx() + int(kbox[1]) + 4,
+                                  self.cv.winfo_rooty() + int(kbox[4]))
                 except Exception:
                     pass
             self._drag_i = None
