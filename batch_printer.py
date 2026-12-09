@@ -1161,6 +1161,9 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=Non
 #  كاش المعاينة: قراية الملف مرة واحدة + رسم الورقة مرة واحدة
 # ====================================================================
 PV_CACHE_MAX = 16          # عدد صور المعاينة اللي تتخزن في الرام (كل واحدة بحجم الكانفس)
+PV_ZOOM_MIN, PV_ZOOM_MAX = 1.0, 4.0   # أقل وأكبر تكبير للمعاينة بعجلة الماوس (١ = على قد المكان)
+PV_ZOOM_STEP = 1.1                    # خطوة كل ضغطة عجلة (١٠٪)
+KIND_SCREEN_DELAY = 600               # مللي: شاشة النوع بتستنى سكون بعد آخر دوسة (نص ثانية)
 
 
 def file_stamp(path):
@@ -2017,16 +2020,19 @@ def smart_settings(S, doc, path=""):
 
 
 def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop=None, check=False,
-              progress=None):
+              progress=None, orig_path=None):
     if check:
         check_printer_ready(printer)
     doc = open_doc(path)
-    S = smart_settings(S, doc, path)
+    # الملف المتحدّل (وورد/إكسل/بوربوينت) بيتطبع من PDF مؤقت باسم تاني، لكن اختياراته —
+    # النوع T/S/B ولغة البوكلت ومستطيلات التحسين — متسجلة باسم الملف اللي هو شايفه في القايمة.
+    _kp = orig_path or path
+    S = smart_settings(S, doc, _kp)
     if S.get("enhance_files") is not None:      # التحسين لكل ملف لوحده
         S = dict(S)
-        S["enhance"] = path in S["enhance_files"]
+        S["enhance"] = path in S["enhance_files"]          # التحسين نفسه متسجل بمسار الطباعة
         try:
-            S["enh_rects"] = dict((S.get("enh_rect_map") or {}).get(path) or {})
+            S["enh_rects"] = dict((S.get("enh_rect_map") or {}).get(_kp) or {})
         except Exception:
             S["enh_rects"] = {}
     dc = None
@@ -2089,8 +2095,8 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
 
         price_text = None
         if S.get("price_stamp"):
-            amt = price_for(path, S)
-            if amt is None and str((S.get("kind_map") or {}).get(path) or "") == "booklet":
+            amt = price_for(_kp, S)
+            if amt is None and str((S.get("kind_map") or {}).get(_kp) or "") == "booklet":
                 amt = float(booklet_amount(S, S.get("copies") or 1))   # سعر ثابت للكتيب كله
             if amt is not None:
                 price_text = "EGP " + fmt_money(amt)
@@ -2894,7 +2900,8 @@ class Runner:
     """يوزع الشغل على الطابعات: ثابت / ذكي (حسب السرعة) / مع نقل تلقائي لو طابعة وقفت."""
 
     def __init__(self, S, items, printers, cur, stop, emit, dm_store, print_fn=None, count_pages=None,
-                 copies_by_path=None, mode_for=None, printed_mode=None, price_mode=None):
+                 copies_by_path=None, mode_for=None, printed_mode=None, price_mode=None,
+                 orig_by_path=None):
         self.S, self.items, self.printers, self.cur = S, items, printers, cur
         self.stop, self.emit, self.dm_store = stop, emit, dm_store
         self._mode_for = mode_for              # دالة App اللي بتحدد نوع الطباعة لكل ملف
@@ -2906,10 +2913,22 @@ class Runner:
         self.rescue, self.shared = queue.Queue(), queue.Queue()
         self.done_by = {}
         self.copies_by_path = dict(copies_by_path or {})
+        self.orig_by_path = dict(orig_by_path or {})   # مسار الطباعة (PDF مؤقت) -> مسار الملف اللي هو شايفه
         try:
-            self.takes_progress = "progress" in inspect.signature(self.print_fn).parameters
+            _sig = inspect.signature(self.print_fn).parameters
+            self.takes_progress = "progress" in _sig
+            self.takes_orig = "orig_path" in _sig      # بيقبل مسار الملف الأصلي؟
         except (TypeError, ValueError):
             self.takes_progress = False
+            self.takes_orig = False
+
+    def _orig(self, path):
+        """مسار الملف الأصلي: الملف المتحدّل بيتطبع من PDF مؤقت باسم تاني،
+        وكل حاجة بتتسجل باسم الملف اللي هو شايفه في القايمة."""
+        try:
+            return self.orig_by_path.get(path) or path
+        except Exception:
+            return path
 
     @staticmethod
     def _count_pages(path):
@@ -3180,11 +3199,12 @@ class Runner:
                 S_job["copies"] = _c
             try:            # السعر بيتحسب على نوع الطباعة اللي اتبعت بيه الملف
                 if self._mode_for is not None:
-                    _m = self._mode_for(job["path"], S_job)
+                    _orig = self._orig(job["path"])          # الملف اللي هو شايفه، مش الـ PDF المؤقت
+                    _m = self._mode_for(_orig, S_job)
                     if self.printed_mode is not None:
-                        self.printed_mode[job["path"]] = _m
+                        self.printed_mode[_orig] = _m
                     if self.price_mode is not None:
-                        self.price_mode[job["path"]] = _m
+                        self.price_mode[_orig] = _m
             except Exception:
                 pass
             tile("printing...")
@@ -3201,6 +3221,8 @@ class Runner:
                     return
                 rep("prog", **d)
             kw = {"progress": on_prog} if self.takes_progress else {}
+            if getattr(self, "takes_orig", False):
+                kw["orig_path"] = self._orig(job["path"])   # اختياراته بتتقرا باسم الملف الأصلي
             try:
                 info = self.print_fn(printer, job["path"], S_job, self.dm_store, self.cur, pages=job["pages"],
                                      wait=wait, stop=self.stop, check=S["failover"], **kw)
@@ -4177,6 +4199,11 @@ if tk is not None:
             self.stop, self.running = None, False
             self.doc, self.sizes, self.cur, self.note, self.doc_path = None, [], 1, "", None
             self.photo, self._after = None, None
+            # تكبير المعاينة بعجلة الماوس: ١ = الورقة على قد المكان، والعرض اللي كان ظاهر
+            self._pv_zoom, self._pv_anchor, self._pv_shown = PV_ZOOM_MIN, None, (0, 0, 0.0, 0.0)
+            self._sort_pending = False     # في تغيير نوع مستني الترتيب: الصف مايتحركش تحت إيده
+            # شاشة النوع (سلايد/بوكلت) مستنية سكون: مين ومين قبله (للرجوع لو لغى)
+            self._kind_screen_job, self._kind_screen_for, self._kind_screen_prev = None, None, None
             self.pages, self.num_cache, self.doc_path = {}, {}, None
             # كاش المعاينة: صور جاهزة + مقاسات الملفات + رسم الملف اللي جنبه في الخلفية
             self._pv_photo, self._pv_img, self._pv_meta = collections.OrderedDict(), collections.OrderedDict(), {}
@@ -4240,7 +4267,10 @@ if tk is not None:
             self._smart_off_by_user = False   # هو قفل Smart بإيده؟ (مانشغّلوش لوحده تاني)
             self.done_files = set(x for x in (self.cfg.get("done_files") or []) if isinstance(x, str))
             self.split_one = None             # ملف اتسحب على خانة Pages: وضع مؤقت للطباعة بس
-            self.printed_mode = {}          # نوع الطباعة اللي كل ملف اتبعت بيه فعلاً (لحساب السعر)
+            self.printed_mode = {int(k) if str(k).isdigit() else str(k): v
+                                 for k, v in (self.cfg.get("printed_mode") or {}).items()} \
+                if isinstance(self.cfg.get("printed_mode"), dict) else {}
+                                            # نوع الطباعة اللي كل ملف اتبعت بيه فعلاً (لحساب السعر)
             self._price_win = None
             self.all_printers = []
             self.hidden = set(x for x in (self.cfg.get("hidden") or []) if isinstance(x, str))
@@ -4286,6 +4316,10 @@ if tk is not None:
                 if self.v["handling"].get() == "booklet":
                     self.v["handling"].set("scale")
                     self._show_handling()
+            except Exception:
+                pass
+            try:      # نقول في اللوج خط اسم الملف اللي اتختار — لو العربي لسه نقط، السطر ده يقول السبب
+                self.log.insert("end", "File list font: %s\n" % (getattr(self.lb_files, "_namefont_family", "") or "default"))
             except Exception:
                 pass
             self.after(900, self._sync_copy_rule)
@@ -5011,6 +5045,7 @@ if tk is not None:
                     "sheet_price": self.sheet_price.get(), "price_stamp": bool(self.price_stamp.get()),
                     "booklet_price": self.booklet_price.get(),
                     "price_mode": dict(self.price_mode),
+                    "printed_mode": dict(getattr(self, "printed_mode", {}) or {}),
                     "sash_main": self.cfg.get("sash_main"), "sash_v": self.cfg.get("sash_v"),
                     "slide_cfg": self._slide_cfg,
                     "slide_last": dict(self._slide_last) if getattr(self, "_slide_last", None) else None,
@@ -5757,7 +5792,7 @@ if tk is not None:
             info.grid(row=0, column=0, columnspan=3, sticky="ew", padx=6)
             self.lb_zoom = ttk.Label(info, text="Zoom:")
             self.lb_paper = ttk.Label(info, text="Paper:")
-            self.lb_doc = ttk.Label(pv, text="Document:")
+            self.lb_doc = ttk.Label(pv, text="Document:", wraplength=220, justify="left")
             self.lb_zoom.pack(side="left")
             self.lb_paper.pack(side="right")
             self.lb_doc.grid(row=1, column=0, columnspan=3, sticky="w", padx=6)
@@ -5775,6 +5810,10 @@ if tk is not None:
             self.canvas.bind("<Configure>", lambda e: self.schedule_preview())
             self.canvas.bind("<Up>", lambda e: (self.step(-1), "break")[1])
             self.canvas.bind("<Down>", lambda e: (self.step(1), "break")[1])
+            self.canvas.bind("<MouseWheel>", self._pv_wheel)          # العجلة على المعاينة = تكبير
+            self.canvas.bind("<Button-4>", lambda e: self._pv_wheel(e, 1))
+            self.canvas.bind("<Button-5>", lambda e: self._pv_wheel(e, -1))
+            self.canvas.bind("<Double-Button-1>", lambda e: (self._pv_zoom_reset(), "break")[1])
             self.lb_page = ttk.Label(pv, text="Page 0 of 0")
             self.lb_page.grid(row=4, column=0, columnspan=3, pady=(0, 0))
             self.lb_num = ttk.Label(pv, text="")
@@ -7041,41 +7080,161 @@ if tk is not None:
             except Exception:
                 pass
 
+
+        def _apply_kind_panel(self, new, blang=None):
+            """إعدادات النوع تظهر على اللوحة على طول (من غير أي نافذة)."""
+            try:
+                v = self.v
+                if new == "doc":
+                    v["handling"].set("scale")
+                    v["scale_mode"].set("fit")
+                    v["orient"].set("portrait")
+                    v["flip"].set("long")
+                elif new == "booklet":
+                    v["handling"].set("booklet")
+                    v["booklet_sub"].set("Both sides")
+                    v["bind"].set("Right" if blang == "ar" else "Left")
+                    v["orient"].set("Landscape")
+                else:
+                    cfg = self._slide_cfg or {}
+                    n = str(cfg.get("n", "4") or "4")
+                    ar = str(cfg.get("lang", "ar")) == "ar"
+                    v["handling"].set("multi")
+                    v["multi_n"].set(n)
+                    v["multi_order"].set("Horizontal Reversed" if ar else "Horizontal")
+                    v["multi_border"].set(True)
+                    v["multi_gap"].set("5")
+                    v["flip"].set("long" if n == "2" else "short")
+                    v["orient"].set("portrait" if n == "2" else "landscape")
+            except Exception:
+                pass
+
+        def _cancel_kind_screen(self):
+            """يلغي شاشة النوع اللي مستنية (لو في واحدة)."""
+            job = getattr(self, "_kind_screen_job", None)
+            self._kind_screen_job = None
+            self._kind_screen_for = None
+            self._kind_screen_prev = None
+            if job:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+
+        def _schedule_kind_screen(self, f, kind, prev=None):
+            """بعد سكون KIND_SCREEN_DELAY من آخر دوسة: تفتح شاشة النوع اللي وقف عليه بس.
+            كل دوسة على النوع بتلغي اللي قبلها، فالمار بالسلايد في طريقه للبوكلت مش بيفتح شاشة سلايد."""
+            self._cancel_kind_screen()
+            if kind not in ("slides", "booklet"):
+                return                          # T ملهاش شاشة
+            if kind == "slides":
+                try:
+                    self._slide_asked_key = None    # نسمح للسؤال يشتغل تاني على النوع ده
+                except Exception:
+                    pass
+            self._kind_screen_for, self._kind_screen_prev = f, prev
+            try:
+                self._kind_screen_job = self.after(KIND_SCREEN_DELAY, self._open_kind_screen)
+            except Exception:
+                self._kind_screen_job = None
+
+        def _open_kind_screen(self):
+            """شاشة النوع اللي وقف عليه: مرة واحدة، على نفس الملف، وبعد ما يخلص دوس."""
+            self._kind_screen_job = None
+            f, prev = getattr(self, "_kind_screen_for", None), getattr(self, "_kind_screen_prev", None)
+            self._kind_screen_for = None
+            if not f or f not in self.files or getattr(self, "running", False):
+                return
+            try:                                # في نافذة تانية مفتوحة (سعر، إعدادات)؟ مفيش شاشة فوقها
+                _g = self.grab_current()
+                if _g is not None and _g is not self:
+                    return
+            except Exception:
+                pass
+            try:                                # راح لملف تاني؟ الشاشة مش بتظهر فوق ملف غيره
+                sel = self.lb_files.curselection()
+                if sel and sel[0] < len(self.files) and self.files[sel[0]] != f:
+                    return
+            except Exception:
+                pass
+            kind = self._kind_quick(f)
+            if kind == "booklet":
+                if getattr(self, "_booklet_job_lang", None):
+                    return                      # الدفعة اتسألت خلاص: مفيش سؤال تاني
+                _l0 = (getattr(self, "_booklet_lang", None) or {}).get(f) \
+                    or getattr(self, "_booklet_last", "ar") or "ar"
+                blang = self._booklet_dialog(os.path.basename(f), _l0)
+                if not blang:                   # لغى: الملف يرجع نوعه اللي كان عليه
+                    self._revert_kind(f, prev)
+                    return
+                self._booklet_job_lang = blang
+                self._booklet_last = blang
+                try:
+                    self._booklet_lang[f] = blang
+                except Exception:
+                    pass
+                if self._kind_quick(f) == "booklet":
+                    self._apply_kind_panel("booklet", blang)
+                self.save_now()
+                self.schedule_preview()
+                return
+            if kind == "slides":
+                self._ask_slide_early()         # شاشة السلايد: سؤال واحد للدفعة زي الأول
+
+        def _revert_kind(self, f, prev=None):
+            """لغى شاشة البوكلت: الملف يرجع نوعه اللي كان عليه قبل الدوسة، واللوحة معاه."""
+            try:
+                prev = prev or "doc"
+                self.kind_override[f] = prev
+                self.kind_cache[f] = prev
+                self._learn_kind(f, prev)
+                try:
+                    (getattr(self, "_booklet_lang", None) or {}).pop(f, None)
+                except Exception:
+                    pass
+                self._booklet_job_lang = None       # الدوسة الجاية تسأل تاني
+                self._apply_kind_panel(prev, None)
+                self.save_now()
+                try:
+                    i = self.files.index(f)
+                except ValueError:
+                    i = 0
+                self._refresh_files(i)
+                self._update_total()
+                self.schedule_preview()
+                try:
+                    self.log.insert("end", "%s  ->  %s (booklet cancelled)\n" % (
+                        os.path.basename(f), {"slides": "S (slides)"}.get(prev, "T (document)")))
+                    self.log.yview_moveto(1)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
         def _toggle_kind(self, i):
             """دوسة على مربع النوع: مستند (T) -> سلايد (S) -> بوكلت (B) -> مستند (T)."""
             try:
                 if not (0 <= i < len(self.files)):
                     return
                 f = self.files[i]
-                _pend = getattr(self, "_slide_toggle_job", None)   # نافذة سلايد مستنية؟ تتلغي
-                if _pend:
-                    try:
-                        self.after_cancel(_pend)
-                    except Exception:
-                        pass
-                    self._slide_toggle_job = None
+                self._cancel_kind_screen()     # أي شاشة نوع مستنية بتتلغي مع الدوسة الجديدة
                 cur = self._kind_quick(f) or "doc"
                 new = {"doc": "slides", "slides": "booklet", "booklet": "doc"}.get(cur, "slides")
                 blang = None
-                if new == "booklet":       # البوكلت بإيده: سؤال واحد للدفعة كلها، وآخر اختيار هو الافتراضي
+                if new == "booklet":       # البوكلت بإيده: النوع بيتحط على طول، والشاشة بعد السكون
                     blang = getattr(self, "_booklet_job_lang", None)
-                    if not blang:
-                        try:
-                            _l0 = (getattr(self, "_booklet_lang", None) or {}).get(f) \
-                                or getattr(self, "_booklet_last", "ar") or "ar"
-                        except Exception:
-                            _l0 = "ar"
-                        blang = self._booklet_dialog(os.path.basename(f), _l0)
-                        if not blang:
-                            return             # لغى: الملف يفضل نوعه زي ما هو
-                        self._booklet_last = blang
-                    else:                      # باقي الدفعة: من غير سؤال، بنفس اختيار الدفعة
-                        try:                   # ولو غيّر التجليد في اللوحة، الجديد هو اللي يمشي
+                    if blang:              # باقي الدفعة: من غير سؤال، بنفس اختيار الدفعة
+                        try:               # ولو غيّر التجليد في اللوحة، الجديد هو اللي يمشي
                             _b = str(self.v["bind"].get()).strip().lower()
                             blang = "ar" if _b == "right" else "en"
                         except Exception:
                             pass
-                    self._booklet_job_lang = blang
+                    else:                  # أول ملف في الدفعة: بنفس آخر اختيار، والشاشة تأكده
+                        try:
+                            blang = (getattr(self, "_booklet_lang", None) or {}).get(f) \
+                                or getattr(self, "_booklet_last", "ar") or "ar"
+                        except Exception:
+                            blang = "ar"
                     try:
                         self._booklet_lang[f] = blang     # لكل ملف اختياره، متعبّي من اختيار الدفعة
                     except Exception:
@@ -7090,49 +7249,15 @@ if tk is not None:
                 self.kind_override[f] = new
                 self.kind_cache[f] = new
                 self._learn_kind(f, new)          # يتعلم المقاس من تصحيحه
-                try:                       # إعدادات النوع تظهر على اللوحة على طول
-                    v = self.v
-                    if new == "doc":
-                        v["handling"].set("scale")
-                        v["scale_mode"].set("fit")
-                        v["orient"].set("portrait")
-                        v["flip"].set("long")
-                    elif new == "booklet":
-                        v["handling"].set("booklet")
-                        v["booklet_sub"].set("Both sides")
-                        v["bind"].set("Right" if blang == "ar" else "Left")
-                        v["orient"].set("Landscape")
-                    else:
-                        cfg = self._slide_cfg or {}
-                        n = str(cfg.get("n", "4") or "4")
-                        ar = str(cfg.get("lang", "ar")) == "ar"
-                        v["handling"].set("multi")
-                        v["multi_n"].set(n)
-                        v["multi_order"].set("Horizontal Reversed" if ar else "Horizontal")
-                        v["multi_border"].set(True)
-                        v["multi_gap"].set("5")
-                        v["flip"].set("long" if n == "2" else "short")
-                        v["orient"].set("portrait" if n == "2" else "landscape")
-                except Exception:
-                    pass
+                self._apply_kind_panel(new, blang)   # إعدادات النوع تظهر على اللوحة على طول
                 self.save_now()
-                self._auto_sort_files()        # الملف يروح مكانه: المستندات فوق والسلايدات بعدها
-                try:
-                    idx = self.files.index(f)
-                except ValueError:
-                    idx = i
-                self._refresh_files(idx)       # يفضل مختار على نفس الملف بعد ما اتحرك
+                # مفيش ترتيب دلوقتي: الصف يفضل مكانه بنفس الاختيار والنسخ والعلامة،
+                # والترتيب بيتعمل أول ما يروح لملف تاني (أو عند الطباعة، الترتيب اللي شايفه هو اللي بيتطبع)
+                self._sort_pending = True
+                self._refresh_files(i)
                 self._update_total()
                 self.schedule_preview()
-                if new == "slides":            # حوّل لسلايد بإيده: نافذة ٢/٤ تفتح على طول
-                    try:
-                        self._slide_asked_key = None     # نسمح للسؤال المبكر يشتغل تاني
-                        _job = getattr(self, "_slide_toggle_job", None)
-                        if _job:
-                            self.after_cancel(_job)      # دوسات سريعة ورا بعض: نافذة واحدة
-                        self._slide_toggle_job = self.after(1200, self._ask_slide_early)
-                    except Exception:
-                        pass
+                self._schedule_kind_screen(f, new, cur)   # شاشة النوع بعد ما يخلص دوس
                 try:
                     self.log.insert("end", "%s  ->  %s\n" % (
                         os.path.basename(f),
@@ -7772,7 +7897,7 @@ if tk is not None:
                 self._smart_off_by_user = False    # دفعة جديدة: نشوف تاني لو محتاجة Smart
                 if was_empty:                      # دفعة جديدة: سؤال البوكلت يتسأل تاني
                     self._booklet_job_lang = None
-                self._auto_sort_files(by_name=True)
+                self._auto_sort_files(by_name=True, force=True)
                 self._refresh_files()
                 self._classify_async()
                 self._count_pages_async(new)
@@ -7859,6 +7984,7 @@ if tk is not None:
                 except Exception:
                     pass
                 sel = [i for i in (snap.get("sel") or []) if 0 <= i < len(self.files)]
+                self._sort_pending = False     # تراجع: الترتيب اللي رجّعه هو اللي يمشي
                 self._refresh_files(sel[0] if sel else None)
                 if sel:
                     try:
@@ -7916,6 +8042,7 @@ if tk is not None:
         def clear(self):
             self._snapshot("clear")
             self.files = []
+            self._sort_pending = False
             self.done_files.clear()
             self._slide_asked_key = None
             self._clear_split_one()
@@ -7967,6 +8094,12 @@ if tk is not None:
         def _row_text(self, f):
             """الصف: الاسم على الشمال، وعدد الصفحات في عمود واحد على اليمين."""
             name, tail = self._row_parts(f)
+            try:                        # النسخ بتاعة الملف تبان هنا كمان (x3)
+                _cp = int(self.file_copies.get(f, 1) or 1)
+            except Exception:
+                _cp = 1
+            if _cp > 1:
+                tail = (tail + "   x%d" % _cp) if tail else ("x%d" % _cp)
             fnt = self._list_font()
             if not fnt:
                 return name + "   " + tail
@@ -8129,11 +8262,35 @@ if tk is not None:
             except Exception:
                 return 0
 
-        def _auto_sort_files(self, by_name=False):
+        def _sort_after_change(self, f):
+            """الترتيب اللي اتأجل وقت تغيير النوع: بيتعمل أول ما يروح لملف تاني،
+            والملف اللي رايح له يفضل مختار وظاهر في القايمة."""
+            try:
+                if not self._auto_sort_files(force=True):
+                    return False
+            except Exception:
+                return False
+            try:
+                idx = self.files.index(f)
+            except ValueError:
+                idx = 0
+            self._refresh_files(idx)       # يرسم من جديد ويفضل مختار على نفس الملف
+            try:
+                self.lb_files.see(idx)     # والملف اللي رايح له يفضل باين في القايمة
+            except Exception:
+                pass
+            self._sync_enh()
+            return True
+
+        def _auto_sort_files(self, by_name=False, force=False):
             """يرتّب القايمة. لو الدفعة كلها نوع واحد (كلها مستندات أو كلها سلايدات) والطلب جاي من الإضافة،
             الترتيب بالاسم والأرقام. لو فيهم النوعين مع بعض: المستندات فوق والسلايدات بعدها،
-            والترتيب جوه كل مجموعة زي ما هو. بيرجع True لو الترتيب اتغيّر."""
+            والترتيب جوه كل مجموعة زي ما هو. بيرجع True لو الترتيب اتغيّر.
+            لو في تغيير نوع مستني (force=False) مابيرتبش: الصف مايتحركش تحت إيده."""
             try:
+                if getattr(self, "_sort_pending", False) and not force:
+                    return False               # مستني لما يروح لملف تاني
+                self._sort_pending = False     # أي ترتيب بيخلص اللي كان مستني
                 if len(self.files) < 2:
                     return False
                 if by_name:
@@ -8169,9 +8326,10 @@ if tk is not None:
                     return
                 f = self.files.pop(src)
                 self.files.insert(dst, f)
+                self._sort_pending = False     # سحب بإيده: الترتيب اللي عمله هو اللي يمشي
+                self._cancel_kind_screen()     # ومش واقف على الملف ده خلاص
                 if getattr(self, "_ft", False):
-                    self.lb_files.set_rows([self._row_parts(fx) for fx in self.files])
-                    self._sync_copies()
+                    self._apply_list()
                     self.lb_files.selection_set(dst)
                 else:
                     self._refresh_files()
@@ -8282,21 +8440,54 @@ if tk is not None:
                 except Exception:
                     pass
 
+        def _apply_list(self):
+            """يرسم القايمة كلها من الحالة الحقيقية مرة واحدة: الاسم والنوع والعلامة والنسخ،
+            وكل صف معاه مسار ملفه — فالحالة بتبع الملف حتى لو الترتيب اتغيّر."""
+            try:
+                if not getattr(self, "_ft", False):
+                    return False
+                self.lb_files.set_state(
+                    [self._row_parts(f) for f in self.files],
+                    kinds=[self._kind_quick(f) for f in self.files],
+                    done=[f in getattr(self, "done_files", ()) for f in self.files],
+                    copies=[self.file_copies.get(f, 1) for f in self.files],
+                    keys=list(self.files))
+                return True
+            except Exception:
+                try:                     # لو حصل أي حاجة غريبة: الطريقة القديمة، عشان القايمة ما تفضلش فاضية
+                    self.lb_files.set_rows([self._row_parts(f) for f in self.files])
+                    self._sync_kinds()
+                    self._sync_done()
+                    self.lb_files.set_copies([self.file_copies.get(f, 1) for f in self.files])
+                    return True
+                except Exception:
+                    return False
+
         def _sync_copies(self):
             """يخلي خانة النسخ جنب كل ملف مطابقة للمحفوظ (الافتراضي ١)."""
             try:
-                if getattr(self, "_ft", False):
-                    self.lb_files.set_copies([self.file_copies.get(f, 1) for f in self.files])
+                self._apply_list()
+            except Exception:
+                pass
+            try:
                 self._sync_copy_rule()
             except Exception:
                 pass
 
-        def _on_copy_change(self, i, v):
+        def _on_copy_change(self, i, v, save=True):
+            """عدد النسخ بيتحفظ على مسار الملف نفسه. i = مسار الملف، أو رقم الصف لو مفيش مسار."""
             try:
-                if 0 <= i < len(self.files):
-                    self.file_copies[self.files[i]] = max(1, min(999, int(v)))
+                if isinstance(i, str):
+                    f = i
+                elif 0 <= int(i) < len(self.files):
+                    f = self.files[int(i)]
+                else:
+                    return
+                self.file_copies[f] = max(1, min(999, int(v)))
+                if save:
                     self.save_now()
-                    self._sync_copy_rule()
+                self._sync_copy_rule()
+                self._apply_list()      # الرقم بيترسم من مسار الملف، مش من رقم الصف اللي اتفتح
             except Exception:
                 pass
 
@@ -8318,10 +8509,7 @@ if tk is not None:
         def _refresh_files(self, sel=None):
             """يرسم القايمة من جديد. sel = رقم الملف اللي يفضل مختار (بدل ما يرجع لأول واحد)."""
             if getattr(self, "_ft", False):
-                self.lb_files.set_rows([self._row_parts(f) for f in self.files])
-                self._sync_kinds()
-                self._sync_done()
-                self._sync_copies()
+                self._apply_list()
                 self._update_total()
                 if self.files:
                     i = 0 if sel is None else max(0, min(int(sel), len(self.files) - 1))
@@ -8354,7 +8542,14 @@ if tk is not None:
         def _on_file_select(self, ev):
             sel = self.lb_files.curselection()
             if sel and sel[0] < len(self.files):
-                self.load_doc(self.files[sel[0]])
+                f = self.files[sel[0]]
+                # راح لملف تاني قبل ما الشاشة تفتح؟ تتلغي، مش تفتح فوق ملف غيره
+                if getattr(self, "_kind_screen_for", None) not in (None, f):
+                    self._cancel_kind_screen()
+                # راح لملف تاني؟ الترتيب اللي اتأجل وقت تغيير النوع بيتعمل دلوقتي
+                if getattr(self, "_sort_pending", False) and self._sort_after_change(f):
+                    return
+                self.load_doc(f)
             self._sync_enh()
 
         def selected_file(self):
@@ -8772,6 +8967,118 @@ if tk is not None:
                 ch = self.canvas.winfo_reqheight()
             return max(120, int(cw)), max(160, int(ch))
 
+        def _pv_render_box(self, cw, ch):
+            """مقاس رسم الورقة بعد التكبير (بس بحد أقصى عشان الرام ما تتقلش)."""
+            try:
+                z = max(PV_ZOOM_MIN, float(self._pv_zoom))
+            except Exception:
+                z = PV_ZOOM_MIN
+            rw, rh = int(round(cw * z)), int(round(ch * z))
+            lim = 2400
+            big = max(rw, rh)
+            if big > lim:                        # الصفحة الكبيرة قوي بتترسم بحجم أقل شوية
+                k = float(lim) / float(big)
+                rw, rh = int(round(rw * k)), int(round(rh * k))
+            return max(120, rw), max(160, rh)
+
+        def _pv_view_frac(self):
+            """اللي ظاهر دلوقتي في الورقة كنسبة من أولها (عشان يفضل هو هو بعد أي رسم)."""
+            try:
+                fx, fy = float(self.canvas.xview()[0]), float(self.canvas.yview()[0])
+            except Exception:
+                fx, fy = 0.0, 0.0
+            return min(1.0, max(0.0, fx)), min(1.0, max(0.0, fy))
+
+        def _pv_draw(self, cw, ch, res):
+            """يعرض الورقة في الكانفس، ولو في تكبير يحط النقطة اللي تحت المؤشر مكانها."""
+            cv = self.canvas
+            cv.delete("all")
+            img = res["img"]
+            try:
+                W, H = int(img.width()), int(img.height())
+            except Exception:
+                W, H = 0, 0
+            if W <= 0 or H <= 0:
+                W, H = max(1, int(cw)), max(1, int(ch))
+            cx, cy = max(0, (cw - W) // 2), max(0, (ch - H) // 2)   # زي الأول: الورقة في النص
+            cv.create_image(cx, cy, anchor="nw", image=img)
+            cv.configure(scrollregion=(0, 0, max(W, cw), max(H, ch)))
+            anc = self._pv_anchor
+            self._pv_anchor = None
+            if anc is not None:
+                ax, ay, u, v = anc
+                ox, oy = u * W - ax, v * H - ay
+            else:
+                fx, fy = self._pv_view_frac()
+                ox, oy = fx * W, fy * H
+            ox = min(max(0.0, ox), max(0.0, float(W - cw)))
+            oy = min(max(0.0, oy), max(0.0, float(H - ch)))
+            try:
+                cv.xview_moveto(0.0 if W <= cw else ox / float(W))
+                cv.yview_moveto(0.0 if H <= ch else oy / float(H))
+            except Exception:
+                pass
+            self._pv_shown = (W, H, ox, oy)
+            if self.note:
+                cv.create_text(ox + cw // 2, oy + ch // 2, text=self.note, fill=self.pal["FG"],
+                               width=cw - 40, justify="center")
+
+        def _pv_wheel(self, e, sign=None):
+            """عجلة الماوس وهي على المعاينة: لفوق يكبّر، وتحت يصغّر، حوالين النقطة اللي تحت المؤشر."""
+            try:
+                if int(getattr(e, "state", 0) or 0) & 0x0004:      # كترل + عجلة = مقاس الخط زي ما هو
+                    return None
+            except Exception:
+                pass
+            if sign is None:
+                try:
+                    d = int(getattr(e, "delta", 0) or 0)
+                except Exception:
+                    d = 0
+                if not d:
+                    return "break"
+                sign = 1 if d > 0 else -1
+            try:
+                ax, ay = int(e.x), int(e.y)
+            except Exception:
+                ax, ay = 0, 0
+            self._pv_zoom_step(ax, ay, PV_ZOOM_STEP if sign > 0 else (1.0 / PV_ZOOM_STEP))
+            return "break"
+
+        def _pv_zoom_step(self, ax, ay, f):
+            """خطوة تكبير واحدة والنقطة اللي تحت المؤشر تفضل في مكانها على الشاشة."""
+            try:
+                z0 = float(self._pv_zoom)
+            except Exception:
+                z0 = PV_ZOOM_MIN
+            z1 = min(PV_ZOOM_MAX, max(PV_ZOOM_MIN, z0 * f))
+            if abs(z1 - z0) < 1e-6:
+                return                            # وصلنا الآخر: مفيش رسم تاني
+            if self._pv_anchor is not None:       # لسه مفيش رسم جديد: كمل على نفس النقطة
+                u, v = self._pv_anchor[2], self._pv_anchor[3]
+            else:
+                W, H, ox, oy = self._pv_shown
+                if W <= 0 or H <= 0:
+                    u = v = 0.5
+                else:
+                    u = min(1.0, max(0.0, (ox + ax) / float(W)))
+                    v = min(1.0, max(0.0, (oy + ay) / float(H)))
+            self._pv_zoom = z1
+            self._pv_anchor = (ax, ay, u, v)
+            self.schedule_preview(40)             # يجمع كذا ضغطة في رسمة واحدة
+
+        def _pv_zoom_reset(self):
+            """دبل كليك على المعاينة: رجّعها على قد المكان زي الأول."""
+            try:
+                z0 = float(self._pv_zoom)
+            except Exception:
+                z0 = PV_ZOOM_MIN
+            if z0 <= PV_ZOOM_MIN + 1e-6:
+                return
+            self._pv_zoom = PV_ZOOM_MIN
+            self._pv_anchor = None
+            self.schedule_preview(0)
+
         def _pv_file_enh(self, S, path=None):
             """التحسين والتحديد اليدوي بتاع الملف المفتوح بس - زي الطباعة بالظبط."""
             path = self.doc_path if path is None else path
@@ -8830,13 +9137,13 @@ if tk is not None:
                 self._pv_keep(self._pv_photo, key, out)
             return out
 
-        def _pv_build(self, S, cw, ch, key):
+        def _pv_build(self, S, cw, ch, key, store=True):
             """يرسم الورقة الحالية ويخزنها (بعد كده بتتعرض من الكاش على طول)."""
             res = preview_render(self.doc, self.sizes, self.cur, S, cw, ch,
                                  numbered=self._needs_numbers(S))
             out = dict(res)
             out["img"] = ImageTk.PhotoImage(res["img"])
-            if not res.get("err"):
+            if store and not res.get("err"):      # صور التكبير مش بتتخزن (الرام)
                 with self._pv_lock:
                     self._pv_keep(self._pv_photo, key, out)
             return out
@@ -8937,7 +9244,12 @@ if tk is not None:
                     self.doc.close()
                 except Exception:
                     pass
+            self._pv_zoom, self._pv_anchor = PV_ZOOM_MIN, None      # ملف جديد يبدأ على قد المكان
             self.doc, self.sizes, self.cur, self.note, self.doc_path = None, [], 1, "", path
+            try:      # اسم الملف كامل في لابل المعاينة: تيك تي كي بيعرض العربي صح مهما كان الخط
+                self.lb_doc.config(text=(os.path.basename(path) if path else "Document:"))
+            except Exception:
+                pass
             self._pv_gen += 1                    # أي رسم قديم في الخلفية مالوش لازمة
             src = self._pv_src(path)
             self._pv_src_used = src
@@ -9009,27 +9321,32 @@ if tk is not None:
             n = len(self.sizes)
             self.lb_page.config(text="Page %d of %d" % (min(self.cur, n) if n else 0, n))
             cw, ch = self._pv_box()
-            key = pv_key(self.doc_path, self._pv_stamp, min(self.cur, n) if n else 0, cw, ch, S)
+            rw, rh = self._pv_render_box(cw, ch)
+            fit_only = float(getattr(self, "_pv_zoom", PV_ZOOM_MIN) or PV_ZOOM_MIN) <= PV_ZOOM_MIN + 1e-6
+            key = pv_key(self.doc_path, self._pv_stamp, min(self.cur, n) if n else 0, rw, rh, S)
             res = None
             if self.doc is not None:
                 res = self._pv_take(key)
                 if res is None:
-                    res = self._pv_build(S, cw, ch, key)
+                    res = self._pv_build(S, rw, rh, key, store=fit_only)
             if res is None:
-                res = preview_render(None, self.sizes, self.cur, S, cw, ch)
+                res = preview_render(None, self.sizes, self.cur, S, rw, rh)
                 res = dict(res)
                 res["img"] = ImageTk.PhotoImage(res["img"])
             self.photo = res["img"]
-            self.canvas.delete("all")
-            self.canvas.create_image(cw // 2, ch // 2, image=self.photo)
-            if self.note:
-                self.canvas.create_text(cw // 2, ch // 2, text=self.note, fill=self.pal["FG"], width=cw - 40, justify="center")
+            self._pv_draw(cw, ch, res)
             self.lb_zoom.config(text="Zoom:   " + res["zoom"])
+            try:                     # اللابل يلف بدل ما يوسّع اللوحة لو الاسم طويل
+                self.lb_doc.config(wraplength=max(160, cw + 40))
+            except Exception:
+                pass
+            _nm = os.path.basename(getattr(self, "doc_path", "") or "")
             if n and res["size"]:
                 w, h = res["size"]
-                self.lb_doc.config(text="Document:   %.1f x %.1f cm" % (w / 72 * 2.54, h / 72 * 2.54))
+                _sz = "%.1f x %.1f cm" % (w / 72 * 2.54, h / 72 * 2.54)
+                self.lb_doc.config(text=(_nm + "      " + _sz) if _nm else ("Document:   " + _sz))
             else:
-                self.lb_doc.config(text="Document:")
+                self.lb_doc.config(text=_nm or "Document:")
             self.lb_paper.config(text="Paper:   %.1f x %.1f cm" % (res["Wmm"] / 10, res["Hmm"] / 10))
             msg = ""
             if S.get("number") and self.doc and getattr(self.doc, "is_pdf", False):
@@ -9050,6 +9367,7 @@ if tk is not None:
             if not self.files:
                 messagebox.showwarning("Print", "Add files first")
                 return
+            self._cancel_kind_screen()    # رايح يطبع: مفيش شاشة نوع تفتح فوق الشغل
             self.save_now()
             S = self.settings()
             files = list(self.files)
@@ -9686,7 +10004,7 @@ if tk is not None:
         def _run(self, S, files, printers, cur, stop):
             com = False
             try:
-                items, enh_print = [], set()
+                items, enh_print, orig_of = [], set(), {}
                 for f in files:
                     if stop.is_set():
                         break
@@ -9707,10 +10025,12 @@ if tk is not None:
                                 self.q.put("FAIL convert %s: %s" % (name, e))
                                 continue
                         items.append((pdf, name))
+                        orig_of[pdf] = f
                         if f in self.enh_files:
                             enh_print.add(pdf)
                     else:
                         items.append((f, name))
+                        orig_of[f] = f
                         if f in self.enh_files:
                             enh_print.add(f)
                 if items and not stop.is_set():
@@ -9723,7 +10043,7 @@ if tk is not None:
                         Runner(S, items, printers, cur, stop, self.q.put, self.dm_store,
                                copies_by_path=self._copies_for(items, files),
                                mode_for=self._mode_for, printed_mode=self.printed_mode,
-                               price_mode=self.price_mode).run()
+                               price_mode=self.price_mode, orig_by_path=orig_of).run()
                     finally:
                         for lk in reversed(locks):
                             lk.release()
@@ -10240,7 +10560,8 @@ if tk is not None:
                 msgs = []
                 try:
                     own = Runner(S, items, printers, cur, threading.Event(), msgs.append, self.dm_store,
-                                 copies_by_path=self._copies_for(items, files)).build()
+                                 copies_by_path=self._copies_for(items, files),
+                                 orig_by_path=orig).build()
                 except Exception as e:
                     messagebox.showerror("Plan", str(e))
                     return
@@ -10486,6 +10807,7 @@ class FileTable(tk.Frame):
         self._on_move = None      # (من, إلى) لما ملف يتسحب
         self._on_copy_change = None
         self._copies = []
+        self._keys = []           # مسار الملف لكل صف: الحالة تتبع الملف مش رقم الصف
         self._copy_hits = {}
         self._kinds = []
         self._kind_hits = {}
@@ -10500,7 +10822,8 @@ class FileTable(tk.Frame):
         self._drag_to = None
         self._drag_y = 0
         self._font = tkfont.nametofont("TkDefaultFont")
-        self.ROW = max(20, int(self._font.metrics("linespace")) + 8)
+        self._namefont = self._pick_name_font(self._font)      # خط اسم الملف: عائلة فيها حروف عربي
+        self.ROW = max(20, int(self._row_linespace()) + 8)
         self.cv = tk.Canvas(self, highlightthickness=1, bd=0, bg=self._bg, width=120,
                             height=max(3, height) * self.ROW,
                             highlightbackground=self._border, highlightcolor=self._border)
@@ -10577,8 +10900,48 @@ class FileTable(tk.Frame):
 
     configure = config
 
+    def _pad_state(self):
+        """طول قوايم الصف (نسخ / نوع / علامة / مفتاح) = عدد الصفوف بالظبط،
+        عشان رقم ملف ما يترسمش على صف ملف تاني لما القايمة تتغيّر."""
+        n = len(self._rows)
+        for attr, empty in (("_copies", 1), ("_kinds", ""), ("_done", False), ("_keys", None)):
+            try:
+                lst = list(getattr(self, attr, None) or [])
+            except Exception:
+                lst = []
+            if len(lst) > n:
+                del lst[n:]
+            while len(lst) < n:
+                lst.append(empty)
+            setattr(self, attr, lst)
+
+    @staticmethod
+    def _as_copies(v):
+        try:
+            return max(1, min(999, int(v)))
+        except Exception:
+            return 1
+
     def set_rows(self, rows):
         self._rows = [(str(a), str(b)) for a, b in rows]
+        self._sel = set(i for i in self._sel if i < len(self._rows))
+        self._pad_state()
+        self._clamp()
+        self._draw()
+
+    def set_state(self, rows, kinds=None, done=None, copies=None, keys=None):
+        """القايمة كلها مرة واحدة: الاسم والنوع والعلامة والنسخ والمفتاح.
+        كل حاجة بتتبدّل مع بعض، فمستحيل صف يترسم ببيانات صف تاني."""
+        self._rows = [(str(a), str(b)) for a, b in rows]
+        if kinds is not None:
+            self._kinds = [str(v or "") for v in kinds]
+        if done is not None:
+            self._done = [bool(v) for v in done]
+        if copies is not None:
+            self._copies = [self._as_copies(v) for v in copies]
+        if keys is not None:
+            self._keys = [None if v is None else str(v) for v in keys]
+        self._pad_state()
         self._sel = set(i for i in self._sel if i < len(self._rows))
         self._clamp()
         self._draw()
@@ -10595,13 +10958,8 @@ class FileTable(tk.Frame):
 
     def set_copies(self, values):
         """عدد النسخ لكل صف، بيترسم جنب عدد الصفحات."""
-        out = []
-        for v in values:
-            try:
-                out.append(max(1, min(999, int(v))))
-            except Exception:
-                out.append(1)
-        self._copies = out
+        self._copies = [self._as_copies(v) for v in values]
+        self._pad_state()
         self._draw()
 
     def copies(self):
@@ -10609,12 +10967,20 @@ class FileTable(tk.Frame):
 
     def _edit_copy(self, i, box):
         x1, x2, y0, y1 = box
+        # المفتاح (مسار الملف) بيتاخد دلوقتي، وقت الفتح: لو القايمة اترتّبت تاني
+        # والرقم لسه بيتكتب، الرقم بيروح للملف نفسه مش للي بقى في نفس الصف.
+        key = None
+        try:
+            key = self._keys[i] if 0 <= i < len(self._keys) else None
+        except Exception:
+            key = None
         try:
             e = tk.Entry(self.cv, justify="center", relief="solid", bd=1,
                          font=self._font, bg="#ffffff", fg="#1b3f77")
         except Exception:
             return
-        e.insert(0, str(self._copies[i] if i < len(self._copies) else 1))
+        orig = self._copies[i] if i < len(self._copies) else 1
+        e.insert(0, str(orig))
         try:
             e.select_range(0, "end")
         except Exception:
@@ -10625,6 +10991,30 @@ class FileTable(tk.Frame):
         except Exception:
             pass
         done = {"v": False}
+
+        def tell(v, save):
+            if self._on_copy_change:
+                try:
+                    self._on_copy_change(key if key is not None else i, v, save)
+                except TypeError:
+                    try:
+                        self._on_copy_change(key if key is not None else i, v)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+
+        def live(ev=None):
+            # كل رقم بيتكتب على الملف على طول: لو النافذة اتقفلت بأي طريقة (Enter،
+            # خروج بالماوس، تغيير النوع) الرقم مش بيضيع وبيتبع الملف.
+            try:
+                v = int(str(e.get()).strip() or 1)
+            except Exception:
+                return
+            v = max(1, min(999, v))
+            if i < len(self._copies):
+                self._copies[i] = v
+            tell(v, False)
 
         def commit(ev=None):
             if done["v"]:
@@ -10642,16 +11032,30 @@ class FileTable(tk.Frame):
             except Exception:
                 pass
             self._draw()
-            if self._on_copy_change:
-                try:
-                    self._on_copy_change(i, v)
-                except Exception:
-                    pass
+            tell(v, True)
+
+        def cancel(ev=None):
+            # Escape: الرقم يرجع زي ما كان (الكتابة على الملف بتحصل مع كل حرف)
+            if done["v"]:
+                return
+            done["v"] = True
+            try:
+                if i < len(self._copies):
+                    self._copies[i] = orig
+            except Exception:
+                pass
+            try:
+                e.destroy()
+            except Exception:
+                pass
+            self._draw()
+            tell(orig, True)
 
         e.bind("<Return>", commit)
         e.bind("<KP_Enter>", commit)
         e.bind("<FocusOut>", commit)
-        e.bind("<Escape>", lambda ev: (done.__setitem__("v", True), e.destroy(), self._draw()))
+        e.bind("<KeyRelease>", live)
+        e.bind("<Escape>", cancel)
 
     def set_row(self, i, name, tail):
         if 0 <= i < len(self._rows):
@@ -10735,10 +11139,62 @@ class FileTable(tk.Frame):
         mx = max(0, len(self._rows) - max(1, self._vis))
         self._first = max(0, min(self._first, mx))
 
+    def _pick_name_font(self, base):
+        """خط اسم الملف: أول عائلة موجودة من (Segoe UI / Tahoma / Arial) — كلها فيها حروف عربي —
+        بنفس مقاس خط القايمة، عشان الاسم يترسم بحروف عربي مضمونة مش بخط النظام اللي ممكن يفوّتها."""
+        try:
+            sz = int(base.cget("size"))
+        except Exception:
+            sz = 9
+        try:
+            fams = set(tkfont.families(self))
+        except Exception:
+            fams = set()
+        for fam in ("Segoe UI", "Tahoma", "Arial"):
+            if fam in fams:
+                try:
+                    f = tkfont.Font(root=self, family=fam, size=sz)
+                    self._namefont_family = fam
+                    return f
+                except Exception:
+                    continue
+        self._namefont_family = ""
+        return base
+
+    def _row_linespace(self):
+        """أطول سطر بين خط القايمة وخط الاسم، عشان النص ما يتقصّش من فوق ولا تحت."""
+        try:
+            return max(self._font.metrics("linespace"),
+                       getattr(self, "_namefont", self._font).metrics("linespace"))
+        except Exception:
+            return self._font.metrics("linespace")
+
+    def _fit_name(self, name, room, font):
+        """الاسم بالمساحة المتاحة بس، وينتهي بـ… بدل ما يترسم تحت عدد الصفحات وخانة النسخ."""
+        try:
+            if room <= 0:
+                return ""
+            if font.measure(name) <= room:
+                return name
+            ell = "\u2026"
+            ew = font.measure(ell)
+            lo, hi = 0, len(name)
+            while lo < hi:                     # أطول جزء بيدخل في المساحة
+                mid = (lo + hi + 1) // 2
+                if font.measure(name[:mid]) + ew <= room:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if lo <= 0:
+                return ell
+            return name[:lo].rstrip() + ell
+        except Exception:
+            return name
+
     def _draw(self):
         cv = self.cv
         try:
-            self.ROW = max(20, int(self._font.metrics("linespace")) + 8)
+            self.ROW = max(20, int(self._row_linespace()) + 8)
             cv.delete("all")
             self._copy_hits = {}
             self._kind_hits = {}
@@ -10787,22 +11243,30 @@ class FileTable(tk.Frame):
                                    font=getattr(self, "_bfont", self._font), fill="#ffffff")
                     self._done_hits[i] = (dx1, dx2, y0, y1)
                     name_x = dx2 + 6
-                cv.create_text(name_x, mid, text=name, anchor="w", font=self._font, fill=fg)
-                if tail:
-                    cv.create_text(w - self.PAD, mid, text=tail, anchor="e", font=self._font, fill=fg)
+                nf = getattr(self, "_namefont", self._font)     # خط فيه عربي: الاسم والعدّاد
+                try:
+                    tw = nf.measure(tail) if tail else 0
+                except Exception:
+                    tw = 60
+                right = w - self.PAD - (tw + 12 if tail else 0)  # الاسم ما يعديش عدد الصفحات
+                box = None
                 if i < len(self._copies):
-                    try:
-                        tw = self._font.measure(tail) if tail else 0
-                    except Exception:
-                        tw = 60
                     x2 = w - self.PAD - tw - 16
                     x1 = x2 - self.COPW
                     if x1 > 140:
-                        cv.create_rectangle(x1, mid - 10, x2, mid + 10,
-                                            fill="#ffffff", outline="#9db8dd")
-                        cv.create_text((x1 + x2) / 2.0, mid, text=str(self._copies[i]),
-                                       font=self._font, fill="#1b3f77")
-                        self._copy_hits[i] = (x1, x2, y0, y1)
+                        box = (x1, x2)
+                        right = min(right, x1 - 10)              # ولا خانة النسخ
+                cv.create_text(name_x, mid, text=self._fit_name(name, right - name_x, nf),
+                               anchor="w", font=nf, fill=fg)
+                if tail:
+                    cv.create_text(w - self.PAD, mid, text=tail, anchor="e", font=nf, fill=fg)
+                if box:
+                    x1, x2 = box
+                    cv.create_rectangle(x1, mid - 10, x2, mid + 10,
+                                        fill="#ffffff", outline="#9db8dd")
+                    cv.create_text((x1 + x2) / 2.0, mid, text=str(self._copies[i]),
+                                   font=self._font, fill="#1b3f77")
+                    self._copy_hits[i] = (x1, x2, y0, y1)
                 cv.create_line(0, y1, w, y1, fill=self._border)
             if self._drag_to is not None and 0 <= self._drag_to < n and self._drag_i is not None:
                 k = self._drag_to - self._first
@@ -10904,6 +11368,7 @@ class FileTable(tk.Frame):
         box = self._copy_hits.get(i)
         if box and box[0] <= e.x <= box[1]:
             self._edit_copy(i, box)
+            self._drag_i = None          # دوسة على خانة النسخ مش سحب للملف
             return "break"
         if 0 <= i < len(self._rows):
             self._sel = {i}
