@@ -115,6 +115,22 @@ try:
 except Exception:
     HAS_DND = False
 
+# ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
+VERSION = "178"
+
+
+def app_version():
+    """رقم النسخة اللي هو شغالها: من اسم الملف لو اسمه فيه رقم نسخة، وإلا الثابت اللي فوق."""
+    try:                       # batch_print_v178.py -> 178 (لو غيّر اسم الملف، الثابت هو اللي يمشي)
+        m = re.search(r"[_-]v(\d{1,4})\.py$", os.path.basename(os.path.abspath(__file__)), re.I)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return VERSION
+# ==================
+
+
 MM = 25.4
 OFFICE = {".doc": "word", ".docx": "word", ".rtf": "word", ".xls": "excel", ".xlsx": "excel",
           ".xlsm": "excel", ".ppt": "ppt", ".pptx": "ppt", ".pps": "ppt", ".ppsx": "ppt"}
@@ -4204,7 +4220,7 @@ if tk is not None:
     class App(BaseTk):
         def __init__(self):
             super().__init__()
-            self.title("Print   -   v153")
+            self.title("Batch Printer v" + app_version())   # النسخة الحقيقية اللي هو شغالها
             self._set_app_icon()
             self.cfg = load_settings()
             self.hidden_themes = set(t for t in (self.cfg.get("hidden_themes") or []) if t in THEMES)
@@ -4222,8 +4238,7 @@ if tk is not None:
             self._pv_zoom, self._pv_anchor, self._pv_shown = PV_ZOOM_MIN, None, (0, 0, 0.0, 0.0)
             self._pv_drag = None           # سحب الورقة بالإيد جوه المعاينة (وقت التكبير)
             self._sort_pending = False     # في تغيير نوع مستني الترتيب: الصف مايتحركش تحت إيده
-            # لافته النوع الصغيرة (T/S/B) اللي بتفتح جنب الحرف: نافذتها وهي مفتوحة
-            self._kind_menu_win = None
+            # لافته النوع (T/S/B) بقت مرسومة جوّه القايمة نفسها مش نافذة: حالتها في FileTable
             self.pages, self.num_cache, self.doc_path = {}, {}, None
             # كاش المعاينة: صور جاهزة + مقاسات الملفات + رسم الملف اللي جنبه في الخلفية
             self._pv_photo, self._pv_img, self._pv_meta = collections.OrderedDict(), collections.OrderedDict(), {}
@@ -6011,6 +6026,7 @@ if tk is not None:
                 self.lb_files._on_move = self._move_file
                 self.lb_files._on_copy_change = self._on_copy_change
                 self.lb_files._on_kind = self._kind_menu
+                self.lb_files._on_kind_pick = self._set_kind      # اختيار T / S / B من اللافته
             except Exception:
                 pass
             try:
@@ -7135,86 +7151,36 @@ if tk is not None:
             except Exception:
                 pass
 
-        def _kind_menu(self, i, x_root, y_mid):
-            """دوسة على حرف النوع: لافته صغيرة جنبه فيها T و S و B، والدوسة على واحدة تحدد النوع."""
-            self._kind_menu_close()
+        def _kind_menu(self, i):
+            """دوسة على حرف النوع: لافته صغيرة جوّه القايمة نفسها فيها T و S و B."""
             try:
                 if getattr(self, "running", False) or not (0 <= i < len(self.files)):
                     return
                 f = self.files[i]
-                cur = self._kind_quick(f) or "doc"
-                cell, gap, pad = KIND_MENU_CELL, 5, 3
-                bw, bh = pad * 2 + cell * 3 + gap * 2, pad * 2 + cell
-                x, y = int(x_root), int(y_mid) - bh // 2
-                try:                                   # ما تطلعش بره الشاشة
-                    x = max(2, min(x, self.winfo_screenwidth() - bw - 4))
-                    y = max(2, min(y, self.winfo_screenheight() - bh - 4))
-                except Exception:
-                    pass
-                win = tk.Toplevel(self)
-                self._kind_menu_win = win
-                win.wm_overrideredirect(True)          # زي باقي النوافذ الصغيرة في البرنامج
-                try:
-                    win.transient(self)
-                    win.wm_attributes("-topmost", True)
-                except Exception:
-                    pass
-                win.geometry("%dx%d+%d+%d" % (bw, bh, x, y))
-                cv = tk.Canvas(win, width=bw, height=bh, highlightthickness=0, bd=0, bg="#ffffff")
-                cv.pack()
-                cv.create_rectangle(0, 0, bw - 1, bh - 1, outline="#a0a0a0")   # نفس إطار القايمة
-                for k, kind in enumerate(KIND_ORDER):
-                    x0 = pad + k * (cell + gap)
-                    col = KIND_COLORS.get(kind, "#9aa3ad")
-                    cv.create_rectangle(x0, pad, x0 + cell, pad + cell, fill=col, outline=col)
-                    if kind == cur:                    # النوع الحالي معلّم بحلقة غامقة
-                        cv.create_rectangle(x0 - 2, pad - 2, x0 + cell + 2, pad + cell + 2,
-                                            outline="#1a1a1a", width=2)
-                    cv.create_text(x0 + cell / 2.0, pad + cell / 2.0, text=KIND_LETTERS.get(kind, "?"),
-                                   font=self.f_bold, fill="#ffffff")
+                self._log_line("Kind letter clicked: %s   (row %d)" % (os.path.basename(f), i + 1))
+                if not getattr(self, "_ft", False):
+                    self._log_line("Kind popup: the file list is the plain fallback, no letters to click")
+                    return
+                ok = self.lb_files.open_kind_menu(i)
+                self._log_line("Kind popup %s:  T / S / B,  current %s" % (
+                    "open" if ok else "could not open (the row is not on screen)",
+                    {"doc": "T", "slides": "S", "booklet": "B"}.get(self._kind_quick(f) or "doc", "T")))
+            except Exception as e:
+                self._log_line("Kind popup failed: %s: %s" % (type(e).__name__, e))
 
-                def _pick(e, _i=i, _cur=cur):
-                    k = (int(e.x) - pad) // (cell + gap)
-                    x0 = pad + k * (cell + gap)
-                    if 0 <= k < 3 and x0 <= int(e.x) <= x0 + cell and pad <= int(e.y) <= pad + cell:
-                        self._kind_menu_close()
-                        self._set_kind(_i, KIND_ORDER[k], _cur)
-                        return "break"
-                    self._kind_menu_close()            # بره الخلايا: مفيش أي تغيير
-                    return "break"
-
-                cv.bind("<Button-1>", _pick)
-                win.bind("<Button-1>", lambda e: self._kind_menu_close())    # دوسة بره اللافته
-                win.bind("<Escape>", lambda e: self._kind_menu_close())
-                try:
-                    win.update_idletasks()  # النافذة تظهر الأول، عشان تاخد الماوس صح
-                except Exception:
-                    pass
-                try:
-                    win.grab_set()          # أي دوسة بره بتوصل هنا: القايمة والاختيار مايتلمسوش
-                except Exception:
-                    pass
-                try:
-                    win.focus_force()
-                except Exception:
-                    pass
-                win.bind("<FocusOut>", lambda e: self._kind_menu_close())    # الماوس راح بره
+        def _log_line(self, text):
+            """سطر في اللوج، وما يوقفش البرنامج لو اللوج مش جاهز."""
+            try:
+                self.log.insert("end", text + "\n")
+                self.log.yview_moveto(1)
             except Exception:
-                self._kind_menu_close()
+                pass
 
         def _kind_menu_close(self):
             """تقفل لافته النوع (لو مفتوحة). مفيش أي تغيير في النوع ولا في القايمة."""
-            win = getattr(self, "_kind_menu_win", None)
-            self._kind_menu_win = None
-            if win is not None:
-                for step in (win.grab_release, win.destroy):
-                    try:
-                        step()
-                    except Exception:
-                        pass
             try:
                 if getattr(self, "_ft", False):
-                    self.lb_files.cv.focus_set()
+                    self.lb_files.close_kind_menu()
             except Exception:
                 pass
 
@@ -10939,6 +10905,11 @@ class FileTable(tk.Frame):
         self._done_hits = {}
         self._on_done = None
         self._on_kind = None
+        self._on_kind_pick = None      # اختيار نوع من اللافته اللي جوّه القايمة
+        self._menu = None              # الصف اللي اللافته مفتوحة عليه (ولا None)
+        self._menu_cur = ""
+        self._menu_cells = {}          # kind -> (x1, y1, x2, y2) على الكانفس
+        self._menu_box = None
         self._drop_check = None   # (x_root, y_root) -> True لو الماوس فوق خانة Pages
         self._on_drag_out = None  # (رقم الملف) لما الملف يتسحب على خانة Pages
         self.COPW = 62
@@ -10956,6 +10927,7 @@ class FileTable(tk.Frame):
         self.cv.pack(side="left", fill="both", expand=True)
         self.cv.bind("<Configure>", lambda e: self._draw())
         self.cv.bind("<Button-1>", self._click)
+        self.cv.bind("<Escape>", self._esc)          # Esc يقفل اللافته من غير أي تغيير
         self.cv.bind("<B1-Motion>", self._motion)
         self.cv.bind("<ButtonRelease-1>", self._release)
         self.cv.bind("<Double-Button-1>", self._dbl)
@@ -11047,6 +11019,7 @@ class FileTable(tk.Frame):
             return 1
 
     def set_rows(self, rows):
+        self.close_kind_menu(redraw=False)
         self._rows = [(str(a), str(b)) for a, b in rows]
         self._sel = set(i for i in self._sel if i < len(self._rows))
         self._pad_state()
@@ -11065,6 +11038,7 @@ class FileTable(tk.Frame):
             self._copies = [self._as_copies(v) for v in copies]
         if keys is not None:
             self._keys = [None if v is None else str(v) for v in keys]
+        self.close_kind_menu(redraw=False)      # القايمة اتبنت من أول وجديد
         self._pad_state()
         self._sel = set(i for i in self._sel if i < len(self._rows))
         self._clamp()
@@ -11072,11 +11046,13 @@ class FileTable(tk.Frame):
 
     def set_kinds(self, values):
         """نوع كل صف: doc (T أزرق) أو slides (S برتقالي) أو booklet (B بنفسجي) أو فاضي (؟ رمادي)."""
+        self.close_kind_menu(redraw=False)
         self._kinds = [str(v or "") for v in values]
         self._draw()
 
     def set_done(self, values):
         """الملفات اللي اتطبعوا: صف باهت + علامة ✔ (الدوس على العلامة يرجّعه)."""
+        self.close_kind_menu(redraw=False)
         self._done = [bool(v) for v in values]
         self._draw()
 
@@ -11187,6 +11163,7 @@ class FileTable(tk.Frame):
             self._draw()
 
     def insert(self, index, value):
+        self.close_kind_menu(redraw=False)
         if isinstance(value, (tuple, list)):
             name, tail = value[0], value[1]
         else:
@@ -11200,6 +11177,7 @@ class FileTable(tk.Frame):
         self._draw()
 
     def delete(self, first, last=None):
+        self.close_kind_menu(redraw=False)
         if last is None:
             if isinstance(first, int) and 0 <= first < len(self._rows):
                 del self._rows[first]
@@ -11391,6 +11369,7 @@ class FileTable(tk.Frame):
                                    font=self._font, fill="#1b3f77")
                     self._copy_hits[i] = (x1, x2, y0, y1)
                 cv.create_line(0, y1, w, y1, fill=self._border)
+            self._draw_kind_menu(cv, w)      # لافته النوع فوق الصف، جوّه نفس الكانفس
             if self._drag_to is not None and 0 <= self._drag_to < n and self._drag_i is not None:
                 k = self._drag_to - self._first
                 edge = 1 if self._drag_to > self._drag_i else 0
@@ -11402,6 +11381,7 @@ class FileTable(tk.Frame):
             pass
 
     def _scroll(self, *args):
+        self.close_kind_menu(redraw=False)      # السكرول بيقفل اللافته
         if not args:
             return
         if args[0] == "moveto":
@@ -11415,6 +11395,7 @@ class FileTable(tk.Frame):
         self._draw()
 
     def _wheel(self, e):
+        self.close_kind_menu(redraw=False)      # عجلة الماوس بتقفل اللافته
         d = getattr(e, "delta", 0) or 0
         if d:
             self._first -= int(d / 120)
@@ -11439,6 +11420,8 @@ class FileTable(tk.Frame):
 
     def _release(self, e):
         src, dst = self._drag_i, self._drag_to
+        if src is not None:                     # سحب حقيقي: اللافته تقفل (الدوسة اللي فتحتها مش سحب)
+            self.close_kind_menu(redraw=False)
         self._drag_i = self._drag_to = None
         try:
             self.cv.config(cursor="")
@@ -11466,6 +11449,21 @@ class FileTable(tk.Frame):
             self.cv.focus_set()
         except Exception:
             pass
+        if self._menu is not None:      # اللافته مفتوحة: يا اختيار يا قفل، ومفيش أي حاجة تانية
+            mi, mcur = self._menu, self._menu_cur
+            hit = None
+            for _k, _b in (self._menu_cells or {}).items():
+                if _b[0] <= e.x <= _b[2] and _b[1] <= e.y <= _b[3]:
+                    hit = _k
+                    break
+            self.close_kind_menu()
+            self._drag_i = None
+            if hit and self._on_kind_pick:
+                try:
+                    self._on_kind_pick(mi, hit, mcur)
+                except Exception:
+                    pass
+            return "break"
         self._drag_i = self.nearest(e.y)
         self._drag_y = e.y
         self._drag_to = None
@@ -11481,12 +11479,11 @@ class FileTable(tk.Frame):
             return "break"
         kbox = self._kind_hits.get(i)
         if kbox and kbox[0] - 2 <= e.x <= kbox[1] + 2:
-            # دوسة على حرف النوع: اللافته تفتح على يمينه، وعلى مستوى سطره.
+            # دوسة على حرف النوع: اللافته تترسم جوّه القايمة على يمينه.
             # مش بنغيّر النوع هنا، ومش بنلمس الاختيار ولا السكرول.
             if self._on_kind:
                 try:
-                    self._on_kind(i, self.cv.winfo_rootx() + int(kbox[1]) + 4,
-                                  self.cv.winfo_rooty() + int(kbox[4]))
+                    self._on_kind(i)
                 except Exception:
                     pass
             self._drag_i = None
@@ -11506,12 +11503,78 @@ class FileTable(tk.Frame):
                     pass
 
     def _dbl(self, e):
+        self.close_kind_menu(redraw=False)
         if self._on_dbl:
             try:
                 self._on_dbl(e)
             except Exception:
                 pass
 
+    def _menu_mid(self, i):
+        """وسط الصف i على الكانفس، ولا None لو الصف مش ظاهر."""
+        k = i - self._first
+        if not (0 <= k < self._vis):
+            return None
+        return k * self.ROW + self.ROW // 2
+
+    def open_kind_menu(self, i):
+        """تفتح لافته النوع على الصف i جوّه القايمة نفسها. ترجع True لو بانت على الشاشة."""
+        if not (0 <= i < len(self._rows)):
+            return False
+        self._menu = i
+        self._menu_cur = (self._kinds[i] if i < len(self._kinds) else "") or "doc"
+        self._menu_cells = {}
+        self._menu_box = None
+        self._draw()
+        return bool(self._menu_cells)
+
+    def close_kind_menu(self, redraw=True):
+        """تقفل لافته النوع. مفيش أي تغيير في النوع ولا في القايمة."""
+        if self._menu is None and not self._menu_cells:
+            return
+        self._menu = None
+        self._menu_cells = {}
+        self._menu_box = None
+        if redraw:
+            self._draw()
+
+    def _esc(self, e):
+        if self._menu is None:
+            return None
+        self.close_kind_menu()
+        return "break"
+
+    def _draw_kind_menu(self, cv, w):
+        """T / S / B مرسومين على الكانفس جنب مربع الحرف، فوق الصف نفسه."""
+        self._menu_cells = {}
+        self._menu_box = None
+        if self._menu is None:
+            return
+        mid = self._menu_mid(self._menu)
+        if mid is None:                     # الصف خرج من الشوف: مفيش لافته
+            self._menu = None
+            return
+        (cell, gap, pad) = (KIND_MENU_CELL, 5, 3)
+        bw = pad * 2 + cell * 3 + gap * 2
+        bh = pad * 2 + cell
+        x0 = self.PAD + 20                  # على يمين مربع الحرف
+        if x0 + bw > w - 4:                 # قايمة ضيقة: تفضل جوّه الشاشة
+            x0 = max(2, w - 4 - bw)
+        top = mid - bh // 2
+        cv.create_rectangle(x0, top, x0 + bw, top + bh, fill="#ffffff", outline="#a0a0a0")
+        for (n, kind) in enumerate(KIND_ORDER):
+            cx = x0 + pad + n * (cell + gap)
+            cy = top + pad
+            col = KIND_COLORS.get(kind, "#9aa3ad")
+            cv.create_rectangle(cx, cy, cx + cell, cy + cell, fill=col, outline=col)
+            if kind == self._menu_cur:      # النوع الحالي معلّم بحلقة غامقة
+                cv.create_rectangle(cx - 2, cy - 2, cx + cell + 2, cy + cell + 2,
+                                    outline="#1a1a1a", width=2)
+            cv.create_text(cx + cell / 2.0, cy + cell / 2.0,
+                           text=KIND_LETTERS.get(kind, "?"),
+                           font=getattr(self, "_bfont", self._font), fill="#ffffff")
+            self._menu_cells[kind] = (cx, cy, cx + cell, cy + cell)
+        self._menu_box = (x0, top, x0 + bw, top + bh)
 
 if __name__ == "__main__":
     try:
