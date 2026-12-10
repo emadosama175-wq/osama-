@@ -116,12 +116,12 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "181"
+VERSION = "183"
 
 
 def app_version():
     """رقم النسخة اللي هو شغالها: من اسم الملف لو اسمه فيه رقم نسخة، وإلا الثابت اللي فوق."""
-    try:                       # batch_print_v181.py -> 181 (لو غيّر اسم الملف، الثابت هو اللي يمشي)
+    try:                       # batch_print_v183.py -> 183 (لو غيّر اسم الملف، الثابت هو اللي يمشي)
         m = re.search(r"[_-]v(\d{1,4})\.py$", os.path.basename(os.path.abspath(__file__)), re.I)
         if m:
             return m.group(1)
@@ -579,6 +579,7 @@ def _enhance_pil(img, p=None):
     # 1) لون الورقة المحيطة بكل نقطة (من السطوع) -> نشيل الظل
     small = img.convert("L").resize((sw, sh), Image.BILINEAR).filter(ImageFilter.MaxFilter(9))
     gain = small.filter(ImageFilter.GaussianBlur(3)).resize((w, h), Image.BICUBIC).point(_GAIN)
+    cpu_yield()                      # خطوة تقيلة خلصت: الواجهة تاخد دورها
     chans = []
     for ch in img.split():
         c = ImageChops.multiply(ch, gain).point(_X3)
@@ -591,17 +592,20 @@ def _enhance_pil(img, p=None):
                 break
         k = 255.0 / p
         chans.append(c.point([min(255, int(i * k)) for i in range(256)]))
+        cpu_yield()                  # قناة خلصت (٣ قنوات): نفسح للواجهة
     out = Image.merge("RGB", chans)
     # 3) منحنى تباين: الورقة أبيض صريح والحروف أغمق
     wh = int(max(180, min(254, paper)))
     lut = [255 if i >= wh else int(255 * (i / float(wh)) ** (gamma * 1.2)) for i in range(256)]
     out = out.point(lut * 3)
+    cpu_yield()
     if mode == "gray":
         out = out.convert("L").convert("RGB")
     elif mode == "bw":
         out = out.convert("L").point(lambda v: 255 if v > 140 else 0).convert("RGB")
     if despeckle > 0:
         out = out.filter(ImageFilter.MedianFilter(5 if despeckle > 55 else 3))
+        cpu_yield()                  # إزالة النقط أبطأ خطوة
     if sharp > 0.02:
         out = out.filter(ImageFilter.UnsharpMask(radius=1.5, percent=int(60 + sharp * 55), threshold=2))
     return out
@@ -1153,6 +1157,39 @@ def _ss_factor(w, h, cap_mp=SS_MAX_MP, top=SS_MAX):
     return max(1.0, min(top, f))
 
 
+# ====================================================================
+#  الطباعة ما تقفلش الواجهة: كل مكنة بترسم ورقة، والقايمة لازم ترد في نفس الوقت
+# ====================================================================
+RENDER_MAX = max(1, min(3, (os.cpu_count() or 4) - 1))   # نسيب معالج فاضي للواجهة
+_RENDER_SLOTS = threading.Semaphore(RENDER_MAX)
+
+
+class _render_slot(object):
+    """محدودية على رسم الصفحات في نفس اللحظة: مكنتين بيطبعوا ما يشغلوش كل المعالجات."""
+
+    def __enter__(self):
+        try:
+            _RENDER_SLOTS.acquire()
+        except Exception:
+            pass
+        return self
+
+    def __exit__(self, *a):
+        try:
+            _RENDER_SLOTS.release()
+        except Exception:
+            pass
+        return False
+
+
+def cpu_yield():
+    """نقطة تنفّس: الواجهة تاخد المعالج بين ورقة وورقة (٥ ثانية/٠ مش وقت حقيقي)."""
+    try:
+        time.sleep(0)
+    except Exception:
+        pass
+
+
 def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=None, num_pt=None,
                  ss=False):
     page_renderer = page_renderer or render_page
@@ -1218,6 +1255,7 @@ PV_CACHE_MAX = 16          # عدد صور المعاينة اللي تتخزن 
 PV_ZOOM_MIN, PV_ZOOM_MAX = 1.0, 4.0   # أقل وأكبر تكبير للمعاينة بعجلة الماوس (١ = على قد المكان)
 PV_ZOOM_STEP = 1.1                    # خطوة كل ضغطة عجلة (١٠٪)
 PV_ZOOM_READ = 1.4                    # دبل كليك على المعاينة: تكبير للقراية (١٤٠٪)
+PV_CACHE_MB = 64                      # ميزانية صور المعاينة في الرام (ميجابايت): الأقدم يخرج الأول
 KIND_MENU_CELL = 24                  # بكسل: خلية النوع في اللافته الصغيرة اللي بتفتح جنب الحرف
 KIND_ORDER = ("doc", "slides", "booklet")   # ترتيب الخلايا في اللافته: T ثم S ثم B
 KIND_COLORS = {"doc": "#2f6fb5", "slides": "#d97706", "booklet": "#6d28d9"}
@@ -2195,7 +2233,8 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
                 break
             report(sent)
             if sh is not prev:
-                img = render_sheet(doc, sh, geo, S, number=number, stats=stats, num_pt=num_pt)
+                with _render_slot():     # مكنة واحدة أو اتنين بترسم في نفس الوقت، مش كلهم
+                    img = render_sheet(doc, sh, geo, S, number=number, stats=stats, num_pt=num_pt)
                 if price_text and idx == 0:
                     img = draw_price_box(img, price_text, geo)
                 dib = ImageWin.Dib(img)
@@ -2204,6 +2243,7 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
             dib.draw(dc.GetHandleOutput(), (-ox, -oy, pw - ox, ph - oy))
             _dev(dc.EndPage)
             sent += 1
+            cpu_yield()              # بعد كل ورقة: الواجهة تلحق ترد على الدوسات
         _dev(dc.EndDoc)
         report(sent, force=True)
     finally:
@@ -4270,6 +4310,9 @@ if tk is not None:
             self._pv_stamp, self._pv_src_used = None, None
             self._pv_jobs, self._pv_jobs_lock = collections.deque(), threading.Lock()
             self._pv_wake, self._pv_thread, self._pv_gen = threading.Event(), None, 0
+            self._pv_view, self._pv_view_gen = None, 0      # الصفحة اللي على الشاشة: طلب واحد في الخلفية
+            self._pv_key_now, self._pv_view_S = None, None  # مفتاح اللي معروض دلوقتي وإعداداته
+            self._pv_last_pil = None                        # آخر صورة حقيقية: بديل فوري وقت الرسم
             self.tmpdir, self.office_pdf, self.office_state = None, {}, {}
             self.conv_lock = threading.Lock()
             self.v_group = tk.StringVar()
@@ -9237,10 +9280,31 @@ if tk is not None:
             return meta["sizes"]
 
         def _pv_keep(self, cache, key, val):
-            """يحط صورة في الكاش ويمسح الأقدم لو العدد زاد."""
+            """يحط صورة في الكاش ويمسح الأقدم لو العدد أو الميزانية زادت."""
             cache[key] = val
             while len(cache) > PV_CACHE_MAX:
                 cache.popitem(last=False)
+            self._pv_trim()
+
+        def _pv_trim(self):
+            """ميزانية صور المعاينة (٦٤ ميجا): الأقدم يخرج الأول لحد ما نوصل تحت الحد."""
+            try:
+                budget = PV_CACHE_MB * 1024 * 1024
+                while True:
+                    tot = 0
+                    for _c in (self._pv_photo, self._pv_img):
+                        for _v in _c.values():
+                            tot += int(_v.get("_px") or 0) * 4
+                    if tot <= budget:
+                        return
+                    for _c in (self._pv_photo, self._pv_img):
+                        if _c:
+                            _c.popitem(last=False)
+                            break
+                    else:
+                        return
+            except Exception:
+                pass
 
         def _pv_take(self, key):
             """صورة المعاينة من الكاش: PhotoImage جاهزة، أو صورة PIL بتتحول دلوقتي."""
@@ -9256,6 +9320,10 @@ if tk is not None:
             if im is None:
                 return None
             out = dict(im)
+            try:
+                self._pv_last_pil = im["img"]      # آخر صورة حقيقية: بنعرضها كبديل وقت أي رسم جديد
+            except Exception:
+                pass
             out["img"] = ImageTk.PhotoImage(im["img"])
             with self._pv_lock:
                 self._pv_keep(self._pv_photo, key, out)
@@ -9286,7 +9354,7 @@ if tk is not None:
             with self._pv_jobs_lock:
                 self._pv_jobs.clear()
                 for path, page in jobs:
-                    self._pv_jobs.append((path, file_stamp(path), page, cw, ch, S0, gen))
+                    self._pv_jobs.append(("pre", path, file_stamp(path), page, cw, ch, S0, gen))
             self._pv_start()
             self._pv_wake.set()
 
@@ -9306,13 +9374,85 @@ if tk is not None:
             if jobs:
                 self._pv_push(jobs, S0, cw, ch)
 
+        def _pv_request(self, S, rw, rh, key):
+            """رسم الصفحة اللي على الشاشة في الخلفية: طلب واحد بس، والجديد يلغي اللي قبله."""
+            try:
+                self._pv_view_gen += 1
+                gen = self._pv_view_gen
+                page = min(self.cur, len(self.sizes)) if self.sizes else 0
+                self._pv_view_S = dict(S)
+                with self._pv_jobs_lock:
+                    self._pv_view = ("view", self.doc_path, self._pv_stamp, page, rw, rh,
+                                     dict(S), gen, key)
+                self._pv_start()
+                self._pv_wake.set()
+            except Exception:
+                pass
+
+        def _pv_stand_in(self, cw, ch, rw, rh):
+            """بديل فوري لحد ما الرسم الحقيقي يخلص: آخر صورة معروضة على المقاس الجديد."""
+            pil = getattr(self, "_pv_last_pil", None)
+            if pil is None:
+                return False
+            try:
+                if (int(pil.width), int(pil.height)) != (int(rw), int(rh)):
+                    pil = pil.resize((max(1, int(rw)), max(1, int(rh))), Image.BILINEAR)
+                res = dict(img=ImageTk.PhotoImage(pil), zoom="", Wmm=210, Hmm=297, size=None, err=False)
+            except Exception:
+                return False
+            self.photo = res["img"]
+            self._pv_draw(cw, ch, res)
+            return True
+
+        def _pv_swap(self, key, res, gen):
+            """الرسم الحقيقي خلص: بيتخزن، وبيتعرض لو لسه هو المطلوب على الشاشة."""
+            if not res or res.get("err"):
+                return
+            try:
+                out = dict(res)
+                out["_px"] = int(res["img"].width) * int(res["img"].height)
+                out["img"] = ImageTk.PhotoImage(res["img"])
+            except Exception:
+                return
+            with self._pv_lock:
+                self._pv_keep(self._pv_photo, key, out)
+            if gen != self._pv_view_gen or key != getattr(self, "_pv_key_now", None):
+                return                       # المستخدم اتحرك لواحد تاني: الصورة دي بقت قديمة
+            self._pv_last_pil = res["img"]
+            self.photo = out["img"]
+            cw, ch = self._pv_box()
+            self._pv_draw(cw, ch, out)
+            self._pv_labels(out, getattr(self, "_pv_view_S", None) or {}, cw, len(self.sizes))
+
+        def _pv_labels(self, res, S, cw, n):
+            """لأبلات المعاينة: التكبير، اسم الملف ومقاسه، الورق، الترقيم."""
+            self.lb_zoom.config(text="Zoom:   " + res["zoom"])
+            try:                     # اللابل يلف بدل ما يوسّع اللوحة لو الاسم طويل
+                self.lb_doc.config(wraplength=max(160, cw + 40))
+            except Exception:
+                pass
+            _nm = os.path.basename(getattr(self, "doc_path", "") or "")
+            if n and res["size"]:
+                w, h = res["size"]
+                _sz = "%.1f x %.1f cm" % (w / 72 * 2.54, h / 72 * 2.54)
+                self.lb_doc.config(text=(_nm + "      " + _sz) if _nm else ("Document:   " + _sz))
+            else:
+                self.lb_doc.config(text=_nm or "Document:")
+            self.lb_paper.config(text="Paper:   %.1f x %.1f cm" % (res["Wmm"] / 10, res["Hmm"] / 10))
+            msg = ""
+            if S.get("number") and self.doc and getattr(self.doc, "is_pdf", False):
+                msg = "Numbering: " + ("will be added" if self._needs_numbers(S) else "file is already numbered")
+            self.lb_num.config(text=msg)
+
         def _pv_worker(self):
             """خيط المعاينة: بيرسم الملفات اللي جنب المختار وبيسيبها في الكاش."""
             while True:
                 try:
                     job = None
                     with self._pv_jobs_lock:
-                        if self._pv_jobs:
+                        if self._pv_view is not None:      # اللي على الشاشة أولاً
+                            job, self._pv_view = self._pv_view, None
+                        elif self._pv_jobs:
                             job = self._pv_jobs.popleft()
                     if job is None:
                         self._pv_wake.wait(1.0)
@@ -9324,7 +9464,10 @@ if tk is not None:
 
         def _pv_make(self, job):
             """رسم ملف واحد في الخلفية (من غير أي لمسة للواجهة)."""
-            path, stamp, page, cw, ch, S0, gen = job
+            if job and job[0] == "view":          # الصفحة اللي على الشاشة: ترجع للواجهة عن طريق الطابور
+                self._pv_make_view(job)
+                return
+            _tag, path, stamp, page, cw, ch, S0, gen = job
             if fitz is None or gen != self._pv_gen or self.running:
                 return
             if path not in self.files or file_stamp(path) != stamp:
@@ -9357,6 +9500,42 @@ if tk is not None:
                     except Exception:
                         pass
 
+        def _pv_make_view(self, job):
+            """رسم الصفحة اللي على الشاشة في الخلفية، وبعدين نحطها في الطابور للواجهة."""
+            (_tag, path, stamp, page, cw, ch, S, gen, key) = job
+            doc = None
+            res = None
+            try:
+                if fitz is None or gen != self._pv_view_gen or self.running:
+                    return
+                if not path or file_stamp(path) != stamp:
+                    return
+                src = self._pv_src(path)
+                if not src:
+                    return
+                doc = open_doc(src)
+                sizes = self._pv_sizes(doc, src)
+                page = min(max(1, page), max(1, len(sizes)))
+                numbered = bool(S.get("number")) and self._doc_needs_numbers(doc, path)
+                res = preview_render(doc, sizes, page, S, cw, ch, numbered=numbered)
+                if res and not res.get("err"):
+                    res["_px"] = int(res["img"].width) * int(res["img"].height)
+                else:
+                    res = None
+            except Exception:
+                res = None
+            finally:
+                if doc is not None:
+                    try:
+                        doc.close()
+                    except Exception:
+                        pass
+            try:
+                if gen == self._pv_view_gen:       # المستخدم ما اتحركش: الواجهة تستلمها
+                    self.q.put(("pv", key, res, gen))
+            except Exception:
+                pass
+
         def load_doc(self, path):
             """يحمل الملف للمعاينة. لو هو هو الملف المفتوح ومش اتغير، مش بيفتحه تاني."""
             if self._pv_same(path):
@@ -9375,6 +9554,10 @@ if tk is not None:
             except Exception:
                 pass
             self._pv_gen += 1                    # أي رسم قديم في الخلفية مالوش لازمة
+            self._pv_view_gen += 1               # والرسم اللي على الشاشة كمان: ده ملف تاني
+            self._pv_key_now, self._pv_last_pil = None, None
+            with self._pv_jobs_lock:
+                self._pv_view = None
             src = self._pv_src(path)
             self._pv_src_used = src
             self._pv_stamp = file_stamp(path) if path else None
@@ -9459,36 +9642,22 @@ if tk is not None:
             self.lb_page.config(text="Page %d of %d" % (min(self.cur, n) if n else 0, n))
             cw, ch = self._pv_box()
             rw, rh = self._pv_render_box(cw, ch)
-            fit_only = float(getattr(self, "_pv_zoom", PV_ZOOM_MIN) or PV_ZOOM_MIN) <= PV_ZOOM_MIN + 1e-6
             key = pv_key(self.doc_path, self._pv_stamp, min(self.cur, n) if n else 0, rw, rh, S)
-            res = None
-            if self.doc is not None:
-                res = self._pv_take(key)
-                if res is None:
-                    res = self._pv_build(S, rw, rh, key, store=fit_only)
-            if res is None:
+            self._pv_key_now = key
+            res = self._pv_take(key) if self.doc is not None else None
+            if res is None and self.doc is not None:
+                # مفيش في الكاش: بديل فوري من آخر صورة، والرسم الحقيقي في الخلفية (الشاشة ما تتجمدش)
+                self._pv_stand_in(cw, ch, rw, rh)
+                self._pv_request(S, rw, rh, key)
+            elif res is None:
                 res = preview_render(None, self.sizes, self.cur, S, rw, rh)
                 res = dict(res)
+                res["_px"] = int(res["img"].width) * int(res["img"].height)
                 res["img"] = ImageTk.PhotoImage(res["img"])
-            self.photo = res["img"]
-            self._pv_draw(cw, ch, res)
-            self.lb_zoom.config(text="Zoom:   " + res["zoom"])
-            try:                     # اللابل يلف بدل ما يوسّع اللوحة لو الاسم طويل
-                self.lb_doc.config(wraplength=max(160, cw + 40))
-            except Exception:
-                pass
-            _nm = os.path.basename(getattr(self, "doc_path", "") or "")
-            if n and res["size"]:
-                w, h = res["size"]
-                _sz = "%.1f x %.1f cm" % (w / 72 * 2.54, h / 72 * 2.54)
-                self.lb_doc.config(text=(_nm + "      " + _sz) if _nm else ("Document:   " + _sz))
-            else:
-                self.lb_doc.config(text=_nm or "Document:")
-            self.lb_paper.config(text="Paper:   %.1f x %.1f cm" % (res["Wmm"] / 10, res["Hmm"] / 10))
-            msg = ""
-            if S.get("number") and self.doc and getattr(self.doc, "is_pdf", False):
-                msg = "Numbering: " + ("will be added" if self._needs_numbers(S) else "file is already numbered")
-            self.lb_num.config(text=msg)
+            if res is not None:
+                self.photo = res["img"]
+                self._pv_draw(cw, ch, res)
+                self._pv_labels(res, S, cw, n)
             try:
                 self._pv_prefetch(S0, cw, ch)      # الملف اللي بعده يبقى جاهز قبل ما تروح له
             except Exception:
@@ -10867,6 +11036,8 @@ if tk is not None:
                     if isinstance(m, tuple):
                         if m[0] == "tile" and m[1] in self.tiles:
                             self.set_tile_status(m[1], m[2])
+                        elif m[0] == "pv":
+                            self._pv_swap(m[1], m[2], m[3])
                         elif m[0] == "pages":
                             self.pages[m[1]] = m[2]
                             self._refresh_row(m[1])
@@ -10958,6 +11129,7 @@ class FileTable(tk.Frame):
         self._menu_cells = {}          # kind -> (x1, y1, x2, y2) على الكانفس
         self._menu_box = None
         self._menu_hover = None        # الخلية اللي تحت الماوس (ولا None)
+        self._menu_ids = {}            # رقم رسم كل خلية: تلوينها بس بدل إعادة رسم القايمة
         self._drop_check = None   # (x_root, y_root) -> True لو الماوس فوق خانة Pages
         self._on_drag_out = None  # (رقم الملف) لما الملف يتسحب على خانة Pages
         self.COPW = 62
@@ -11581,6 +11753,7 @@ class FileTable(tk.Frame):
             return
         self._menu = None
         self._menu_cells = {}
+        self._menu_ids = {}
         self._menu_box = None
         self._menu_hover = None
         if redraw:
@@ -11595,6 +11768,7 @@ class FileTable(tk.Frame):
     def _draw_kind_menu(self, cv, w, h=None):
         """T فوق، S في النص، B تحت: خلايا ٢٤ سودا، واللي تحت الماوس بلونه، على نفس الكانفس."""
         self._menu_cells = {}
+        self._menu_ids = {}
         self._menu_box = None
         if self._menu is None:
             return
@@ -11619,7 +11793,8 @@ class FileTable(tk.Frame):
             cy = top + pad + n * (cell + gap)
             col = KIND_COLORS.get(kind, "#9aa3ad")
             fill = col if kind == self._menu_hover else "#1a1a1a"   # أسود، وبلونه تحت الماوس
-            cv.create_rectangle(cx, cy, cx + cell, cy + cell, fill=fill, outline=fill)
+            self._menu_ids[kind] = cv.create_rectangle(cx, cy, cx + cell, cy + cell,
+                                                       fill=fill, outline=fill)
             if kind == self._menu_cur:      # النوع الحالي: إطار أبيض رفيع جوّه الخلية، باين على الأسود وعلى اللون
                 cv.create_rectangle(cx + 1, cy + 1, cx + cell - 1, cy + cell - 1,
                                     outline="#ffffff", width=1)
@@ -11636,24 +11811,47 @@ class FileTable(tk.Frame):
                 return kind
         return None
 
+    def _menu_recolour(self, old, new):
+        """الخلية اللي تحت الماوس بس بتتلوّن: مش بنعيد رسم القايمة كلها على كل حركة."""
+        ids = getattr(self, "_menu_ids", None) or {}
+        for kind in (old, new):
+            rid = ids.get(kind)
+            if rid is None:
+                continue
+            col = KIND_COLORS.get(kind, "#9aa3ad")
+            fill = col if kind == new else "#1a1a1a"
+            try:
+                self.cv.itemconfig(rid, fill=fill, outline=fill)
+            except Exception:
+                return False        # الرسم اتغير تحت إيدينا: نرجع للرسم الكامل
+        return True
+
     def _hover(self, e):
         """الماوس بيتحرك واللافته مفتوحة: الخلية اللي تحته تبان أوضح."""
         if self._menu is None:
             return None
         hit = self._cell_at(e.x, e.y)
         if hit != self._menu_hover:
+            old = self._menu_hover
             self._menu_hover = hit
-            self._draw()
+            if not self._menu_recolour(old, hit):
+                self._draw()
         return None
 
     def _leave(self, e):
         """الماوس خرج من القايمة: مفيش خلية معلّمة."""
         if self._menu is not None and self._menu_hover is not None:
+            old = self._menu_hover
             self._menu_hover = None
-            self._draw()
+            if not self._menu_recolour(old, None):
+                self._draw()
 
 if __name__ == "__main__":
     try:
+        try:
+            sys.setswitchinterval(0.001)     # الواجهة تاخد دورها بسرعة والطباعة شغالة
+        except Exception:
+            pass
         if tk is None:
             _fatal_report("tkinter is not available in this Python.\n\nReinstall Python from python.org and tick tcl/tk.")
             raise SystemExit(1)
