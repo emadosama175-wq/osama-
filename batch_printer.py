@@ -43,6 +43,57 @@ def _fatal_report(tb):
         pass
 
 
+def error_log_path():
+    """ملف لوج الأخطاء: جنب الإعدادات في AppData، ولو مش مقدرين هناك يبقى جنب البرنامج."""
+    try:
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        p = os.path.join(base, "BatchPrinter", "error_log.txt")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        return p
+    except Exception:
+        pass
+    try:
+        here = os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv and sys.argv[0] else os.getcwd()
+    except Exception:
+        here = os.getcwd()
+    return os.path.join(here, "error_log.txt")
+
+
+def log_error(where, detail=""):
+    """سطر في اللوج: الوقت، المكان، والخطأ. بيتكتب دايمًا، ومش بيرمي غلطة لوحده."""
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        body = "%s  %s\n%s\n\n" % (stamp, where, str(detail or "").rstrip())
+    except Exception:
+        return ""
+    cands = []
+    try:
+        cands.append(error_log_path())
+    except Exception:
+        pass
+    try:
+        here = os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv and sys.argv[0] else os.getcwd()
+        cands.append(os.path.join(here, "error_log.txt"))
+    except Exception:
+        pass
+    for p in cands:
+        try:
+            if not p:
+                continue
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            if os.path.exists(p) and os.path.getsize(p) > 400 * 1024:   # اللوج ما يكبرش بلا آخر
+                try:
+                    os.replace(p, p + ".old")
+                except Exception:
+                    pass
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(body)
+            return p
+        except Exception:
+            continue
+    return ""
+
+
 try:
     from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 except Exception:
@@ -116,12 +167,12 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "183"
+VERSION = "191"
 
 
 def app_version():
     """رقم النسخة اللي هو شغالها: من اسم الملف لو اسمه فيه رقم نسخة، وإلا الثابت اللي فوق."""
-    try:                       # batch_print_v183.py -> 183 (لو غيّر اسم الملف، الثابت هو اللي يمشي)
+    try:                       # batch_print_v190.py -> 190 (لو غيّر اسم الملف، الثابت هو اللي يمشي)
         m = re.search(r"[_-]v(\d{1,4})\.py$", os.path.basename(os.path.abspath(__file__)), re.I)
         if m:
             return m.group(1)
@@ -1190,6 +1241,156 @@ def cpu_yield():
         pass
 
 
+# ====================================================================
+#  لوج العمليات البطيئة: بدل ما نخمّن، أي عملية فوق ١٥٠ مللي بتتكتب بسطر واحد
+# ====================================================================
+SLOW_MS = 150.0        # أكتر من كده يبقى بطيء ويستاهل سطر في اللوج
+SLOW_MAX = 60          # وبحد أقصى ٦٠ سطر، عشان اللوج ما يتقفلش لو حصل بطء كل شوية
+_SLOW = {"n": 0, "lock": threading.Lock()}
+
+
+PERF = {"rows": collections.deque(maxlen=20), "totals": {}, "lock": threading.Lock()}
+
+PERF_KINDS = ("preview rough render", "preview render", "preview refresh", "print page",
+              "print file", "enhance", "watch", "office convert")
+
+
+def perf_kind(what):
+    """نوع العملية من اسمها: أول نوع معروف يطابق أول الكلام."""
+    w = (what or "").strip()
+    for k in PERF_KINDS:
+        if w.startswith(k):
+            return k
+    return (w.split(":")[0].split(" ")[0] if w else "other")
+
+
+def perf_add(what, ms):
+    """تسجيل عملية بطيئة: آخر ٢٠ (الأحدث الأول) + مجموع وعدد لكل نوع."""
+    try:
+        k = perf_kind(what)
+        with PERF["lock"]:
+            PERF["rows"].appendleft((time.time(), k, what, float(ms)))
+            t = PERF["totals"].setdefault(k, [0, 0.0])
+            t[0] += 1
+            t[1] += float(ms)
+    except Exception:
+        pass
+
+
+def perf_text(state, rows, totals, limit=20):
+    """نص قسم الأداء: سطر الحالة، آخر العمليات البطيئة، والمجموع لكل نوع. (بايت نقي، يتختبر لوحده)"""
+    out = []
+    st = state or {}
+    out.append("Now:  %s threads, %s printing, %s preview  ·  memory %s  ·  CPU %s"
+               % (st.get("threads", "?"), st.get("printing", "?"), st.get("preview", "?"),
+                  st.get("mem", "-"), st.get("cpu", "-")))
+    out.append("")
+    out.append("Slowest last %d (newest first):" % limit)
+    if not rows:
+        out.append("  nothing slow yet (nothing over %d ms)" % int(SLOW_MS))
+    for (ts, kind, what, ms) in list(rows)[:limit]:
+        try:
+            when = time.strftime("%H:%M:%S", time.localtime(ts))
+        except Exception:
+            when = "--:--:--"
+        extra = what[len(kind):].strip(" :-") if what.startswith(kind) else what
+        out.append("  %s  %-20s %6.0f ms  %s" % (when, kind, ms, extra))
+    out.append("")
+    out.append("Totals:")
+    if not totals:
+        out.append("  nothing yet")
+    for k in sorted(totals, key=lambda x: -totals[x][1]):
+        n, tot = totals[k][0], totals[k][1]
+        out.append("  %-22s %3d time(s)  %7.1f s total  %5.0f ms average"
+                   % (k, n, tot / 1000.0, tot / float(n or 1)))
+    return "\n".join(out)
+
+
+def proc_state():
+    """عدد الخيوط، والمشغول منها، وذاكرة البرنامج ونسبة المعالج — من غير أي عملية خارجية."""
+    st = {"threads": 0, "printing": 0, "preview": 0, "mem": "-", "cpu": "-"}
+    try:
+        names = [t.name or "" for t in threading.enumerate()]
+        st["threads"] = len(names)
+        st["printing"] = sum(1 for n in names if n.startswith("print:"))
+        st["preview"] = sum(1 for n in names if n.startswith("preview"))
+    except Exception:
+        pass
+    try:                                  # ويندوز: ctypes مباشرة (مفيش PowerShell ولا أي عملية)
+        import ctypes
+        from ctypes import wintypes
+
+        class PMC(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+        k32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+        h = k32.GetCurrentProcess()
+        pmc = PMC()
+        pmc.cb = ctypes.sizeof(PMC)
+        if psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+            st["mem"] = "%d MB" % (pmc.WorkingSetSize // (1024 * 1024))
+        kt, ut = wintypes.FILETIME(), wintypes.FILETIME()
+        ct, ex = wintypes.FILETIME(), wintypes.FILETIME()
+        if k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(ex), ctypes.byref(kt),
+                               ctypes.byref(ut)):
+            def secs(f):
+                return (f.dwHighDateTime << 32 | f.dwLowDateTime) / 1e7
+            used = secs(kt) + secs(ut)
+            now = time.time()
+            prev = proc_state.prev
+            proc_state.prev = (now, used)
+            if prev:
+                dt, du = now - prev[0], used - prev[1]
+                if dt > 0.2:
+                    st["cpu"] = "%d%%" % max(0, min(999, int(du / dt * 100)))
+    except Exception:
+        pass
+    if st["mem"] == "-":                  # لينكس/ماك: من غير أي عملية برضه
+        try:
+            import resource
+            kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            st["mem"] = "%d MB" % (kb // 1024)
+        except Exception:
+            pass
+    return st
+
+
+proc_state.prev = None
+
+
+class slow_op(object):
+    """يقيس عملية واحدة؛ لو خدت أكتر من ١٥٠ مللي، سطر واحد في اللوج باللي هي ووقتها."""
+
+    def __init__(self, emit, what):
+        self.emit, self.what, self.t0 = emit, what, time.perf_counter()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        try:
+            ms = (time.perf_counter() - self.t0) * 1000.0
+            if ms >= SLOW_MS:
+                log_it = False
+                with _SLOW["lock"]:
+                    if _SLOW["n"] < SLOW_MAX:
+                        _SLOW["n"] += 1
+                        log_it = True
+                perf_add(self.what, ms)       # قسم الأداء بيقرا من هنا
+                if log_it:
+                    self.emit("SLOW  %s: %.0f ms" % (self.what, ms))
+        except Exception:
+            pass
+        return False
+
+
 def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=None, num_pt=None,
                  ss=False):
     page_renderer = page_renderer or render_page
@@ -1352,8 +1553,12 @@ def cached_text_size(doc, pages=None):
     return val
 
 
-def preview_render(doc, sizes, cur, S, cw, ch, num_pt=None, numbered=False):
-    """يرسم ورقة المعاينة اللي فيها الصفحة cur (بنفس منطق الطباعة) ويرجّع صورة + معلومات العرض."""
+def preview_render(doc, sizes, cur, S, cw, ch, num_pt=None, numbered=False, rough=False):
+    """يرسم ورقة المعاينة اللي فيها الصفحة cur (بنفس منطق الطباعة) ويرجّع صورة + معلومات العرض.
+    rough=True: نسخة سريعة أول ما تفتح الصفحة (من غير تحسين ولا تكبير زيادة) عشان تبان فورًا."""
+    if rough:
+        S = dict(S)
+        S["enhance"] = False
     sizes = list(sizes or [])
     n = len(sizes)
     pages = []
@@ -1380,7 +1585,7 @@ def preview_render(doc, sizes, cur, S, cw, ch, num_pt=None, numbered=False):
                 continue
             try:
                 img = render_sheet(doc, sh, geo, S, number=numbered, num_pt=num_pt,
-                                   ss=True).convert("RGB")
+                                   ss=not rough).convert("RGB")
             except Exception:
                 err = True
             zoom = "%.2f%%" % (hit[0]["sc"] / (dpi / 72.0) * 100)
@@ -1623,6 +1828,31 @@ def snmp_pages_any(host, timeout=1.2, force=False):
             return v
     _SNMP_BAD[host] = now
     return None
+
+
+_SNMP_GATE = {"t": 0.0, "lock": threading.Lock()}
+
+
+def snmp_shared(hosts, gap=3.0, timeout=0.6):
+    """عدّاد المكن من الشبكة: طلب واحد كل ٣ ثواني على الأكثر لكل البرنامج، واحد ورا التاني،
+    وبمهلة قصيرة. اللي مش دوره بيرجع فاضي على طول من غير أي انتظار."""
+    out = {}
+    hosts = [h for h in (hosts or ()) if h]
+    if not hosts:
+        return out
+    with _SNMP_GATE["lock"]:
+        now = time.time()
+        if now - _SNMP_GATE["t"] < gap:
+            return out                    # لسه بدري على الطلب اللي بعده
+        _SNMP_GATE["t"] = now
+    for h in hosts:                       # بالتسلسل: طابعة ورا التانية، مش كلهم مع بعض
+        try:
+            v = snmp_pages_any(h, timeout=timeout)
+        except Exception:
+            v = None
+        if v is not None:
+            out[h] = v
+    return out
 
 
 def wmi_pages(name):
@@ -1893,6 +2123,297 @@ def wait_job(printer, jid, stop, failover, grace=25):
         win32print.ClosePrinter(hp)
 
 
+# ====================================================================
+#  نقل أوامر الطباعة: مكنة فضلت أوفلاين ولسه فيها شغل ما خلصش
+# ====================================================================
+OFFLINE_GRACE_SEC = 120.0        # دقيقتين أوفلاين قبل ما شاشة النقل تظهر
+OFFLINE_POLL_SEC = 5.0           # كل كام ثانية نسأل المكنة: إنت شغالة ولا أوفلاين؟
+JOB_KEEP_SEC = 6 * 3600.0        # الشغل القديم ما يفضلش معلّق في الجدول للأبد
+PRINTER_ATTRIBUTE_WORK_OFFLINE = 0x400
+JOB_CONTROL_CANCEL = 2
+
+
+def printer_offline(printer):
+    """حالة المكنة دلوقتي: True أوفلاين/فيها مشكلة، False شغالة، None مش قادرين نقراها."""
+    if not HAS_WIN:
+        return None
+    hp = None
+    try:
+        hp = win32print.OpenPrinter(printer)
+        info = win32print.GetPrinter(hp, 2)
+    except Exception:
+        return None
+    finally:
+        if hp is not None:
+            try:
+                win32print.ClosePrinter(hp)
+            except Exception:
+                pass
+    try:
+        if int(info.get("Attributes", 0) or 0) & PRINTER_ATTRIBUTE_WORK_OFFLINE:
+            return True
+        return bool(int(info.get("Status", 0) or 0) & BAD_PRINTER)
+    except Exception:
+        return None
+
+
+def cancel_spool_job(printer, jid):
+    """يطلب إلغاء أمر واحد من طابور مكنة (الأمر بس، مش المكنة). (تمّ؟, رسالة الخطأ)."""
+    if not HAS_WIN:
+        return False, "printing is not available on this system"
+    hp = None
+    try:
+        hp = win32print.OpenPrinter(printer)
+        win32print.SetJob(hp, int(jid), 0, None, JOB_CONTROL_CANCEL)
+        return True, ""
+    except Exception as e:
+        return False, str(e)
+    finally:
+        if hp is not None:
+            try:
+                win32print.ClosePrinter(hp)
+            except Exception:
+                pass
+
+
+def job_state(pages_printed=0, in_queue=True, ahead=False, counter_pages=None, driver_reliable=False):
+    """حالة أمر في الطابور: "unstarted" (ما بدأش) / "started" (بدأ يطبع) / "unknown" (مش معروف).
+
+    الورق المكرر أسوأ من ورقة ناقصة: أي أمر مش متأكدين إنه ما بدأش بيتعلّم للمراجعة اليدوية
+    ومايتبعتش تاني لوحده.
+    """
+    try:
+        pages_printed = int(pages_printed or 0)
+    except Exception:
+        pages_printed = 0
+    if pages_printed > 0:
+        return "started"
+    if counter_pages is not None:
+        try:
+            if int(counter_pages) > 0:
+                return "started"
+        except Exception:
+            counter_pages = None
+    if not in_queue:
+        return "unknown"          # مش في الطابور ومش متسجل إنه خلص: غالبًا اطبع أو اتمسح
+    if ahead:
+        return "unstarted"        # فيه أمر قبله لسه في الطابور: ماوصلش لدوره
+    if counter_pages is not None:
+        return "unstarted"        # عدّاد المكنة ما زادش: مفيش ورقة خرجت منها
+    if driver_reliable:
+        return "unstarted"        # الدرايفر بيحدّث عدد الصفحات وقال صفر
+    return "unknown"
+
+
+class JobTracker:
+    """كل شغل البرنامج اللي اتبعت لمكنة ولسه ما خلصش طباعة.
+
+    الشاشة بتسأل الجدول ده: إيه اللي لسه في الطابور، وإيه اللي بدأ يطبع فعلًا (ده مايتبعتش تاني)،
+    وإيه اللي حالته مش معروفة (ده كمان للمراجعة اليدوية).
+    الجدول مستقل عن قايمة الملفات: مسح القايمة (Clear) ما بيضيّعش الشغل المعلّق.
+    """
+
+    def __init__(self, clock=time.time):
+        self.clock = clock
+        self.lock = threading.RLock()
+        self.jobs = collections.OrderedDict()      # (مكنة, رقم الأمر) -> بيانات الأمر
+        self._off_since = {}                       # مكنة -> وقت ما اتشافت أوفلاين
+        self._off_alerted = set()                  # مكنة: الشاشة اتطلبت مرة خلاص في الحكاية دي
+
+    # ---- تسجيل الشغل
+    def add(self, printer, jid, path, name, pages=None, copies=1, settings=None, orig=None,
+            index=0, total=0, label=""):
+        try:
+            jid = int(jid)
+        except Exception:
+            return None
+        job = dict(printer=printer, jid=jid, path=path, orig=orig or path, name=name, label=label,
+                   pages=(list(pages) if pages else None), copies=int(copies or 1),
+                   settings=(dict(settings) if isinstance(settings, dict) else None),
+                   index=int(index or 0), total=int(total or 0), sent_at=self.clock(),
+                   pages_printed=0, seen=False, completed=False, state="unstarted", note="",
+                   review=False, action="")
+        with self.lock:
+            self.jobs[(printer, jid)] = job
+        return job
+
+    def update(self, printer, snap):
+        """snap: {رقم الأمر: dict(in_queue=, pages_printed=, ahead=, counter_pages=, driver_reliable=)}
+        بيراجع حالة كل أمر لسه ما خلصش على المكنة دي."""
+        now = self.clock()
+        with self.lock:
+            for key in [k for k, j in self.jobs.items()
+                        if k[0] == printer and not j["completed"] and now - j["sent_at"] > JOB_KEEP_SEC]:
+                self.jobs.pop(key, None)           # شغل قديم قوي: مالوش لازمة في الشاشة
+            for (p, jid), job in list(self.jobs.items()):
+                if p != printer or job["completed"]:
+                    continue
+                d = snap.get(jid)
+                if d is None:
+                    continue
+                if d.get("completed"):
+                    job.update(completed=True, state="done")
+                    continue
+                job["seen"] = job["seen"] or bool(d.get("in_queue"))
+                try:
+                    job["pages_printed"] = max(int(job["pages_printed"] or 0),
+                                               int(d.get("pages_printed") or 0))
+                except Exception:
+                    pass
+                job["state"] = job_state(pages_printed=job["pages_printed"],
+                                         in_queue=bool(d.get("in_queue", True)),
+                                         ahead=bool(d.get("ahead")),
+                                         counter_pages=d.get("counter_pages"),
+                                         driver_reliable=bool(d.get("driver_reliable")))
+                if job["state"] != "unstarted":
+                    job["review"] = True           # بدأ يطبع أو مش معروف: مراجعة يدوية
+
+    def complete(self, printer, jid, ok=True):
+        with self.lock:
+            job = self.jobs.get((printer, jid))
+            if job is not None:
+                job.update(completed=True, state="done" if ok else job["state"])
+
+    def mark(self, printer, jids, **kw):
+        with self.lock:
+            for jid in jids or ():
+                job = self.jobs.get((printer, jid))
+                if job is not None:
+                    job.update(kw)
+
+    def pending(self, printer=None):
+        """الأوامر اللي لسه ما خلصتش على المكنة (أو على كل المكن لو printer=None)."""
+        out = []
+        now = self.clock()
+        with self.lock:
+            for (p, _jid), job in list(self.jobs.items()):
+                if job["completed"]:
+                    continue
+                if now - job["sent_at"] > JOB_KEEP_SEC:
+                    continue                # شغل قديم قوي: مالوش لازمة في الشاشة
+                if printer is None or p == printer:
+                    out.append(dict(job))
+        return out
+
+    def offline_alert(self, printer, offline, now=None):
+        """True أول مرة بس بعد ما المكنة تفضل أوفلاين دقيقتين، وبس لو فيه شغل معلّق عليها.
+        رجوع المكنة للشغل بيصفّر الحكاية، وأي أوفلاين جديد بعد كده بيطلّع الشاشة تاني."""
+        now = self.clock() if now is None else now
+        with self.lock:
+            if offline is None:                 # مش عارفين نقرا المكنة: مانعلنش حاجة
+                return False
+            if not offline:
+                self._off_since.pop(printer, None)
+                self._off_alerted.discard(printer)
+                return False
+            since = self._off_since.setdefault(printer, now)
+            if now - since < OFFLINE_GRACE_SEC or printer in self._off_alerted:
+                return False
+            if not self.pending(printer):       # مفيش شغل معلّق: مفيش شاشة
+                return False
+            self._off_alerted.add(printer)
+            return True
+
+    def offline_for(self, printer):
+        """المكنة أوفلاين من كام ثانية (0 لو شغالة أو مش عارفين)."""
+        since = self._off_since.get(printer)
+        return max(0.0, self.clock() - since) if since else 0.0
+
+
+class JobTransfer:
+    """إلغاء أوامر البرنامج على مكنة واقفة، ونقلها لمكنة تانية.
+
+    العمليتين مستقلتين تمامًا: اللي بتنقل بتبدأ فورًا، واللي بتلغي بتبدأ فورًا، ومفيش واحدة
+    بتستنى التانية ولا بتوقفها. الإلغاء للأوامر دي بس، مش للمكنة نفسها.
+    """
+
+    def __init__(self, tracker=None, print_fn=None, dm_store=None, cur=1, emit=None, stop=None):
+        self.tracker, self.dm_store, self.cur, self.emit, self.stop = tracker, dm_store, cur, emit, stop
+        self.print_fn = print_fn or print_job
+        try:
+            _sig = inspect.signature(self.print_fn).parameters
+            self.takes_progress = "progress" in _sig
+            self.takes_orig = "orig_path" in _sig
+            self.takes_emit = "emit" in _sig
+        except (TypeError, ValueError):
+            self.takes_progress = self.takes_orig = self.takes_emit = False
+
+    def say(self, text):
+        if self.emit is not None:
+            try:
+                self.emit(text)
+            except Exception:
+                pass
+
+    def cancel(self, printer, jobs):
+        """يطلب إلغاء الأوامر دي على المكنة. بيرجّع dict(done=[أوامر], failed=[أوامر], errors=[رسايل])."""
+        done, failed, errors = [], [], []
+        for j in jobs:
+            ok, err = cancel_spool_job(printer, j["jid"])
+            if ok:
+                done.append(j)
+            else:
+                failed.append(j)
+                errors.append(err)
+                self.say("CANCEL: %s on %s: %s" % (j.get("name") or j["jid"], printer, err))
+        return dict(done=done, failed=failed, errors=errors)
+
+    def send(self, target, jobs):
+        """يبعت نفس الأوامر للمكنة التانية: نفس الصفحات والنسخ ونفس الإعدادات."""
+        done, failed, errors = [], [], []
+
+        def _prog(job, d):
+            pl = d.get("plan") if isinstance(d, dict) else None
+            if pl and self.tracker is not None:      # الشغل الجديد كمان بيتسجل (لو المكنة الجديدة وقفت)
+                try:
+                    self.tracker.add(target, pl.get("jid"), job["path"], job.get("name") or "",
+                                     pages=job.get("pages"), copies=pl.get("copies") or job.get("copies") or 1,
+                                     settings=job.get("settings"), orig=job.get("orig"),
+                                     index=pl.get("file_i") or 0, total=pl.get("total") or 0,
+                                     label=job.get("label") or "")
+                    # أمر اتنقل: مفيش مراقب على المكنة الجديدة، فمش معروف منه كام ورقة خرجت:
+                    # بيتعلّم للمراجعة اليدوية عشان ما يتبعتش تاني لوحده
+                    self.tracker.mark(target, [pl.get("jid")], state="unknown", review=True,
+                                      note="transferred")
+                except Exception:
+                    pass
+
+        for j in jobs:
+            kw = {}
+            if self.takes_progress:
+                kw["progress"] = lambda d, _j=j: _prog(_j, d)
+            if self.takes_orig:
+                kw["orig_path"] = j.get("orig") or j.get("path")
+            if self.takes_emit:
+                kw["emit"] = self.emit
+            try:
+                self.print_fn(target, j["path"], dict(j.get("settings") or {}), self.dm_store, self.cur,
+                              pages=j.get("pages"), wait=False, stop=self.stop, check=False, **kw)
+                done.append(j)
+            except Exception as e:
+                failed.append(j)
+                errors.append(str(e))
+                self.say("TRANSFER: %s -> %s: %s" % (j.get("name") or j["jid"], target, e))
+        return dict(done=done, failed=failed, errors=errors)
+
+    def move(self, printer, target, jobs):
+        """يبدأ النقل والإلغاء في نفس اللحظة: مفيش واحدة بتستنى أو توقف التانية.
+        بيرجّع (الخيوط, dict بيتحط فيه نتيجة كل واحدة أول ما تخلص)."""
+        res = {}
+
+        def _send():
+            res["send"] = self.send(target, jobs)
+
+        def _cancel():
+            res["cancel"] = self.cancel(printer, jobs)
+
+        threads = [threading.Thread(target=_send, daemon=True, name="transfer-send"),
+                   threading.Thread(target=_cancel, daemon=True, name="transfer-cancel")]
+        for t in threads:
+            t.start()
+        return threads, res
+
+
 SLIDE_AR_MIN, SLIDE_AR_MAX = 1.25, 1.90          # من 4:3 (1.33) لحد 16:9 (1.78) وزيادة شوية
 LEARN_TOL = 0.06                                  # التعلم من المقاس: فرق مسموح 6% في العرض و6% في الطول
 PAPER_LAND = ((420.0, 297.0), (355.6, 215.9), (297.0, 210.0), (279.4, 215.9),   # A3 / Legal / A4 / Letter
@@ -2117,9 +2638,10 @@ def smart_settings(S, doc, path=""):
 
 
 def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop=None, check=False,
-              progress=None, orig_path=None):
+              progress=None, orig_path=None, emit=None):
     if check:
         check_printer_ready(printer)
+    _slow_emit = emit if emit is not None else (lambda _s: None)
     doc = open_doc(path)
     # الملف المتحدّل (وورد/إكسل/بوربوينت) بيتطبع من PDF مؤقت باسم تاني، لكن اختياراته —
     # النوع T/S/B ولغة البوكلت ومستطيلات التحسين — متسجلة باسم الملف اللي هو شايفه في القايمة.
@@ -2234,7 +2756,9 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
             report(sent)
             if sh is not prev:
                 with _render_slot():     # مكنة واحدة أو اتنين بترسم في نفس الوقت، مش كلهم
-                    img = render_sheet(doc, sh, geo, S, number=number, stats=stats, num_pt=num_pt)
+                    with slow_op(_slow_emit, "render page %d" % (idx + 1)):
+                        img = render_sheet(doc, sh, geo, S, number=number, stats=stats,
+                                           num_pt=num_pt)
                 if price_text and idx == 0:
                     img = draw_price_box(img, price_text, geo)
                 dib = ImageWin.Dib(img)
@@ -2830,6 +3354,8 @@ class ReportModel:
         if kind == "plan":
             self.files_total = int(d.get("files", 0) or 0)
             return ev
+        if kind == "recover":                     # المكنة وقفت: شاشة النقل بتظهر من برّه
+            return ev + [("recover", printer, d.get("jobs") or [])]
         r = self.rows.get(printer)
         if r is None:
             return ev
@@ -2863,6 +3389,8 @@ class ReportModel:
                          phys_files=d.get("files_done", 0))
                 if r["t0"] is None:
                     r["t0"] = now
+        elif kind == "note":                      # ملاحظة على صف المكنة من غير إشعار
+            r["note"] = d.get("note", "") or ""
         elif kind == "ok":
             r["finished"] += 1
             r["sheets"] += r["sent_total"] or 0
@@ -3000,7 +3528,7 @@ class Runner:
 
     def __init__(self, S, items, printers, cur, stop, emit, dm_store, print_fn=None, count_pages=None,
                  copies_by_path=None, mode_for=None, printed_mode=None, price_mode=None,
-                 orig_by_path=None):
+                 orig_by_path=None, tracker=None, recover_enabled=None):
         self.S, self.items, self.printers, self.cur = S, items, printers, cur
         self.stop, self.emit, self.dm_store = stop, emit, dm_store
         self._mode_for = mode_for              # دالة App اللي بتحدد نوع الطباعة لكل ملف
@@ -3013,13 +3541,17 @@ class Runner:
         self.done_by = {}
         self.copies_by_path = dict(copies_by_path or {})
         self.orig_by_path = dict(orig_by_path or {})   # مسار الطباعة (PDF مؤقت) -> مسار الملف اللي هو شايفه
+        self.tracker = tracker                     # جدول الشغل المعلّق: شاشة نقل الأوامر بتقرا منه
+        self.recover_enabled = recover_enabled     # الزرار شغّال؟ (دالة بترجّع True/False من غير Tk)
         try:
             _sig = inspect.signature(self.print_fn).parameters
             self.takes_progress = "progress" in _sig
             self.takes_orig = "orig_path" in _sig      # بيقبل مسار الملف الأصلي؟
+            self.takes_emit = "emit" in _sig            # بيقبل مين يكتب سطر اللوج؟
         except (TypeError, ValueError):
             self.takes_progress = False
             self.takes_orig = False
+            self.takes_emit = False
 
     def _orig(self, path):
         """مسار الملف الأصلي: الملف المتحدّل بيتطبع من PDF مؤقت باسم تاني،
@@ -3106,7 +3638,8 @@ class Runner:
         self.emit(("rep", "plan", None, {"files": self.st["pending"]}))
         if self.st["pending"] == 0:
             return self.st
-        threads = [threading.Thread(target=self.worker, args=(p, own[p]), daemon=True) for p in self.printers]
+        threads = [threading.Thread(target=self.worker, args=(p, own[p]), daemon=True,
+                                    name="print:%s" % p) for p in self.printers]
         for t in threads:
             t.start()
         for t in threads:
@@ -3130,108 +3663,122 @@ class Runner:
             self.emit(("rep", "end", printer, {"done": self.done_by.get(printer, 0), "stopped": self.stop.is_set()}))
 
     def _watch(self, printer, plans, sent_all, n_files):
-        """يراقب طابور الطابعة: كام ورقة اتطبعت فعلًا، ونحن في أنهي نسخة وصفحة، وفي مشكلة (ورق/أوفلاين)؟"""
+        """يراقب طابور الطابعة: كام ورقة اتطبعت فعلًا، ونحن في أنهي نسخة وصفحة، وفي مشكلة (ورق/أوفلاين)؟
+        كل اللي هنا من win32print وSNMP بس: مفيش أي PowerShell في الطريق ده."""
         t0 = time.time()
         first_seen = {}
         seen = set()
         host, c0 = None, None
-        try:                              # عدّاد الورق من الماكينة نفسها
+        try:                              # عنوان المكنة وعدّادها: مرة واحدة في أول الشغل وبعد كده محفوظين
             host = printer_host(printer)
             if host:
                 c0 = SNMP_BASE.get(printer)
                 if c0 is None:
-                    c0 = snmp_pages_any(host)
+                    c0 = snmp_shared([host]).get(host)
+                    if c0 is not None:
+                        SNMP_BASE[printer] = c0
         except Exception:
             host, c0 = None, None
-        host_t = 0.0
-        try:                              # عدّاد ويندوز نفسه (بيشتغل على USB كمان)
-            w0 = wmi_pages(printer)
-        except Exception:
-            w0 = None
-        w_last, w_t = w0, 0.0
         idle_since = None                 # آخر مرة كان فيه شغل في الطابور
         last_count, stable_since = None, None
+        last_off_check = 0.0              # آخر مرة سألنا المكنة: إنت شغالة ولا أوفلاين؟
         while not self.stop.is_set():
-            try:
-                jobs = enum_jobs(printer)
-            except Exception:
-                return                     # مش قادرين نقرا الطابور: نكتفي بحالة الإرسال
-            now = time.time()
-            nq = len(jobs)                 # فيه شغل في الطابور دلوقتي؟
-            if nq:
-                idle_since = None
-            elif idle_since is None:
-                idle_since = now
-            snap = list(plans)
-            if host is None and snap and now - host_t >= 4.0:
-                host_t = now                 # يمكن يكون اتكتب الـ IP وهو بيطبع
+            with slow_op(self.emit, "watch %s" % printer):
                 try:
-                    host = printer_host(printer)
-                    if host:
-                        c0 = SNMP_BASE.get(printer)
-                        if c0 is None:
-                            c0 = snmp_pages_any(host)
+                    jobs = enum_jobs(printer)
                 except Exception:
-                    host, c0 = None, None
-            done_all = total_all = files_done = left = 0
-            note, cur = "", None
-            for pl in snap:
-                j = jobs.get(pl["jid"])
-                if j is not None:
-                    seen.add(pl["jid"])
-                if j is not None and not (j["Status"] & DONE_JOB):
-                    p = max(0, min(int(j.get("PagesPrinted", 0) or 0), pl["total"]))
-                    left += 1
-                    first_seen.setdefault(pl["jid"], now)
-                    if cur is None:
-                        # درايفر مابيحدّثش عدد الصفحات المطبوعة (فضل صفر وقت طويل): نرجع لأرقام الإرسال
-                        cur = (pl, p, p == 0 and now - first_seen[pl["jid"]] > 25)
-                    note = note or job_note(j["Status"])
-                elif nq > 0 or (pl["jid"] not in seen and now - t0 < 10):
-                    # يا إما الطابعة مشغولة بشغل تاني، يا إما الشغل لسه ماوصلش للطابور
-                    left += 1
-                    p = 0
-                else:
-                    p = pl["total"]
-                    files_done += 1
-                done_all += p
-                total_all += pl["total"]
-            d = dict(left=left, note=note, numbers=False, src="send")
-            p_all, src_name = None, ""
-            if snap and host and c0 is not None:          # 1) عدّاد الماكينة نفسها على الشبكة
-                c = snmp_pages_any(host)
-                if c is not None and c >= c0:
-                    p_all, src_name = c - c0, "printer"
-            if p_all is None and snap and w0 is not None:  # 2) عدّاد ويندوز
-                if now - w_t >= 3.0:
-                    w = wmi_pages(printer)
-                    if w is not None:
-                        w_last, w_t = w, now
-                if w_last is not None and w_last > w0:
-                    p_all, src_name = w_last - w0, "windows"
-            if p_all is not None:
-                idx, base = 0, 0
-                while idx < len(snap) - 1 and p_all - base >= snap[idx]["total"]:
-                    base += snap[idx]["total"]
-                    idx += 1
-                pl = snap[idx]
-                p = max(0, min(p_all - base, pl["total"]))
-                i = max(0, min(p, pl["total"] - 1))
-                est = total_all + max(0, n_files - len(snap)) * (total_all / float(len(snap)))
-                d.update(numbers=True, src=src_name, file=pl["file"], file_i=pl["file_i"], copies=pl["copies"],
-                         copy=copy_position(i, pl["n_sheets"], pl["copies"], pl["together"])[0],
-                         page=pl["labels"][i] if i < len(pl["labels"]) else "", done=p, total=pl["total"],
-                         frac=(p_all / est) if est else 0.0, printed_all=p_all, files_done=idx)
-            elif cur is not None and not cur[2]:          # 3) مفيش عدّاد: أرقام الدرايفر
-                pl, p = cur[0], cur[1]
-                i = max(0, min(p, pl["total"] - 1))
-                est = total_all + max(0, n_files - len(snap)) * (total_all / float(len(snap)))
-                d.update(numbers=True, file=pl["file"], file_i=pl["file_i"], copies=pl["copies"],
-                         copy=copy_position(i, pl["n_sheets"], pl["copies"], pl["together"])[0],
-                         page=pl["labels"][i] if i < len(pl["labels"]) else "", done=p, total=pl["total"],
-                         frac=(done_all / est) if est else 0.0, printed_all=done_all, files_done=files_done,
-                         src="driver")
-            self.emit(("rep", "phys", printer, d))
+                    return                 # مش قادرين نقرا الطابور: نكتفي بحالة الإرسال
+                now = time.time()
+                nq = len(jobs)             # فيه شغل في الطابور دلوقتي؟
+                if nq:
+                    idle_since = None
+                elif idle_since is None:
+                    idle_since = now
+                snap = list(plans)
+                done_all = total_all = files_done = left = 0
+                note, cur = "", None
+                info_by_jid = {}           # لكل أمر: لسه في الطابور؟ كام صفحة طلعت منه؟ قبله شغل؟
+                head_jid = None            # أول أمر لسه ما خلصش: هو اللي ممكن يكون بيطبع دلوقتي
+                for pl in snap:
+                    j = jobs.get(pl["jid"])
+                    if j is not None:
+                        seen.add(pl["jid"])
+                    if j is not None and not (j["Status"] & DONE_JOB):
+                        p = max(0, min(int(j.get("PagesPrinted", 0) or 0), pl["total"]))
+                        left += 1
+                        first_seen.setdefault(pl["jid"], now)
+                        if cur is None:
+                            # درايفر مابيحدّثش عدد الصفحات المطبوعة (فضل صفر وقت طويل): نرجع لأرقام الإرسال
+                            cur = (pl, p, p == 0 and now - first_seen[pl["jid"]] > 25)
+                        note = note or job_note(j["Status"])
+                        info_by_jid[pl["jid"]] = dict(in_queue=True, pages_printed=p, completed=False,
+                                                      ahead=head_jid is not None)
+                    elif nq > 0 or (pl["jid"] not in seen and now - t0 < 10):
+                        # يا إما الطابعة مشغولة بشغل تاني، يا إما الشغل لسه ماوصلش للطابور
+                        left += 1
+                        p = 0
+                        info_by_jid[pl["jid"]] = dict(in_queue=True, pages_printed=0, completed=False,
+                                                      ahead=head_jid is not None)
+                    else:
+                        p = pl["total"]
+                        files_done += 1
+                        info_by_jid[pl["jid"]] = dict(in_queue=False, pages_printed=pl["total"], completed=True)
+                    if pl["jid"] in info_by_jid and not info_by_jid[pl["jid"]]["completed"] and head_jid is None:
+                        head_jid = pl["jid"]
+                    done_all += p
+                    total_all += pl["total"]
+                d = dict(left=left, note=note, numbers=False, src="send")
+                p_all, src_name = None, ""
+                if snap and host and c0 is not None:      # عدّاد المكنة: طلب مشترك كل ٣ ثواني على الأكثر
+                    c = snmp_shared([host]).get(host)
+                    if c is not None and c >= c0:
+                        p_all, src_name = c - c0, "printer"
+                counter_map = None        # كام ورقة من كل أمر خرجت من المكنة (من عدّادها)
+                if p_all is not None:
+                    idx, base = 0, 0
+                    while idx < len(snap) - 1 and p_all - base >= snap[idx]["total"]:
+                        base += snap[idx]["total"]
+                        idx += 1
+                    pl = snap[idx]
+                    p = max(0, min(p_all - base, pl["total"]))
+                    counter_map = {}
+                    for k, plx in enumerate(snap):
+                        counter_map[plx["jid"]] = (plx["total"] if k < idx else (p if k == idx else 0))
+                    i = max(0, min(p, pl["total"] - 1))
+                    est = total_all + max(0, n_files - len(snap)) * (total_all / float(len(snap)))
+                    d.update(numbers=True, src=src_name, file=pl["file"], file_i=pl["file_i"],
+                             copies=pl["copies"],
+                             copy=copy_position(i, pl["n_sheets"], pl["copies"], pl["together"])[0],
+                             page=pl["labels"][i] if i < len(pl["labels"]) else "", done=p,
+                             total=pl["total"], frac=(p_all / est) if est else 0.0,
+                             printed_all=p_all, files_done=idx)
+                elif cur is not None and not cur[2]:          # مفيش عدّاد: أرقام الدرايفر
+                    pl, p = cur[0], cur[1]
+                    i = max(0, min(p, pl["total"] - 1))
+                    est = total_all + max(0, n_files - len(snap)) * (total_all / float(len(snap)))
+                    d.update(numbers=True, file=pl["file"], file_i=pl["file_i"], copies=pl["copies"],
+                             copy=copy_position(i, pl["n_sheets"], pl["copies"], pl["together"])[0],
+                             page=pl["labels"][i] if i < len(pl["labels"]) else "", done=p,
+                             total=pl["total"], frac=(done_all / est) if est else 0.0,
+                             printed_all=done_all, files_done=files_done, src="driver")
+                if self.tracker is not None and info_by_jid:
+                    # الشغل اللي خلص بيتشال، والباقي بيتحدد: ما بدأش / بدأ يطبع / مش معروف
+                    driver_reliable = not (cur is not None and cur[2])
+                    for pl in snap:
+                        info = info_by_jid.get(pl["jid"])
+                        if info is None or info.get("completed"):
+                            continue
+                        info["driver_reliable"] = driver_reliable
+                        info["counter_pages"] = (counter_map or {}).get(pl["jid"]) if counter_map else None
+                    self.tracker.update(printer, info_by_jid)
+                    if (self.recover_enabled is None or self.recover_enabled()) and now - last_off_check >= OFFLINE_POLL_SEC:
+                        last_off_check = now
+                        off = printer_offline(printer)
+                        if not off and note:
+                            off = True      # الطابور نفسه بيقول إن فيه مشكلة (أوفلاين/ورق/عطل)
+                        if self.tracker.offline_alert(printer, off):
+                            self.emit(("rep", "recover", printer, {"jobs": self.tracker.pending(printer)}))
+                self.emit(("rep", "phys", printer, d))
             # خلص بجد بس لما الطابور يفضل فاضي شوية والعدّاد يبقى واقف
             if p_all is not None:
                 if last_count is not None and p_all != last_count:
@@ -3272,7 +3819,7 @@ class Runner:
         try:                              # نقرا عدّاد المكنة قبل ما نبدأ، عشان الفرق يبقى صح
             _h = printer_host(printer)
             if _h:
-                _v = snmp_pages_any(_h)
+                _v = snmp_shared([_h]).get(_h)
                 if _v is not None:
                     SNMP_BASE[printer] = _v
         except Exception:
@@ -3313,6 +3860,14 @@ class Runner:
                 if pl is not None:                 # خطة الملف: نبدأ نراقب الطابور
                     pl["file"], pl["file_i"] = d.get("file", ""), idx
                     ctx["plans"].append(pl)
+                    if self.tracker is not None:
+                        try:       # كل أمر بيتبعت بيتسجل: مين الملف، أنهي صفحات، وبأنهي إعدادات
+                            self.tracker.add(printer, pl.get("jid"), job["path"], label,
+                                             pages=job["pages"], copies=pl.get("copies") or 1,
+                                             settings=S_job, orig=self._orig(job["path"]),
+                                             index=idx, total=pl.get("total") or 0)
+                        except Exception:
+                            pass
                     if ctx["watcher"] is None and S.get("watch_spool", True) and HAS_WIN:
                         ctx["watcher"] = threading.Thread(
                             target=self._watch, args=(printer, ctx["plans"], ctx["sent_all"], n_files), daemon=True)
@@ -3320,11 +3875,15 @@ class Runner:
                     return
                 rep("prog", **d)
             kw = {"progress": on_prog} if self.takes_progress else {}
+            if getattr(self, "takes_emit", False):
+                kw["emit"] = self.emit            # أسطر البطء من جوه الطباعة
             if getattr(self, "takes_orig", False):
                 kw["orig_path"] = self._orig(job["path"])   # اختياراته بتتقرا باسم الملف الأصلي
             try:
-                info = self.print_fn(printer, job["path"], S_job, self.dm_store, self.cur, pages=job["pages"],
-                                     wait=wait, stop=self.stop, check=S["failover"], **kw)
+                with slow_op(self.emit, "print %s" % label):
+                    info = self.print_fn(printer, job["path"], S_job, self.dm_store, self.cur,
+                                         pages=job["pages"], wait=wait, stop=self.stop,
+                                         check=S["failover"], **kw)
                 done += 1
                 self.done_by[printer] = done
                 with self.lock:
@@ -3990,6 +4549,41 @@ def format_plan(S, own, printers, count_of, notes=()):
 # ====================================================================
 #  الواجهة
 # ====================================================================
+def _mix(c1, c2, k):
+    """لون في النص بين لونين: k=0 يرجّع c1، وk=1 يرجّع c2."""
+    try:
+        a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+        b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+        return "#%02x%02x%02x" % tuple(int(round(a[i] + (b[i] - a[i]) * k)) for i in range(3))
+    except Exception:
+        return c1
+
+
+def sb_colors(P):
+    """ألوان شريط تمرير قايمة الملفات: (الإبهام، الإطار، لون الهوفر) من ألوان الثيم نفسه.
+
+    الثيم الأبيض بيرجّع الألوان اللي اتاختارت بالعين: #b0a894 على #e2dfd6، إطار #9d9583،
+    وهوافر #9d9583. وأي ثيم تاني بيطلع بنفس النسبة بين لون المسار ولون النص التاني،
+    مع ضمان إن الإبهام باين عن المسار في الفاتح والغامق — فمفيش ثيم يطلع فيه شريط مش باين.
+    """
+    t = P.get("TROUGH") or "#e2dfd6"
+    f = P.get("FG2") or "#625e55"
+    if (t, f) == ("#e2dfd6", "#625e55"):
+        return "#b0a894", "#9d9583", "#9d9583"
+
+    def luma(c):
+        return 0.299 * int(c[1:3], 16) + 0.587 * int(c[3:5], 16) + 0.114 * int(c[5:7], 16)
+
+    k = 0.45
+    thumb = _mix(t, f, k)
+    for k in (0.45, 0.55, 0.65, 0.75):
+        thumb = _mix(t, f, k)
+        if abs(luma(thumb) - luma(t)) >= 18:      # الإبهام ما يبقاش زي المسار
+            break
+    edge = _mix(t, f, min(0.95, k + 0.15))
+    return thumb, edge, edge
+
+
 if tk is not None:
     BaseTk = TkinterDnD.Tk if HAS_DND else tk.Tk
     THEMES = {
@@ -4281,12 +4875,147 @@ if tk is not None:
             self.cv.configure(bg=self.app.pal["BG"])
             self.refresh()
 
+    class RecoveryDialog(tk.Toplevel):
+        """شاشة المكنة اللي وقفت: الشغل اللي اتبعت لها ولسه ما خلصش طباعة، وإيه اللي يتعمل فيه.
+
+        اختيارين تحت بعض: «إلغاء بس» أو «نقل لمكنة تانية». القفل من X ما بيعملش حاجة:
+        مفيش إلغاء ومفيش نقل، والشغل بيفضل في طابور نفس المكنة.
+        """
+
+        STATE_TEXT = {"unstarted": "لسه ما بدأش", "started": "بدأ يطبع - مراجعة يدوية",
+                      "unknown": "مش معروف - مراجعة يدوية"}
+
+        def __init__(self, app, printer, jobs, on_apply):
+            super().__init__(app)
+            P = app.pal
+            self.app, self.printer, self.jobs, self.on_apply = app, printer, list(jobs), on_apply
+            self.configure(bg=P["BG"])
+            self.transient(app)
+            self.resizable(False, False)
+            self.title("نقل أوامر الطباعة")
+            self.protocol("WM_DELETE_WINDOW", self.close)
+            self.v_mode = tk.StringVar(value="cancel")
+            self.v_target = tk.StringVar()
+            f = ttk.Frame(self, padding=14)
+            f.pack(fill="both", expand=True)
+            f.columnconfigure(0, minsize=540, weight=1)
+            name = app.aliases.get(printer) or printer
+            tk.Label(f, text="المكنة \"%s\" واقفة من دقيقتين (أوفلاين أو فيها مشكلة)." % name, bg=P["BG"],
+                     fg=P["FG"], font=app.f_bold, anchor="w", justify="left").grid(row=0, column=0, sticky="w")
+            tk.Label(f, text="دي الشغل اللي اتبعت لها ولسه ما خلصش طباعة:", bg=P["BG"], fg=P["FG2"],
+                     anchor="w", justify="left").grid(row=1, column=0, sticky="w", pady=(6, 4))
+            self.tv = ttk.Treeview(f, columns=("file", "pages", "state"), show="headings",
+                                   height=max(3, min(8, len(self.jobs))), selectmode="none")
+            self.tv.heading("file", text="الملف", anchor="w")
+            self.tv.heading("pages", text="الصفحات", anchor="w")
+            self.tv.heading("state", text="الحالة", anchor="w")
+            self.tv.column("file", width=250, anchor="w", stretch=False)
+            self.tv.column("pages", width=90, anchor="w", stretch=False)
+            self.tv.column("state", width=200, anchor="w", stretch=False)
+            self.tv.tag_configure("review", foreground="#d98c00")
+            self.tv.grid(row=2, column=0, sticky="ew")
+            opts = ttk.Frame(f)
+            opts.grid(row=3, column=0, sticky="w", pady=(12, 0))
+            ttk.Radiobutton(opts, text="إلغاء بس", value="cancel", variable=self.v_mode,
+                            command=self._sync_mode).pack(anchor="w")
+            ttk.Radiobutton(opts, text="نقل لمكنة تانية", value="move", variable=self.v_mode,
+                            command=self._sync_mode).pack(anchor="w", pady=(2, 0))
+            row = ttk.Frame(f)
+            row.grid(row=4, column=0, sticky="w", pady=(8, 0))
+            ttk.Label(row, text="المكنة البديلة:").pack(side="left")
+            others = [p for p in getattr(app, "printers", []) if p != printer]
+            self.cb = ttk.Combobox(row, textvariable=self.v_target, values=others,
+                                   state="readonly", width=30)
+            self.cb.pack(side="left", padx=(8, 0))
+            self.lb_sum = tk.Label(f, text="", bg=P["BG"], fg=P["FG"], anchor="w", justify="left",
+                                   wraplength=520)
+            self.lb_sum.grid(row=5, column=0, sticky="w", pady=(10, 0))
+            tk.Label(f, text="لو الإلغاء ما تمّش، الأوامر ممكن تفضل في طابور المكنة الأولى "
+                             "وتطبع لما ترجع.", bg=P["BG"], fg=P["FG2"], anchor="w",
+                     justify="left", wraplength=520).grid(row=6, column=0, sticky="w", pady=(6, 0))
+            bf = ttk.Frame(f)
+            bf.grid(row=7, column=0, sticky="e", pady=(14, 0))
+            ttk.Button(bf, text="OK", command=self.ok).pack(side="left", padx=4)
+            ttk.Button(bf, text="إغلاق", command=self.close).pack(side="left", padx=4)
+            self.refresh(self.jobs)
+            self._sync_mode()
+
+        # ---- العرض
+        def refresh(self, jobs=None):
+            if jobs is not None:
+                self.jobs = list(jobs)
+            for iid in self.tv.get_children():
+                self.tv.delete(iid)
+            for j in self.jobs:
+                state = j.get("state") or "unstarted"
+                self.tv.insert("", "end", values=(j.get("name") or os.path.basename(j.get("path") or ""),
+                                                  (j.get("label") or "").strip(),
+                                                  self.STATE_TEXT.get(state, state)),
+                               tags=() if state == "unstarted" else ("review",))
+            self._summary()
+
+        def _summary(self):
+            go = [j for j in self.jobs if (j.get("state") or "unstarted") == "unstarted"]
+            rev = [j for j in self.jobs if (j.get("state") or "unstarted") != "unstarted"]
+            if self.v_mode.get() == "move":
+                txt = "هيتبعت %d ملف للمكنة البديلة، وفي نفس الوقت يتطلب إلغاءهم على %s" % (len(go), self.printer)
+            else:
+                txt = "هيتبعت طلب إلغاء لـ %d ملف على %s" % (len(self.jobs), self.printer)
+            if rev:
+                txt += "   •   %d للمراجعة اليدوية (مش هيتعاد)" % len(rev)
+            try:
+                self.lb_sum.config(text=txt)
+            except tk.TclError:
+                pass
+
+        def _sync_mode(self):
+            try:
+                self.cb.config(state="readonly" if self.v_mode.get() == "move" else "disabled")
+            except tk.TclError:
+                pass
+            self._summary()
+
+        # ---- الأزرار
+        def close(self, *_):
+            """X أو إغلاق: مفيش إلغاء ومفيش نقل، والشغل بيفضل في طابور نفس المكنة."""
+            try:
+                self.app.q.put("RECOVERY: closed - nothing cancelled, nothing moved")
+            except Exception:
+                pass
+            try:
+                self.app._recovery_wins.pop(self.printer, None)
+            except Exception:
+                pass
+            try:
+                self.destroy()
+            except tk.TclError:
+                pass
+
+        def ok(self):
+            mode = self.v_mode.get()
+            target = (self.v_target.get() or "").strip()
+            if mode == "move" and (not target or target == self.printer):
+                messagebox.showwarning("نقل أوامر الطباعة", "اختار المكنة البديلة الأول.", parent=self)
+                return
+            jobs = list(self.jobs)
+            try:
+                self.app._recovery_wins.pop(self.printer, None)
+            except Exception:
+                pass
+            try:
+                self.destroy()
+            except tk.TclError:
+                pass
+            self.on_apply(self.printer, mode, target, jobs)
+
     class App(BaseTk):
         def __init__(self):
             super().__init__()
             self.title("Batch Printer v" + app_version())   # النسخة الحقيقية اللي هو شغالها
             self._set_app_icon()
             self.cfg = load_settings()
+            self._err_kinds = set()      # أنواع الأخطاء اللي اتقالت له في الجلسة دي: الإشعار مرة واحدة لكل نوع
+            self._notice_win = None
             self.hidden_themes = set(t for t in (self.cfg.get("hidden_themes") or []) if t in THEMES)
             self.theme = self.cfg.get("theme") if self.cfg.get("theme") in THEMES else "White"
             if self.theme in self.hidden_themes:
@@ -4296,6 +5025,9 @@ if tk is not None:
             self.files, self.dm_store = [], {}
             self.q = queue.Queue()
             self.stop, self.running = None, False
+            self._tracker = JobTracker()      # الشغل اللي اتبعت ولسه ما خلصش (شاشة نقل الأوامر)
+            self._recovery_wins = {}          # شاشات النقل المفتوحة: مكنة -> شاشتها
+            self._transfer_on = False         # زرار «نقل أوامر الطباعة» (بيتقرا من خيوط الطباعة)
             self.doc, self.sizes, self.cur, self.note, self.doc_path = None, [], 1, "", None
             self.photo, self._after = None, None
             # تكبير المعاينة بعجلة الماوس: ١ = الورقة على قد المكان، والعرض اللي كان ظاهر
@@ -4311,6 +5043,7 @@ if tk is not None:
             self._pv_jobs, self._pv_jobs_lock = collections.deque(), threading.Lock()
             self._pv_wake, self._pv_thread, self._pv_gen = threading.Event(), None, 0
             self._pv_view, self._pv_view_gen = None, 0      # الصفحة اللي على الشاشة: طلب واحد في الخلفية
+            self._pv_rough = None                           # نسخة سريعة تسبق الرسم الحقيقي
             self._pv_key_now, self._pv_view_S = None, None  # مفتاح اللي معروض دلوقتي وإعداداته
             self._pv_last_pil = None                        # آخر صورة حقيقية: بديل فوري وقت الرسم
             self.tmpdir, self.office_pdf, self.office_state = None, {}, {}
@@ -4326,6 +5059,8 @@ if tk is not None:
                 for k, v in pi.items():
                     if isinstance(v, str) and v.strip():
                         PRINTER_IP[str(k)] = v.strip()
+            self._copies_busy = False      # إحنا اللي بنغيّر خانة النسخ (تراجع/تحميل): مفيش توزيع
+            self._copies_after = None      # مؤقت توزيع رقم النسخ بعد ما الكتابة تخلص
             fc = self.cfg.get("file_copies")
             self.file_copies = {}
             if isinstance(fc, dict):
@@ -4413,6 +5148,11 @@ if tk is not None:
             self.after(750, self._fix_v_split)
             self._setup_renaming()
             self._restore_vars()
+            self._sync_transfer_flag()
+            try:
+                self.v["transfer_jobs"].trace_add("write", lambda *a: self._sync_transfer_flag())
+            except Exception:
+                pass
             self._migrate_gap5()               # صفر قديم في الإعدادات المحفوظة -> ٥ مللي (مرة واحدة)
             try:                       # البوكلت إعداد شغل مش إعداد دائم: منبدأش على Booklet بقايمة فاضية
                 if self.v["handling"].get() == "booklet":
@@ -4433,6 +5173,10 @@ if tk is not None:
             self._show_handling()
             for var in self.v.values():
                 var.trace_add("write", lambda *a: self.schedule_preview())
+            try:      # خانة Copies بتحط الرقم لكل الملفات اللي في القايمة مرة واحدة
+                self.v["copies"].trace_add("write", self._on_panel_copies)
+            except Exception:
+                pass
             try:
                 self.v["smart"].trace_add("write", lambda *a: self._on_smart_changed())
             except Exception:
@@ -4460,6 +5204,97 @@ if tk is not None:
             if problems:
                 self.log.insert("end", "; ".join(problems))
                 messagebox.showwarning("Printing unavailable", "\n".join(problems))
+
+        # ---------- الأخطاء: لوج بيتكتب دايمًا، وإشعار صغير مرة واحدة لكل نوع
+        def _err_log(self, where, detail=""):
+            """بيكتب الخطأ في error_log.txt وفي شريط اللوج اللي تحت، ويرجّع مسار الملف."""
+            path = log_error(where, detail)
+            try:
+                self.log.insert("end", "Error: %s  (%s)" % (where, os.path.basename(path) or "no log file"))
+                self.log.yview_moveto(1)
+            except Exception:
+                pass
+            return path
+
+        def _notice(self, text, ms=9000):
+            """إشعار صغير في الركن: مش نافذة، مش بيمنع أي شغل، وبيقفل لوحده أو بدوسة عليه."""
+            try:
+                old = getattr(self, "_notice_win", None)
+                if old is not None:
+                    try:
+                        old.destroy()
+                    except Exception:
+                        pass
+                self._notice_win = None
+                bg = self.pal.get("FIELD", "#fbfaf6")
+                fg = self.pal.get("FG", "#26241f")
+                bd = self.pal.get("BORDER", "#cdc9bd")
+                ac = self.pal.get("GO", "#3d5a80")
+                w = tk.Toplevel(self)
+                w.overrideredirect(True)
+                try:
+                    w.attributes("-topmost", True)
+                except Exception:
+                    pass
+                card = tk.Frame(w, bg=bg, highlightbackground=bd, highlightthickness=1)
+                card.pack(fill="both", expand=True)
+                tk.Frame(card, bg=ac, width=4).pack(side="left", fill="y")
+                lb = tk.Label(card, text=text, bg=bg, fg=fg, justify="right", anchor="e",
+                              wraplength=380, padx=10, pady=8)
+                lb.pack(side="left", fill="both", expand=True)
+                w.update_idletasks()
+                self.update_idletasks()
+                x = self.winfo_rootx() + self.winfo_width() - w.winfo_reqwidth() - 24
+                y = self.winfo_rooty() + self.winfo_height() - w.winfo_reqheight() - 24
+                w.geometry("+%d+%d" % (max(0, x), max(0, y)))
+                for wid in (w, card, lb):
+                    wid.bind("<Button-1>", lambda e: self._notice_close())
+                self._notice_win = w
+                w.after(ms, self._notice_close)
+            except Exception:
+                pass
+
+        def _notice_close(self):
+            w = getattr(self, "_notice_win", None)
+            self._notice_win = None
+            try:
+                if w is not None:
+                    w.destroy()
+            except Exception:
+                pass
+
+        def _notice_once(self, kind, text, ms=9000):
+            """إشعار مرة واحدة بس لكل نوع خطأ في الجلسة. اللوج بيتكتب كل مرة برّه."""
+            seen = getattr(self, "_err_kinds", None)
+            if seen is None:
+                seen = self._err_kinds = set()
+            if kind in seen:
+                return False
+            seen.add(kind)
+            self._notice(text, ms)
+            return True
+
+        def report_callback_exception(self, exc, val, tb):
+            """أي غلطة جوه أي دوسة أو مؤقت: تتكتب في اللوج، وتظهر مرة واحدة لكل نوع."""
+            try:
+                frames = traceback.extract_tb(tb)
+                place, fn = "", ""
+                if frames:
+                    last = frames[-1]
+                    place = "%s:%d" % (os.path.basename(last.filename or "?"), last.lineno)
+                    for fr in reversed(frames):
+                        if fr.name and not fr.name.startswith("<"):
+                            fn = fr.name
+                            break
+                kind = "%s in %s" % (getattr(exc, "__name__", str(exc)), fn or place or "?")
+                text = "".join(traceback.format_exception(exc, val, tb))
+                self._err_log("Tk callback: " + kind + (" at " + place if place else ""), text)
+                msg = str(val).strip().replace("\n", " ")
+                if len(msg) > 200:
+                    msg = msg[:200] + "..."
+                self._notice_once(kind, "حصل خطأ: %s\n%s\n\nالتفاصيل في error_log.txt" % (kind, msg or "-"))
+            except Exception:
+                pass
 
         # ---------- دوسة مطولة: ترتيب أي زرار/أيقونة جوه خانته
         def _setup_movers(self):
@@ -4743,6 +5578,12 @@ if tk is not None:
             st.configure(".", background=P["BG"], foreground=P["FG"], fieldbackground=P["FIELD"],
                          bordercolor=P["BORDER"], lightcolor=P["BORDER"], darkcolor=P["BORDER"],
                          troughcolor=P["TROUGH"], focuscolor=P["BG"], insertcolor=P["FG"])
+            # شريط تمرير قايمة الملفات: إبهام باين، إطار رفيع، وأسهم في الطرفين
+            sb_thumb, sb_edge, sb_hover = sb_colors(P)
+            st.configure("List.Vertical.TScrollbar", background=sb_thumb, troughcolor=P["TROUGH"],
+                         bordercolor=P["BORDER"], lightcolor=sb_edge, darkcolor=sb_edge,
+                         arrowcolor=P["FG2"], arrowsize=16, gripcount=0)
+            st.map("List.Vertical.TScrollbar", background=[("active", sb_hover)])
             st.configure("TLabelframe", background=P["BG"], bordercolor=P["BORDER"],
                          lightcolor=P["BORDER"], darkcolor=P["BORDER"])
             st.configure("TLabelframe.Label", background=P["BG"], foreground=P["FG2"])
@@ -4967,17 +5808,25 @@ if tk is not None:
             build_themes()
             ttk.Button(tb, text="Delete theme", width=14, command=del_theme).pack(anchor="w")
             ttk.Button(tb, text="Restore all", width=14, command=restore_themes).pack(anchor="w", pady=(4, 0))
-            ttk.Label(f, text="UI size").grid(row=1, column=0, sticky="w", pady=(10, 0))
+            ttk.Label(f, text="Print jobs").grid(row=1, column=0, sticky="nw", pady=(12, 0))
+            ttk.Checkbutton(f, text="نقل أوامر الطباعة", variable=self.v["transfer_jobs"],
+                            command=self.save_now).grid(row=1, column=1, columnspan=2, sticky="w",
+                                                         padx=10, pady=(12, 0))
+            ttk.Label(f, text="لو مكنة فضلت أوفلاين دقيقتين، تظهر شاشة فيها الشغل اللي لسه ما خلصش "
+                              "طباعة: إلغاء بس، أو نقل لمكنة تانية.",
+                      wraplength=420, foreground="#7a7a7a").grid(row=2, column=1, columnspan=2, sticky="w",
+                                                                  padx=10, pady=(2, 0))
+            ttk.Label(f, text="UI size").grid(row=3, column=0, sticky="w", pady=(10, 0))
             sf = ttk.Frame(f)
-            sf.grid(row=1, column=1, sticky="w", padx=10, pady=(10, 0))
+            sf.grid(row=3, column=1, sticky="w", padx=10, pady=(10, 0))
             for name in SIZES:
                 ttk.Radiobutton(sf, text=name, variable=self.v_size, value=name,
                                 command=lambda: self.set_size(self.v_size.get())).pack(side="left", padx=6)
             ttk.Label(f, text="Your options are saved automatically in:").grid(
-                row=2, column=0, columnspan=2, sticky="w", pady=(14, 0))
-            ttk.Label(f, text=settings_path(), wraplength=420).grid(row=3, column=0, columnspan=2, sticky="w")
+                row=4, column=0, columnspan=2, sticky="w", pady=(14, 0))
+            ttk.Label(f, text=settings_path(), wraplength=420).grid(row=5, column=0, columnspan=2, sticky="w")
             bf = ttk.Frame(f)
-            bf.grid(row=4, column=0, columnspan=2, sticky="e", pady=(14, 0))
+            bf.grid(row=6, column=0, columnspan=2, sticky="e", pady=(14, 0))
             ttk.Button(bf, text="Open folder", command=self._open_settings_folder).pack(side="left", padx=4)
             ttk.Button(bf, text="المقاسات المتعلّمة", command=self.open_learned).pack(side="left", padx=4)
             ttk.Button(bf, text="رجّع ترتيب الزراير", command=self.reset_ui_order).pack(side="left", padx=4)
@@ -4985,7 +5834,7 @@ if tk is not None:
             ttk.Button(bf, text="Close", command=close).pack(side="left", padx=4)
             ttk.Label(f, text="Tip: right-click any button, checkbox or title to rename it.\n"
                               "Right-click a printer to rename it (the real name stays in the tooltip).",
-                      wraplength=420).grid(row=5, column=0, columnspan=2, sticky="w", pady=(12, 0))
+                      wraplength=420).grid(row=7, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
         def open_learned(self):
             """المقاسات اللي البرنامج اتعلمها من تصحيحاته: يشوفها، ينسخها، أو يمسحها."""
@@ -5400,6 +6249,9 @@ if tk is not None:
         def _report_event(self, ev):
             """إشعار لما ماكينة تخلص (أو تفشل) وإشعار أخير لما الكل يخلص."""
             m, kind = self.report.model, ev[0]
+            if kind == "recover":
+                self._open_recovery(ev[1], ev[2])
+                return
             if kind == "machine_problem":
                 name = self.aliases.get(ev[1]) or ev[1]
                 self._toast("%s needs attention" % name, ev[2], "err")
@@ -5631,7 +6483,8 @@ if tk is not None:
                 duplex=B(value=True), flip=S(value="long"), bind=S(value="Left"), autorotate=B(value=True),
                 autocenter=B(value=True), orient=S(value="Auto portrait/landscape"),
                 what=S(value="Document"),
-                split=S(value="files"), dist_mode=S(value="chunk"), notify=B(value=True))
+                split=S(value="files"), dist_mode=S(value="chunk"), notify=B(value=True),
+                transfer_jobs=B(value=False))
 
         def _enh_params(self):
             c = self.enh_cfg
@@ -5851,7 +6704,8 @@ if tk is not None:
             self.cb = ttk.Combobox(top, textvariable=v["printer"], state="readonly", width=40)
             self.cb.grid(row=0, column=1, sticky="w")
             ttk.Button(top, text="Properties", command=self.open_props).grid(row=0, column=2, padx=6)
-            ttk.Button(top, text="Refresh", command=self._refresh_all).grid(row=0, column=3)
+            self.btn_refresh = ttk.Button(top, text="Refresh", command=self._refresh_all)
+            self.btn_refresh.grid(row=0, column=3)
             cb_bw = ttk.Checkbutton(top, text="Print as black & white", variable=v["gray"])
             cb_bw.grid(row=0, column=4, padx=10)
             self._tip(cb_bw, "Everything prints pure black and white (1-bit): text and pictures. "
@@ -6181,6 +7035,7 @@ if tk is not None:
             self.btn_print = ttk.Button(side, text="OK  (Print)", style="Go.TButton", width=14, command=self.on_print)
             self.btn_print.pack(fill="x", pady=(2, 6))
             ttk.Button(side, text="Stop", width=14, command=self.on_stop).pack(fill="x", pady=2)
+            ttk.Button(side, text="Performance", width=14, command=self.open_perf).pack(fill="x", pady=2)
             ttk.Button(side, text="Close", width=14, command=self.on_close).pack(fill="x", pady=2)
 
         # ---------- شريط زراير الملفات: سحب الزرار يمين وشمال
@@ -6337,9 +7192,19 @@ if tk is not None:
                 self.log.insert("end", "Your printer list is empty - use 'Add printer...' to bring printers back")
 
         def _refresh_all(self):
-            """زرار Refresh: يقرا المكن من ويندوز، ويرجّع إعدادات الطباعة لافتراضي A4، ويلغي تحديد المكن."""
+            """زرار Refresh: يعيد رسم البرنامج من اللي في الذاكرة. مفيش أي كلام مع ويندوز هنا.
+
+            مفيش list_printers، ولا PowerShell، ولا CIM، ولا الريجستري، ولا أي عملية بتتولد:
+            المكن بيتقرا وقت التشغيل ومن نافذة "Add printer"، حتى لو المكنة جديدة.
+            الزرار ده وظيفته يفكّ البرنامج لو علّق، فيعيد رسم كل حاجة من الحالة اللي في الذاكرة.
+            """
+            t0 = time.time()
+            try:
+                self.btn_refresh.state(["pressed"])      # الدوسة تبان على طول
+                self.update_idletasks()
+            except Exception:
+                pass
             self._booklet_job_lang = None      # رجوع للافتراضي = دفعة جديدة: سؤال البوكلت يتسأل تاني
-            self.load_printers()
             try:
                 self._apply_text_defaults()
             except Exception:
@@ -6348,12 +7213,52 @@ if tk is not None:
                 self._clear_tiles()
             except Exception:
                 pass
+            self._repaint_all()                # القايمة والمربعات والمعاينة واللافتات، من الذاكرة
             try:
-                self.log.insert("end", "Settings back to A4 defaults, printer selection cleared.\n")
+                self.after(140, lambda: self.btn_refresh.state(["!pressed"]))
+            except Exception:
+                pass
+            try:
+                self.log.insert("end", "Refreshed  %s  (%d ms)\n" % (
+                    time.strftime("%H:%M:%S"), int(round((time.time() - t0) * 1000.0))))
                 self.log.yview_moveto(1)
             except Exception:
                 pass
 
+        def _repaint_all(self):
+            """إعادة رسم كل حاجة من اللي في الذاكرة: مفيش أي قراية من برّه ومفيش أي عملية."""
+            for name in ("_apply_list", "_update_total", "_mark_pages_chip", "_sync_copy_rule"):
+                fn = getattr(self, name, None)
+                if fn is None:
+                    continue
+                try:
+                    fn()
+                except Exception:
+                    pass
+            tiles = list(getattr(self, "tiles", {}) or {})
+            if tiles != list(getattr(self, "printers", []) or []):
+                try:                      # المربعات مش مطابقة للمكن اللي في الذاكرة: تتبني من جديد
+                    self._build_tiles()
+                except Exception:
+                    pass
+            else:
+                for n in tiles:
+                    try:
+                        self.paint_tile(n)
+                    except Exception:
+                        pass
+                    try:
+                        self.tiles[n]["lb"].config(text=self._tile_text(n))
+                    except Exception:
+                        pass
+            try:
+                self.refresh_preview()     # من كاش المعاينة اللي في الذاكرة
+            except Exception:
+                pass
+            try:
+                self.update_idletasks()
+            except Exception:
+                pass
 
         def _tile_text(self, n):
             t = self.tiles[n]
@@ -7962,7 +8867,14 @@ if tk is not None:
             for p in paths:
                 p = os.path.abspath(p)
                 if os.path.isdir(p):
-                    todo.extend(os.path.join(p, n) for n in sorted(os.listdir(p)))
+                    try:
+                        names = sorted(os.listdir(p))
+                    except Exception as e:   # فولدر مقفول أو مقطوع: نقلب على اللي بعده بدل ما الدفعة كلها تضيع
+                        self._err_log("folder: " + p, "%s: %s" % (type(e).__name__, e))
+                        self._notice_once("folder", "مش عارف أقرا الفولدر\n%s\n%s\n\nالتفاصيل في error_log.txt"
+                                          % (p, e))
+                        continue
+                    todo.extend(os.path.join(p, n) for n in names)
                 else:
                     todo.append(p)
             items = []
@@ -7990,6 +8902,10 @@ if tk is not None:
                     new.append(f)
                     added += 1
             if added:
+                try:
+                    self._inherit_copies(new)      # الملف الجديد ياخد رقم النسخ اللي في اللوحة
+                except Exception:
+                    pass
                 self._smart_off_by_user = False    # دفعة جديدة: نشوف تاني لو محتاجة Smart
                 if was_empty:                      # دفعة جديدة: سؤال البوكلت يتسأل تاني
                     self._booklet_job_lang = None
@@ -8065,13 +8981,23 @@ if tk is not None:
                     self.printed_mode = dict(snap.get("printed") or {})
                 except Exception:
                     pass
-                for k, val in (snap.get("vars") or {}).items():     # الإعدادات كمان، مش الملفات بس
-                    var = self.v.get(k)
-                    if var is not None:
-                        try:
-                            var.set(val)
-                        except Exception:
-                            pass
+                self._copies_busy = True       # الرجوع مش تغيير من المستخدم: ما يوزّعش النسخ تاني
+                try:
+                    for k, val in (snap.get("vars") or {}).items():     # الإعدادات كمان، مش الملفات بس
+                        var = self.v.get(k)
+                        if var is not None:
+                            try:
+                                var.set(val)
+                            except Exception:
+                                pass
+                finally:
+                    self._copies_busy = False
+                try:                            # وأي توزيع كان مستني يلغي نفسه
+                    if getattr(self, "_copies_after", None) is not None:
+                        self.after_cancel(self._copies_after)
+                except Exception:
+                    pass
+                self._copies_after = None
                 self._slide_cfg = snap.get("slide_cfg")
                 self.split_one = snap.get("split_one")
                 try:
@@ -8165,7 +9091,7 @@ if tk is not None:
             if f in self.locked and not n:
                 return name, "password"
             if n is not None:
-                return name, "%d page%s" % (n, "" if n == 1 else "s")
+                return name, "%d" % n      # الرقم بس: كلمة pages بقت في هيدر القايمة مرة واحدة
             if os.path.splitext(f)[1].lower() in OFFICE:
                 st = self.office_state.get(f)
                 return name, ("converting..." if st == "pending" else
@@ -8425,6 +9351,10 @@ if tk is not None:
                 self._sort_pending = False     # سحب بإيده: الترتيب اللي عمله هو اللي يمشي
                 if getattr(self, "_ft", False):
                     self._apply_list()
+                    try:      # الترتيب اتغيّر: نفس القواعد تتحسب من جديد
+                        self._sync_copy_rule()
+                    except Exception:
+                        pass
                     self.lb_files.selection_set(dst)
                 else:
                     self._refresh_files()
@@ -8586,6 +9516,72 @@ if tk is not None:
             except Exception:
                 pass
 
+        def _panel_copies(self, default=1):
+            """الرقم اللي في خانة Copies فوق."""
+            try:
+                return max(1, min(999, int(self.v["copies"].get())))
+            except Exception:
+                return default
+
+        def _set_copies_all(self, n, save=True, snap=True):
+            """خانة Copies بتحط الرقم لكل الملفات في القايمة مرة واحدة، بنفس مخزن نسخ الملف."""
+            if getattr(self, "_copies_busy", False):
+                return 0
+            try:
+                n = max(1, min(999, int(n)))
+            except Exception:
+                return 0
+            files = list(getattr(self, "files", ()) or ())
+            changed = [f for f in files if int(self.file_copies.get(f, 1) or 1) != n]
+            if not changed:
+                return 0
+            if snap:
+                self._snapshot("copies")          # خطوة واحدة: Ctrl+Z يرجّع أرقام كل الملفات
+            for f in changed:
+                self.file_copies[f] = n
+            if save:
+                self.save_now()
+            self._sync_copy_rule()                # نفس قواعد Split by (قفل Full copy)
+            self._apply_list()                    # الأرقام تترسم من مسار الملف
+            try:
+                self._update_total()
+            except Exception:
+                pass
+            return len(changed)
+
+        def _on_panel_copies(self, *a):
+            """اتغيّرت خانة النسخ: نستنى الكتابة تخلص وبعدين نمشي الرقم على كل الملفات."""
+            if getattr(self, "_copies_busy", False):
+                return
+            try:
+                if getattr(self, "_copies_after", None) is not None:
+                    self.after_cancel(self._copies_after)
+            except Exception:
+                pass
+            try:
+                self._copies_after = self.after(400, self._apply_panel_copies)
+            except Exception:
+                self._copies_after = None
+
+        def _apply_panel_copies(self):
+            self._copies_after = None
+            try:
+                self._set_copies_all(self._panel_copies())
+            except Exception:
+                pass
+
+        def _inherit_copies(self, files):
+            """الملفات الجديدة بتاخد عدد النسخ اللي في اللوحة وقت ما اتضافت."""
+            n = self._panel_copies()
+            if n <= 1:
+                return 0
+            k = 0
+            for f in files or ():
+                if int(self.file_copies.get(f, 1) or 1) != n:
+                    self.file_copies[f] = n
+                    k += 1
+            return k
+
         def _copies_for(self, items, files):
             """عدد النسخ لكل ملف بعد التحويل (Word/Excel بيبقى PDF باسم جديد)."""
             out, by_name = {}, {}
@@ -8603,6 +9599,10 @@ if tk is not None:
 
         def _refresh_files(self, sel=None):
             """يرسم القايمة من جديد. sel = رقم الملف اللي يفضل مختار (بدل ما يرجع لأول واحد)."""
+            try:      # قواعد Split by تتبع عدد الملفات: Pages يتفتح تاني لما تفضل القايمة ملف واحد
+                self._sync_copy_rule()
+            except Exception:
+                pass
             if getattr(self, "_ft", False):
                 self._apply_list()
                 self._update_total()
@@ -9344,7 +10344,8 @@ if tk is not None:
             """يشغّل خيط رسم المعاينة في الخلفية (مرة واحدة بس)."""
             if self._pv_thread is not None and self._pv_thread.is_alive():
                 return
-            self._pv_thread = threading.Thread(target=self._pv_worker, daemon=True)
+            self._pv_thread = threading.Thread(target=self._pv_worker, daemon=True,
+                                               name="preview")
             self._pv_thread.start()
 
         def _pv_push(self, jobs, S0, cw, ch):
@@ -9382,8 +10383,10 @@ if tk is not None:
                 page = min(self.cur, len(self.sizes)) if self.sizes else 0
                 self._pv_view_S = dict(S)
                 with self._pv_jobs_lock:
+                    self._pv_rough = ("rough", self.doc_path, self._pv_stamp, page, rw, rh,
+                                      dict(S), gen, key)     # الأول: نسخة سريعة تبان على طول
                     self._pv_view = ("view", self.doc_path, self._pv_stamp, page, rw, rh,
-                                     dict(S), gen, key)
+                                     dict(S), gen, key)      # وبعدها: الرسم الحقيقي المفصّل
                 self._pv_start()
                 self._pv_wake.set()
             except Exception:
@@ -9404,9 +10407,24 @@ if tk is not None:
             self._pv_draw(cw, ch, res)
             return True
 
-        def _pv_swap(self, key, res, gen):
-            """الرسم الحقيقي خلص: بيتخزن، وبيتعرض لو لسه هو المطلوب على الشاشة."""
+        def _pv_swap(self, key, res, gen, stage="crisp"):
+            """الرسم الحقيقي خلص: بيتخزن، وبيتعرض لو لسه هو المطلوب على الشاشة.
+            stage="rough": النسخة السريعة — تتعرض وخلاص، ومكانها مش في كاش الرسم الحقيقي."""
             if not res or res.get("err"):
+                return
+            if stage == "rough":
+                if gen != self._pv_view_gen or key != getattr(self, "_pv_key_now", None):
+                    return
+                try:
+                    out = dict(res)
+                    out["img"] = ImageTk.PhotoImage(res["img"])
+                except Exception:
+                    return
+                self._pv_last_pil = res["img"]      # البديل الجاي يبقى أوضح شوية
+                self.photo = out["img"]
+                cw, ch = self._pv_box()
+                self._pv_draw(cw, ch, out)
+                self._pv_labels(out, getattr(self, "_pv_view_S", None) or {}, cw, len(self.sizes))
                 return
             try:
                 out = dict(res)
@@ -9450,7 +10468,9 @@ if tk is not None:
                 try:
                     job = None
                     with self._pv_jobs_lock:
-                        if self._pv_view is not None:      # اللي على الشاشة أولاً
+                        if self._pv_rough is not None:     # النسخة السريعة الأول، عشان الصفحة تبان
+                            job, self._pv_rough = self._pv_rough, None
+                        elif self._pv_view is not None:    # وبعدها الرسم الحقيقي
                             job, self._pv_view = self._pv_view, None
                         elif self._pv_jobs:
                             job = self._pv_jobs.popleft()
@@ -9466,6 +10486,9 @@ if tk is not None:
             """رسم ملف واحد في الخلفية (من غير أي لمسة للواجهة)."""
             if job and job[0] == "view":          # الصفحة اللي على الشاشة: ترجع للواجهة عن طريق الطابور
                 self._pv_make_view(job)
+                return
+            if job and job[0] == "rough":         # نسخة سريعة تبان فورًا، والحقيقية بتيجي بعدها
+                self._pv_make_rough(job)
                 return
             _tag, path, stamp, page, cw, ch, S0, gen = job
             if fitz is None or gen != self._pv_gen or self.running:
@@ -9517,7 +10540,8 @@ if tk is not None:
                 sizes = self._pv_sizes(doc, src)
                 page = min(max(1, page), max(1, len(sizes)))
                 numbered = bool(S.get("number")) and self._doc_needs_numbers(doc, path)
-                res = preview_render(doc, sizes, page, S, cw, ch, numbered=numbered)
+                with slow_op(self.q.put, "preview render"):
+                    res = preview_render(doc, sizes, page, S, cw, ch, numbered=numbered)
                 if res and not res.get("err"):
                     res["_px"] = int(res["img"].width) * int(res["img"].height)
                 else:
@@ -9533,6 +10557,42 @@ if tk is not None:
             try:
                 if gen == self._pv_view_gen:       # المستخدم ما اتحركش: الواجهة تستلمها
                     self.q.put(("pv", key, res, gen))
+            except Exception:
+                pass
+
+        def _pv_make_rough(self, job):
+            """نسخة سريعة من الصفحة اللي على الشاشة: من غير تكبير زيادة ولا تحسين، تبان فورًا."""
+            (_tag, path, stamp, page, cw, ch, S, gen, key) = job
+            doc = None
+            res = None
+            try:
+                if fitz is None or gen != self._pv_view_gen or self.running:
+                    return
+                if not path or file_stamp(path) != stamp:
+                    return
+                src = self._pv_src(path)
+                if not src:
+                    return
+                with slow_op(self.q.put, "preview rough render"):
+                    doc = open_doc(src)
+                    sizes = self._pv_sizes(doc, src)
+                    page = min(max(1, page), max(1, len(sizes)))
+                    res = preview_render(doc, sizes, page, S, cw, ch, rough=True)
+                if res and not res.get("err"):
+                    res["_px"] = int(res["img"].width) * int(res["img"].height)
+                else:
+                    res = None
+            except Exception:
+                res = None
+            finally:
+                if doc is not None:
+                    try:
+                        doc.close()
+                    except Exception:
+                        pass
+            try:
+                if gen == self._pv_view_gen:       # المستخدم ما اتحركش: الواجهة تستلمها
+                    self.q.put(("pv", key, res, gen, "rough"))
             except Exception:
                 pass
 
@@ -9558,6 +10618,7 @@ if tk is not None:
             self._pv_key_now, self._pv_last_pil = None, None
             with self._pv_jobs_lock:
                 self._pv_view = None
+                self._pv_rough = None
             src = self._pv_src(path)
             self._pv_src_used = src
             self._pv_stamp = file_stamp(path) if path else None
@@ -9613,7 +10674,92 @@ if tk is not None:
                 except Exception:
                     pass
                 self._after = None
-            self._after = self.after(120 if delay is None else max(0, int(delay)), self.refresh_preview)
+            self._after = self.after(120 if delay is None else max(0, int(delay)), self._pv_run)
+
+        # ---------- قسم الأداء: إيه اللي بياخد وقت، وإيه اللي بيشغل البرنامج
+        def open_perf(self):
+            """يفتح قسم الأداء. وهو مقفول مفيش مؤقت ولا قراية خالص."""
+            w = getattr(self, "_perf_win", None)
+            if w is not None:
+                try:
+                    w.deiconify()
+                    w.lift()
+                    return
+                except Exception:
+                    self._perf_win = None
+            P = self.pal
+            win = self._perf_win = tk.Toplevel(self)
+            win.title("Performance  (الأداء)")
+            win.geometry("760x430")
+            win.configure(bg=P["BG"])
+            win.transient(self)
+            self._bind_esc_close(win)
+            try:
+                txt = tk.Text(win, wrap="word", bd=0, highlightthickness=0, bg=P["BG"], fg=P["FG"],
+                              font=tkfont.nametofont("TkFixedFont"))
+            except Exception:
+                txt = tk.Text(win, wrap="word", bd=0, bg=P["BG"], fg=P["FG"])
+            sb = ttk.Scrollbar(win, orient="vertical", command=txt.yview)
+            txt.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            txt.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+            self._perf_txt = txt
+            try:
+                win.protocol("WM_DELETE_WINDOW", self.close_perf)
+            except Exception:
+                pass
+            self._perf_fill()
+            self._perf_tick()
+
+        def close_perf(self):
+            """يقفل القسم ويوقف المؤقت: مفيش أي قراية وهو مقفول."""
+            try:
+                if getattr(self, "_perf_after", None) is not None:
+                    self.after_cancel(self._perf_after)
+            except Exception:
+                pass
+            self._perf_after = None
+            w = getattr(self, "_perf_win", None)
+            self._perf_win = None
+            self._perf_txt = None
+            if w is not None:
+                try:
+                    w.destroy()
+                except Exception:
+                    pass
+
+        def _perf_tick(self):
+            """يحدّث القسم كل ثانيتين — بس وهو مفتوح."""
+            self._perf_after = None
+            if getattr(self, "_perf_win", None) is None:
+                return
+            try:
+                self._perf_fill()
+            except Exception:
+                pass
+            if getattr(self, "_perf_win", None) is not None:
+                self._perf_after = self.after(2000, self._perf_tick)
+
+        def _perf_fill(self):
+            txt = getattr(self, "_perf_txt", None)
+            if txt is None:
+                return
+            with PERF["lock"]:
+                rows = list(PERF["rows"])
+                totals = {k: list(v) for k, v in PERF["totals"].items()}
+            body = perf_text(proc_state(), rows, totals)
+            try:
+                txt.configure(state="normal")
+                txt.delete("1.0", "end")
+                txt.insert("1.0", body)
+                txt.configure(state="disabled")
+            except Exception:
+                pass
+
+        def _pv_run(self):
+            """رسم المعاينة المجدول: مقاس بالوقت، ولو خد أكتر من ١٥٠ مللي بيتكتب في اللوج."""
+            with slow_op(lambda s: self.log.insert("end", s + "\n"), "preview refresh"):
+                self.refresh_preview()
 
         def refresh_preview(self):
             self._after = None
@@ -9807,6 +10953,104 @@ if tk is not None:
             """بعد الإرسال: بنفكّ القفل بس. القايمة تفضل زي ما هي لحد ما تمسحها بإيدك."""
             self._sending = False
             self.btn_print.config(state="normal", text="OK  (Print)")
+
+        # ---------- نقل أوامر الطباعة: مكنة وقفت ولسه فيها شغل
+        def _sync_transfer_flag(self):
+            """قيمة الزرار في متغيّر عادي: خيوط الطباعة بتقراه من غير ما تلمس Tk."""
+            try:
+                self._transfer_on = bool(self.v["transfer_jobs"].get())
+            except Exception:
+                self._transfer_on = False
+
+        def _open_recovery(self, printer, jobs=None):
+            """شاشة المكنة اللي وقفت: بس لو زرار «نقل أوامر الطباعة» شغّال."""
+            if not self._transfer_on:
+                return
+            jobs = [j for j in (jobs if jobs is not None else self._tracker.pending(printer))
+                    if j.get("state") != "done"]
+            if not jobs:
+                return
+            w = self._recovery_wins.get(printer)
+            if w is not None:
+                try:
+                    if w.winfo_exists():
+                        w.refresh(jobs)
+                        w.lift()
+                        return
+                except tk.TclError:
+                    pass
+            try:
+                self._recovery_wins[printer] = RecoveryDialog(self, printer, jobs, self._apply_recovery)
+            except Exception:
+                self._recovery_wins.pop(printer, None)
+                self._err_log("recovery window", traceback.format_exc())
+
+        def _transfer_service(self):
+            return JobTransfer(tracker=self._tracker, print_fn=print_job, dm_store=self.dm_store,
+                               cur=max(1, min(self.cur, max(1, len(self.sizes)))), emit=self.q.put,
+                               stop=threading.Event())
+
+        def _apply_recovery(self, printer, mode, target, jobs):
+            """اللي اختاره من الشاشة: إلغاء بس، أو نقل لمكنة تانية.
+            الأمر اللي بدأ يطبع (أو حالته مش معروفة) بيتعلّم للمراجعة اليدوية ومايتبعتش تاني."""
+            go = [j for j in jobs if (j.get("state") or "unstarted") == "unstarted"]
+            review = [j for j in jobs if (j.get("state") or "unstarted") != "unstarted"]
+            if review:
+                self._tracker.mark(printer, [j["jid"] for j in review], review=True,
+                                   note="needs manual review", action="review")
+                for j in review:
+                    if (j.get("state") or "") == "started":
+                        self.q.put("REVIEW: %s  (%d sheet(s) out) - started printing, not re-sent"
+                                   % (j.get("name") or "", int(j.get("pages_printed") or 0)))
+                    else:      # مفيش دليل إنه ما بدأش: نفس المعاملة، بس الكلام بيوضّح السبب
+                        self.q.put("REVIEW: %s  - could not confirm it had not started, not re-sent"
+                                   % (j.get("name") or ""))
+                try:      # علامة على صف المكنة في التقرير
+                    self.report.handle("note", printer, {"note": "%d file(s) need manual review" % len(review)})
+                except Exception:
+                    pass
+            if mode == "move":
+                if not go:
+                    self.q.put("RECOVERY: nothing to move - every file on %s has started printing" % printer)
+                    return
+                self.q.put("RECOVERY: %d file(s) %s -> %s, and cancelling them on %s"
+                           % (len(go), printer, target, printer))
+                threading.Thread(target=self._recovery_move, args=(printer, target, go), daemon=True).start()
+            else:
+                if not jobs:
+                    return
+                self.q.put("RECOVERY: cancelling %d file(s) on %s" % (len(jobs), printer))
+                threading.Thread(target=self._recovery_cancel, args=(printer, jobs), daemon=True).start()
+
+        def _recovery_cancel(self, printer, jobs):
+            """إلغاء أوامر البرنامج على المكنة دي بس، من غير ما تتبعت لمكنة تانية."""
+            res = self._transfer_service().cancel(printer, jobs)
+            ok, bad = res.get("done") or [], res.get("failed") or []
+            if ok:
+                self._tracker.mark(printer, [j["jid"] for j in ok], completed=True, action="cancelled")
+                self.q.put("CANCEL: %d job(s) cancelled on %s" % (len(ok), printer))
+            if bad:
+                self.q.put("CANCEL: %d job(s) not cancelled on %s - they may still print when it comes back"
+                           % (len(bad), printer))
+
+        def _recovery_move(self, printer, target, jobs):
+            """النقل والإلغاء بيبدأوا مع بعض: مفيش واحدة بتستنى التانية."""
+            threads, res = self._transfer_service().move(printer, target, jobs)
+            for t in threads:
+                t.join()
+            snd, can = res.get("send") or {}, res.get("cancel") or {}
+            sent, failed = snd.get("done") or [], snd.get("failed") or []
+            if sent:
+                self._tracker.mark(printer, [j["jid"] for j in sent], completed=True, action="moved")
+                self.q.put("TRANSFER: %d file(s) sent to %s" % (len(sent), target))
+            if failed:
+                self.q.put("TRANSFER: %d file(s) could not be sent to %s" % (len(failed), target))
+            ok, bad = can.get("done") or [], can.get("failed") or []
+            if ok:
+                self.q.put("CANCEL: %d job(s) cancelled on %s" % (len(ok), printer))
+            if bad:
+                self.q.put("CANCEL: %d job(s) not cancelled on %s - they may still print when it comes back"
+                           % (len(bad), printer))
 
         # ---------- Crop: إضافة مساحة حوالين الصفحات
         def open_margins(self):
@@ -10349,7 +11593,9 @@ if tk is not None:
                         Runner(S, items, printers, cur, stop, self.q.put, self.dm_store,
                                copies_by_path=self._copies_for(items, files),
                                mode_for=self._mode_for, printed_mode=self.printed_mode,
-                               price_mode=self.price_mode, orig_by_path=orig_of).run()
+                               price_mode=self.price_mode, orig_by_path=orig_of,
+                               tracker=self._tracker,
+                               recover_enabled=lambda: self._transfer_on).run()
                     finally:
                         for lk in reversed(locks):
                             lk.release()
@@ -11037,7 +12283,10 @@ if tk is not None:
                         if m[0] == "tile" and m[1] in self.tiles:
                             self.set_tile_status(m[1], m[2])
                         elif m[0] == "pv":
-                            self._pv_swap(m[1], m[2], m[3])
+                            self._pv_swap(m[1], m[2], m[3], m[4] if len(m) > 4 else "crisp")
+                        elif m[0] == "slow":
+                            self.log.insert("end", m[1] + "\n")
+                            self.log.yview_moveto(1)
                         elif m[0] == "pages":
                             self.pages[m[1]] = m[2]
                             self._refresh_row(m[1])
@@ -11132,7 +12381,10 @@ class FileTable(tk.Frame):
         self._menu_ids = {}            # رقم رسم كل خلية: تلوينها بس بدل إعادة رسم القايمة
         self._drop_check = None   # (x_root, y_root) -> True لو الماوس فوق خانة Pages
         self._on_drag_out = None  # (رقم الملف) لما الملف يتسحب على خانة Pages
-        self.COPW = 62
+        self.COPW = 40           # خانة النسخ المدمجة: ٤٠ بكسل بدل ٦٢، وارتفاعها ١٦
+        self.HDR = 18            # سطر العناوين فوق القايمة
+        self._hdrbg = "#f2f4f7"  # خلفية سطر العناوين
+        self._hdrfg = "#6b737d"  # لون كلام سطر العناوين
         self._drag_i = None
         self._drag_to = None
         self._drag_y = 0
@@ -11142,7 +12394,8 @@ class FileTable(tk.Frame):
         self.cv = tk.Canvas(self, highlightthickness=1, bd=0, bg=self._bg, width=120,
                             height=max(3, height) * self.ROW,
                             highlightbackground=self._border, highlightcolor=self._border)
-        self.sb = ttk.Scrollbar(self, orient="vertical", command=self._scroll)
+        self.sb = ttk.Scrollbar(self, orient="vertical", command=self._scroll,
+                                style="List.Vertical.TScrollbar")
         self.sb.pack(side="right", fill="y")
         self.cv.pack(side="left", fill="both", expand=True)
         self.cv.bind("<Configure>", lambda e: self._draw())
@@ -11298,7 +12551,8 @@ class FileTable(tk.Frame):
             key = None
         try:
             e = tk.Entry(self.cv, justify="center", relief="solid", bd=1,
-                         font=self._font, bg="#ffffff", fg="#1b3f77")
+                         font=(getattr(self, "_bfont", None) or self._font),
+                         bg="#ffffff", fg="#1b3f77")
         except Exception:
             return
         orig = self._copies[i] if i < len(self._copies) else 1
@@ -11307,7 +12561,8 @@ class FileTable(tk.Frame):
             e.select_range(0, "end")
         except Exception:
             pass
-        e.place(x=int(x1) + 2, y=int(y0) + 3, width=max(30, int(x2 - x1) - 4), height=self.ROW - 6)
+        _mid = (int(y0) + int(y1)) // 2                # الكتابة فوق الخانة المدمجة بالظبط
+        e.place(x=int(x1) + 1, y=_mid - 8, width=max(28, int(x2 - x1) - 2), height=17)
         try:
             e.focus_set()
         except Exception:
@@ -11433,7 +12688,7 @@ class FileTable(tk.Frame):
     def nearest(self, y):
         if not self._rows:
             return 0
-        i = self._first + int(max(0, y) // self.ROW)
+        i = self._first + int(max(0, y - getattr(self, "HDR", 18)) // self.ROW)
         return max(0, min(i, len(self._rows) - 1))
 
     def size(self):
@@ -11534,26 +12789,71 @@ class FileTable(tk.Frame):
                 self._bfont = self._font
             w = cv.winfo_width() or 200
             h = cv.winfo_height() or (self._vis * self.ROW)
-            self._vis = max(1, int(h // self.ROW))
+            hdr = getattr(self, "HDR", 18)             # سطر العناوين فوق القايمة
+            self._vis = max(1, int(max(1, h - hdr) // self.ROW))
             self._clamp()
             n = len(self._rows)
+            ndig = len(str(max(1, n)))          # رقم الملف: الخانة بتوسع لو الرقم ٣ أرقام
+            self._num_w = 24 if ndig <= 2 else (32 if ndig == 3 else 40)
+            nw = self._num_w
+            nx1, nx2 = self.PAD - 2, self.PAD - 2 + nw
+            hf = getattr(self, "_bfont", None) or self._font
+            hbg = getattr(self, "_hdrbg", "#f2f4f7")
+            hfg = getattr(self, "_hdrfg", "#6b737d")
+            # عمود الصفحات: عرضه بيتحسب مرة واحدة من أوسع نص، فالأرقام وخانة النسخ
+            # ثابتة المكان في كل الصفوف وفي سطر العناوين، على أي عرض للقايمة
+            tdig, tstat = 0, ""
+            for (_nm, _tl) in self._rows:
+                if not _tl:
+                    continue
+                if _tl.isdigit():
+                    tdig = max(tdig, len(_tl))
+                elif len(_tl) > len(tstat):
+                    tstat = _tl
+            try:
+                twid = hf.measure("8" * tdig) if tdig else 0
+                if tstat:
+                    twid = max(twid, hf.measure(tstat))
+                tailw = max(26, int(twid) + 2, hf.measure("PAGES") + 2)   # العمود بيسع عنوانه
+            except Exception:
+                tailw = max(26, 8 * max(tdig, len(tstat)) + 2)
+            rx = w - self.PAD                          # آخر عمود الصفحات: زي ما كان
+            cb2 = rx - tailw - 10                      # خانة النسخ: شمال عمود الصفحات
+            cb1 = cb2 - self.COPW
+            show_box = bool(self._copies) and cb1 > 140
+            name0 = nx2 + 4 + 16 + 6                   # أول الاسم بعد خانة النوع
+            self._hdr_cols = (hdr, nx1, nx2, cb1, cb2, rx, show_box, tailw, name0)
+            # ---- سطر العناوين: بيتكتب مرة واحدة، وبيتحرك مع الصفوف زي أي صف
+            cv.create_rectangle(0, 0, w, hdr, fill=hbg, outline="")
+            cv.create_text((nx1 + nx2) / 2.0, hdr // 2, text="#", font=hf, fill=hfg)
+            cv.create_text(name0, hdr // 2, text="FILE", anchor="w", font=hf, fill=hfg)
+            cv.create_text(rx, hdr // 2, text="PAGES", anchor="e", font=hf, fill=hfg)
+            if show_box:      # آخر الخانة: ما يتلاقاش مع PAGES على أي عرض
+                cv.create_text(cb2, hdr // 2, text="COPIES", anchor="e", font=hf, fill=hfg)
+            cv.create_line(0, hdr, w, hdr, fill=self._border)
             for k in range(self._vis):
                 i = self._first + k
                 if i >= n:
                     break
-                y0, y1 = k * self.ROW, (k + 1) * self.ROW
+                y0, y1 = hdr + k * self.ROW, hdr + (k + 1) * self.ROW
                 if i in self._sel:
                     cv.create_rectangle(0, y0, w, y1, fill=self._selbg, outline="")
                 name, tail = self._rows[i]
                 done = bool(self._done[i]) if i < len(self._done) else False
                 fg = "#b6bcc4" if done else (self._selfg if i in self._sel else self._fg_over.get(i, self._fg))
                 mid = (y0 + y1) // 2
-                name_x = self.PAD
+                # رقم الملف: مكانه في القايمة زي ما هو شايفها — ١..ن من غير فجوات
+                nw = getattr(self, "_num_w", 24)
+                nx1, nx2 = self.PAD - 2, self.PAD - 2 + nw
+                cv.create_rectangle(nx1, mid - 8, nx2, mid + 8, fill=self._bg, outline=self._border)
+                cv.create_text((nx1 + nx2) / 2.0, mid, text=str(i + 1),
+                               font=getattr(self, "_bfont", self._font), fill=fg)
+                name_x = nx2 + 4                 # خلية النوع بعد الرقم بـ ٤ بكسل
                 kind = self._kinds[i] if i < len(self._kinds) else ""
                 if kind:
                     col = KIND_COLORS.get(kind, "#9aa3ad")   # نفس ألوان لافته النوع
                     ch = KIND_LETTERS.get(kind, "?")
-                    bx1, bx2 = self.PAD - 2, self.PAD + 14
+                    bx1, bx2 = name_x, name_x + 16
                     cv.create_rectangle(bx1, mid - 8, bx2, mid + 8, fill=col, outline=col)
                     cv.create_text((bx1 + bx2) / 2.0, mid, text=ch,
                                    font=getattr(self, "_bfont", self._font), fill="#ffffff")
@@ -11567,35 +12867,28 @@ class FileTable(tk.Frame):
                     self._done_hits[i] = (dx1, dx2, y0, y1)
                     name_x = dx2 + 6
                 nf = getattr(self, "_namefont", self._font)     # خط فيه عربي: الاسم والعدّاد
-                try:
-                    tw = nf.measure(tail) if tail else 0
-                except Exception:
-                    tw = 60
-                right = w - self.PAD - (tw + 12 if tail else 0)  # الاسم ما يعديش عدد الصفحات
+                right = rx - tailw - 12                   # الاسم ما يعديش عمود الصفحات
                 box = None
-                if i < len(self._copies):
-                    x2 = w - self.PAD - tw - 16
-                    x1 = x2 - self.COPW
-                    if x1 > 140:
-                        box = (x1, x2)
-                        right = min(right, x1 - 10)              # ولا خانة النسخ
+                if show_box and i < len(self._copies):
+                    box = (cb1, cb2)                      # نفس الخانة في كل صف
+                    right = min(right, cb1 - 10)          # ولا خانة النسخ
                 cv.create_text(name_x, mid, text=self._fit_name(name, right - name_x, nf),
                                anchor="w", font=nf, fill=fg)
-                if tail:
-                    cv.create_text(w - self.PAD, mid, text=tail, anchor="e", font=nf, fill=fg)
+                if tail:                                  # رقم الصفحات بس، محاذي لعموده
+                    cv.create_text(rx, mid, text=tail, anchor="e", font=nf, fill=fg)
                 if box:
                     x1, x2 = box
-                    cv.create_rectangle(x1, mid - 10, x2, mid + 10,
+                    cv.create_rectangle(x1, mid - 8, x2, mid + 8,
                                         fill="#ffffff", outline="#9db8dd")
                     cv.create_text((x1 + x2) / 2.0, mid, text=str(self._copies[i]),
-                                   font=self._font, fill="#1b3f77")
+                                   font=hf, fill="#1b3f77")
                     self._copy_hits[i] = (x1, x2, y0, y1)
                 cv.create_line(0, y1, w, y1, fill=self._border)
             self._draw_kind_menu(cv, w, h)   # لافته النوع فوق الصف، جوّه نفس الكانفس
             if self._drag_to is not None and 0 <= self._drag_to < n and self._drag_i is not None:
                 k = self._drag_to - self._first
                 edge = 1 if self._drag_to > self._drag_i else 0
-                ly = max(1, min(h - 1, (k + edge) * self.ROW))
+                ly = max(1, min(h - 1, hdr + (k + edge) * self.ROW))
                 cv.create_line(0, ly, w, ly, fill="#2a6fb0", width=3)
             total = max(1, n)
             self.sb.set(self._first / float(total), min(1.0, (self._first + self._vis) / float(total)))
@@ -11733,7 +13026,7 @@ class FileTable(tk.Frame):
         k = i - self._first
         if not (0 <= k < self._vis):
             return None
-        return k * self.ROW + self.ROW // 2
+        return getattr(self, "HDR", 18) + k * self.ROW + self.ROW // 2
 
     def open_kind_menu(self, i):
         """تفتح لافته النوع على الصف i جوّه القايمة نفسها. ترجع True لو بانت على الشاشة."""
@@ -11779,7 +13072,8 @@ class FileTable(tk.Frame):
         (cell, gap, pad) = (KIND_MENU_CELL, 4, 4)
         bw = pad * 2 + cell                 # 32
         bh = pad * 2 + cell * 3 + gap * 2   # 88
-        x0 = self.PAD + 18                  # لازقة في الحرف: ٤ بكسل بعده
+        _kb = (self._kind_hits or {}).get(self._menu)
+        x0 = (_kb[1] + 4) if _kb else (self.PAD + 18)     # لازقة في الحرف: ٤ بكسل بعده
         if x0 + bw > w - 4:                 # قايمة ضيقة: تفضل جوّه الشاشة
             x0 = max(2, w - 4 - bw)
         top = mid - bh // 2                 # في نص سطر الحرف
