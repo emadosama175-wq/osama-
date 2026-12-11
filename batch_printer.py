@@ -171,7 +171,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "207"
+VERSION = "213"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -1616,6 +1616,9 @@ def preview_render(doc, sizes, cur, S, cw, ch, num_pt=None, numbered=False, roug
             pages = select_pages(S, n, min(cur, n) - 1)
         except ValueError:
             pages = []
+        if not pages:
+            # مفيش صفحة مختارة (مدى فاضي أو غلط): نعرض الصفحة الحالية بدل شاشة بيضة
+            pages = [min(cur, n) - 1]
     eff = effective_sizes(doc, sizes, pages, S) if (pages and doc is not None) else sizes
     land = decide_landscape(eff, pages, S) if pages else False
     Wmm, Hmm = (297, 210) if land else (210, 297)
@@ -1625,11 +1628,13 @@ def preview_render(doc, sizes, cur, S, cw, ch, num_pt=None, numbered=False, roug
     img, zoom = Image.new("RGB", (int(geo.W), int(geo.H)), "white"), ""
     err = False
     ci = min(cur, n) - 1 if n else -1
+    # الصفحة اللي هترسم فعلاً: الحالية لو جوه المدى، وإلا أقرب صفحة في المدى
+    shown = ci if (not pages or ci in pages) else min(pages, key=lambda p: (abs(p - ci), p))
     if pages and doc is not None:
         if numbered and num_pt is None:
             num_pt = cached_text_size(doc, pages)
         for sh in build_sheets(eff, pages, geo, S):
-            hit = [p for p in sh if p["page"] == ci]
+            hit = [p for p in sh if p["page"] == shown]
             if not hit:
                 continue
             try:
@@ -1640,7 +1645,8 @@ def preview_render(doc, sizes, cur, S, cw, ch, num_pt=None, numbered=False, roug
             zoom = "%.2f%%" % (hit[0]["sc"] / (dpi / 72.0) * 100)
             break
     ImageDraw.Draw(img).rectangle([0, 0, img.width - 1, img.height - 1], outline="#444444")
-    return dict(img=img, zoom=zoom, Wmm=Wmm, Hmm=Hmm, size=(eff[ci] if 0 <= ci < n else None), err=err)
+    return dict(img=img, zoom=zoom, Wmm=Wmm, Hmm=Hmm, size=(eff[shown] if 0 <= shown < n else None),
+                err=err, page=(shown + 1), in_range=(shown == ci))
 
 
 def pv_key(path, stamp, page, cw, ch, S):
@@ -1658,7 +1664,7 @@ def pv_key(path, stamp, page, cw, ch, S):
 def _ps_names(cmd):
     out = subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
-        capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=8, stdin=subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return [l.strip() for l in out.stdout.splitlines() if l.strip()]
 
@@ -3362,10 +3368,13 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
                 if progress is not None and isinstance(jid, int) and jid > 0:
                     try:     # خطة الشغل: بيستخدمها التقرير الحي عشان يعرف الماكينة طابعة نسخة كام وصفحة كام
                         _normal = job["bin"] is None
+                        _job_pages = ((len(pages) * copies) if _normal
+                                      else sum(len(sh) for sh in job["sides"]))
                         progress(dict(file=os.path.basename(path), plan=dict(
                             jid=jid, copies=(copies if _normal else 1), together=together,
                             n_sheets=(len(sheets) if _normal else max(1, len(job["sides"]))),
                             total=(total if _normal else len(job["sides"])),
+                            pages=max(1, int(_job_pages or 0)),
                             labels=[sheet_pages_label(x) for x in job["sides"]])))
                     except Exception:
                         pass
@@ -4277,11 +4286,48 @@ def custom_alert_wav(kind="paper"):
     return None
 
 
-def alert_voice_info():
-    """(في صوت؟ عربي؟ اسمه) — للشرح في الإعدادات، من غير ما نغيّر أي حاجة."""
-    info = dict(any=False, arabic=False, name="")
+LANG_ARABIC = 0x01            # البتات الأساسية لأي لغة عربية في أي LCID
+
+
+def is_arabic_lcid(lcid):
+    """أي عربي مش السعودية بس: مصر 0x0C01، السعودية 0x0401، وأي واحدة تانية."""
+    try:
+        return (int(lcid) & 0x3FF) == LANG_ARABIC
+    except Exception:
+        return False
+
+
+def _lang_int(v):
+    """رقم اللغة من قيمة توكن: «0C01» أو «409» (هيكس) أو رقم جاهز."""
+    try:
+        if isinstance(v, int):
+            return v
+        s = str(v or "").strip()
+        if not s:
+            return 0
+        if s.lower().startswith("0x"):
+            return int(s, 16)
+        try:
+            return int(s, 16)          # توكنات الصوت بتخزن اللغة هيكس كنص
+        except ValueError:
+            return int(s, 10)
+    except Exception:
+        return 0
+
+
+def lang_tag(lang):
+    """«0409» / «0C01» — شكل مقروء لرقم اللغة."""
+    try:
+        return "%04X" % int(lang)
+    except Exception:
+        return ""
+
+
+def sapi_voice_list():
+    """كل أصوات SAPI5 اللي البرنامج شايفها: [(الاسم، رقم اللغة)]."""
+    out = []
     if not HAS_COM:
-        return info
+        return out
     com = False
     try:
         pythoncom.CoInitialize()
@@ -4290,21 +4336,18 @@ def alert_voice_info():
         pass
     try:
         v = win32client.Dispatch("SAPI.SpVoice")
-        info["any"] = True
-        try:
-            info["name"] = str(v.Voice.GetDescription())
-        except Exception:
-            pass
-        try:
-            ar = v.GetVoices("Language=401", "")      # 401 = عربي
-            if ar.Count > 0:
-                info["arabic"] = True
-                try:
-                    info["name"] = str(ar.Item(0).GetDescription())
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        vs = v.GetVoices("", "")
+        for i in range(int(vs.Count)):
+            tok = vs.Item(i)
+            try:
+                nm = str(tok.GetDescription())
+            except Exception:
+                nm = ""
+            try:
+                lang = _lang_int(tok.GetAttribute("Language"))
+            except Exception:
+                lang = 0
+            out.append((nm, lang))
     except Exception:
         pass
     finally:
@@ -4313,7 +4356,208 @@ def alert_voice_info():
                 pythoncom.CoUninitialize()
             except Exception:
                 pass
+    return out
+
+
+def _read_voice_tokens(hive, sub):
+    """يقرأ أسماء الأصوات وأرقام لغتها من الريجستري. قراية بس، مش بيكتب حاجة."""
+    out = []
+    try:
+        import winreg
+    except Exception:
+        return out
+    for view in (getattr(winreg, "KEY_WOW64_64KEY", 0), 0):
+        got = []
+        try:
+            root = winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | view)
+        except Exception:
+            continue
+        try:
+            i = 0
+            while True:
+                try:
+                    name = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                i += 1
+                try:
+                    k = winreg.OpenKey(root, name)
+                except Exception:
+                    continue
+                try:
+                    try:
+                        disp = str(winreg.QueryValueEx(k, "")[0] or name)
+                    except Exception:
+                        disp = name
+                    lang = 0
+                    try:
+                        lang = _lang_int(winreg.QueryValueEx(k, "Language")[0])
+                    except Exception:
+                        lang = 0
+                    if not lang:
+                        try:
+                            ak = winreg.OpenKey(k, "Attributes")
+                            try:
+                                lang = _lang_int(winreg.QueryValueEx(ak, "Language")[0])
+                            finally:
+                                try:
+                                    winreg.CloseKey(ak)
+                                except Exception:
+                                    pass
+                        except Exception:
+                            lang = 0
+                    got.append((disp, lang))
+                finally:
+                    try:
+                        winreg.CloseKey(k)
+                    except Exception:
+                        pass
+        finally:
+            try:
+                winreg.CloseKey(root)
+            except Exception:
+                pass
+        if got:
+            return got
+        out = got
+    return out
+
+
+def onecore_voice_list():
+    """أصوات OneCore (اللي بتنزل من Settings > Time & language > Speech)."""
+    out = []
+    try:
+        import winreg
+    except Exception:
+        return out
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for nm, lang in _read_voice_tokens(hive, r"SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens"):
+            if (nm, lang) not in out:
+                out.append((nm, lang))
+    return out
+
+
+def sapi_registry_voices():
+    """أصوات SAPI من الريجستري — بديل لو COM مش شايف حاجة."""
+    out = []
+    try:
+        import winreg
+    except Exception:
+        return out
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for nm, lang in _read_voice_tokens(hive, r"SOFTWARE\Microsoft\Speech\Voices\Tokens"):
+            if (nm, lang) not in out:
+                out.append((nm, lang))
+    return out
+
+
+def voice_names(lst):
+    """[(اسم، لغة)] → «Microsoft Zira Desktop [0409]، …»"""
+    out = []
+    for nm, lang in (lst or []):
+        nm = str(nm or "").strip()
+        if not nm:
+            continue
+        out.append("%s [%s]" % (nm, lang_tag(lang)) if lang else nm)
+    return u"، ".join(out)
+
+
+def alert_voice_info():
+    """(في صوت؟ عربي؟ اسمه) + كل اللي البرنامج شايفه من SAPI و OneCore — من غير ما نغيّر حاجة."""
+    info = dict(any=False, arabic=False, name="", sapi=[], onecore=[],
+                ar_sapi="", ar_onecore="")
+    sapi = sapi_voice_list()
+    if not sapi:
+        sapi = sapi_registry_voices()
+    info["sapi"] = sapi
+    info["any"] = bool(sapi)
+    for nm, lang in sapi:
+        if is_arabic_lcid(lang):
+            info["arabic"] = True
+            info["ar_sapi"] = nm
+            info["name"] = nm
+            break
+    if not info["name"]:
+        for nm, lang in sapi:
+            if nm:
+                info["name"] = nm
+                break
+    one = onecore_voice_list()
+    info["onecore"] = one
+    for nm, lang in one:
+        if is_arabic_lcid(lang):
+            info["ar_onecore"] = nm
+            break
     return info
+
+
+VOICE_INFO = None             # آخر نتيجة معروفة عن الأصوات
+VOICE_INFO_AT = 0.0
+VOICE_INFO_THREAD = None
+VOICE_INFO_LOCK = threading.Lock()
+
+
+def voice_info_cached(max_age=180.0):
+    """آخر نتيجة محفوظة عن الأصوات — من غير أي شغل. None معناها لسه مفيش."""
+    try:
+        with VOICE_INFO_LOCK:
+            if VOICE_INFO is not None and (time.time() - VOICE_INFO_AT) < max_age:
+                return dict(VOICE_INFO)
+    except Exception:
+        pass
+    return None
+
+
+def voice_info_async(cb=None, max_age=180.0):
+    """يرجّع اللي معروف على طول، ويحسب في الخلفية لو مفيش أو قديم.
+    عمره ما بيوقف الواجهة: قراية الأصوات فيها COM وريجستري، ودي حاجة تتعمل بره خيط الواجهة."""
+    global VOICE_INFO, VOICE_INFO_AT, VOICE_INFO_THREAD
+    hit = voice_info_cached(max_age)
+    try:
+        with VOICE_INFO_LOCK:
+            busy = VOICE_INFO_THREAD is not None and VOICE_INFO_THREAD.is_alive()
+            start = (hit is None and not busy)
+
+            def work():
+                global VOICE_INFO, VOICE_INFO_AT
+                info = None
+                try:
+                    info = alert_voice_info()
+                except Exception:
+                    info = None
+                if info is not None:
+                    try:
+                        with VOICE_INFO_LOCK:
+                            VOICE_INFO = info
+                            VOICE_INFO_AT = time.time()
+                    except Exception:
+                        pass
+                try:
+                    if cb is not None:
+                        cb(info)
+                except Exception:
+                    pass
+
+            if start:
+                th = threading.Thread(target=work, daemon=True, name="voice-info")
+                VOICE_INFO_THREAD = th
+                th.start()
+    except Exception:
+        pass
+    return hit
+
+
+def voice_info_here():
+    """في خيط الواجهة: بيرجّع المحفوظ بس. في خيط تاني: مسموح يقرا بنفسه."""
+    hit = voice_info_cached()
+    if hit is not None:
+        return hit
+    try:
+        if threading.current_thread() is not threading.main_thread():
+            return alert_voice_info()
+    except Exception:
+        pass
+    return None
 
 
 def _fill_printer(text, names):
@@ -4327,22 +4571,171 @@ def _fill_printer(text, names):
 
 
 def make_sapi_voice():
-    """(الصوت، عربي؟) من ويندوز نفسه. (None, False) لو مفيش صوت خالص."""
+    """(الصوت، عربي؟) من ويندوز نفسه — بيدوّر على أي صوت عربي، أي بلد.
+    (None, False) لو مفيش صوت خالص."""
     if not HAS_COM:
         return None, False
     try:
         v = win32client.Dispatch("SAPI.SpVoice")
     except Exception:
         return None, False
-    arabic = False
     try:
-        ar = v.GetVoices("Language=401", "")      # 401 = عربي
-        if ar.Count > 0:
-            v.Voice = ar.Item(0)
-            arabic = True
+        vs = v.GetVoices("", "")
+        for i in range(int(vs.Count)):
+            tok = vs.Item(i)
+            try:
+                lang = _lang_int(tok.GetAttribute("Language"))
+            except Exception:
+                lang = 0
+            if is_arabic_lcid(lang):
+                try:
+                    v.Voice = tok
+                    return v, True
+                except Exception:
+                    pass
     except Exception:
-        arabic = False
-    return v, arabic
+        pass
+    return v, False
+
+
+# ---------- كلام OneCore: الصوت العربي اللي بينزل من Settings > Time & language > Speech
+OC_CACHE = {}                 # (النص، الصوت) -> مسار WAV جاهز
+OC_DEAD = ""                  # لو فشل: السبب — وما نعيدش المحاولة في الجلسة
+OC_LOCK = threading.Lock()
+
+OC_PS1 = u'''param([string]$TextFile, [string]$OutFile, [string]$Voice)
+$ErrorActionPreference = "Stop"
+$txt = [System.IO.File]::ReadAllText($TextFile, [System.Text.Encoding]::UTF8)
+Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
+$null = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.DataReader, Windows.Storage.Streams, ContentType = WindowsRuntime]
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and
+    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Await($op, $type) {
+    $t = $asTask.MakeGenericMethod($type).Invoke($null, @($op))
+    $t.Wait(-1) | Out-Null
+    $t.Result
+}
+$synth = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType = WindowsRuntime]::new()
+if ($Voice) {
+    $v = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.DisplayName -like ("*" + $Voice + "*") } | Select-Object -First 1
+    if ($v -ne $null) { $synth.Voice = $v }
+}
+$stream = Await ($synth.SynthesizeTextToStreamAsync($txt)) ([Windows.Media.SpeechSynthesis.SpeechSynthesisStream])
+$size = [uint32]$stream.Size
+$reader = [Windows.Storage.Streams.DataReader, Windows.Storage.Streams, ContentType = WindowsRuntime]::new($stream)
+$null = Await ($reader.LoadAsync($size)) ([uint32])
+$bytes = New-Object "byte[]" $size
+$reader.ReadBytes($bytes)
+[System.IO.File]::WriteAllBytes($OutFile, $bytes)
+$reader.Dispose()
+$stream.Dispose()
+Write-Output "OK"
+'''
+
+
+def oc_cache_dir():
+    d = os.path.join(tempfile.gettempdir(), "BatchPrinter_voices")
+    try:
+        if not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+    except Exception:
+        return ""
+    return d
+
+
+def oc_script_path():
+    """سكريبت PowerShell اللي بيستخدم WinRT — بيتكتب مرة واحدة في مجلد مؤقت."""
+    d = oc_cache_dir()
+    if not d:
+        return ""
+    p = os.path.join(d, "synth.ps1")
+    try:
+        if os.path.isfile(p) and os.path.getsize(p) > 200:
+            return p
+        with io.open(p, "w", encoding="utf-8-sig") as f:
+            f.write(OC_PS1)
+    except Exception:
+        return ""
+    return p
+
+
+def oc_key(text, voice):
+    s = (str(text or "") + "|" + str(voice or "")).encode("utf-8")
+    try:
+        import hashlib
+        return hashlib.md5(s).hexdigest()[:16]
+    except Exception:
+        return "%08x" % (zlib.crc32(s) & 0xFFFFFFFF)
+
+
+def _oc_trim(d):
+    """ما نسيّبش ملفات صوت كتير في المجلد المؤقت."""
+    try:
+        fs = [os.path.join(d, f) for f in os.listdir(d) if f.startswith("v_") and f.endswith(".wav")]
+        if len(fs) > 40:
+            fs.sort(key=lambda p: os.path.getmtime(p))
+            for p in fs[:-40]:
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def onecore_wav(text, voice=""):
+    """يحوّل النص لملف WAV بصوت OneCore (نفس الصوت اللي في Settings > Speech).
+    بيرجّع (المسار، سبب الفشل) — المسار فاضي معناها فشل، والسبب يتكتب في اللوج."""
+    global OC_DEAD
+    if OC_DEAD:
+        return "", OC_DEAD
+    txt = str(text or "").strip()
+    if not txt:
+        return "", "empty text"
+    key = oc_key(txt, voice)
+    hit = OC_CACHE.get(key)
+    if hit and os.path.isfile(hit):
+        return hit, ""
+    d = oc_cache_dir()
+    scr = oc_script_path()
+    if not d or not scr:
+        OC_DEAD = "no temp folder for the voice file"
+        return "", OC_DEAD
+    out = os.path.join(d, "v_%s.wav" % key)
+    tf = os.path.join(d, "t_%s.txt" % key)
+    try:
+        with io.open(tf, "w", encoding="utf-8") as f:
+            f.write(txt)
+    except Exception as e:
+        return "", "cannot write text: %s" % e
+    cmd = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+           "-File", scr, "-TextFile", tf, "-OutFile", out]
+    if voice:
+        cmd += ["-Voice", str(voice)]
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=30, stdin=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception as e:
+        OC_DEAD = "powershell did not run: %s" % e
+        return "", OC_DEAD
+    err = (getattr(p, "stderr", b"") or b"").decode("utf-8", "replace").strip()
+    if not os.path.isfile(out) or os.path.getsize(out) < 1000:
+        why = (err.splitlines()[-1] if err else "exit %s" % getattr(p, "returncode", "?"))
+        OC_DEAD = "WinRT speech failed: %s" % why[:200]
+        return "", OC_DEAD
+    try:
+        with io.open(out, "rb") as f:
+            if f.read(4) != b"RIFF":
+                OC_DEAD = "WinRT speech: the file is not a WAV"
+                return "", OC_DEAD
+    except Exception:
+        pass
+    with OC_LOCK:
+        OC_CACHE[key] = out
+    _oc_trim(d)
+    return out, ""
 
 
 class PaperSound(object):
@@ -4362,8 +4755,74 @@ class PaperSound(object):
         self._groups = []         # [("paper", [أسماء])، ("jam", [أسماء])] — اللي بيتقال في المرة
         self._pv = None
         self._tried = False
+        self._log = None          # دالة الكتابة في اللوج (البرنامج بيحددها)
+        self._oc = ""             # صوت OneCore العربي (لو مفيش عربي في SAPI)
+        self._oc_warm = {}        # جمل اتجهّز صوتها في الخلفية
+        self._said_route = False
 
     # ---------- إعداد
+    def set_logger(self, fn):
+        """البرنامج بيدّيه دالة تكتب في اللوج."""
+        self._log = fn
+
+    def _note(self, msg):
+        """سطر واحد في اللوج: البرنامج قال إيه عن الصوت."""
+        try:
+            if self._log:
+                self._log(str(msg))
+        except Exception:
+            pass
+
+    def _route(self, info=None):
+        """هيقرا إزاي: صوت عربي في SAPI، ولا OneCore، ولا مقاطع بس."""
+        try:
+            info = info or voice_info_here() or {}
+        except Exception:
+            info = {}
+        if info.get("arabic"):
+            self._oc = ""
+            return "sapi"
+        if info.get("ar_onecore"):
+            self._oc = str(info["ar_onecore"])
+            return "onecore"
+        self._oc = ""
+        return "clips"
+
+    def _sapi_name(self, voice):
+        try:
+            return str(voice.Voice.GetDescription())
+        except Exception:
+            return "?"
+
+    def _warm(self, text, names):
+        """يجهّز صوت الجملة في الخلفية قبل ما تحتاجها — أول تنبيه ما يستناش التجهيز."""
+        txt = str(text or "").strip()
+        if not txt:
+            return
+        line = _fill_printer(txt, names)
+        if not line or not _has_arabic(line):
+            return
+        if line in self._oc_warm:
+            return
+        self._oc_warm[line] = True
+
+        def work():
+            try:
+                if not self._oc:
+                    self._route()
+                if not self._oc:
+                    return
+                onecore_wav(line, self._oc)
+            except Exception:
+                pass
+            finally:
+                self._oc_warm.pop(line, None)
+
+        try:
+            threading.Thread(target=work, daemon=True, name="voice-warm").start()
+        except Exception:
+            self._oc_warm.pop(line, None)
+
     def _rebuild(self):
         g = []
         if self._names or not self._jam_names:
@@ -4394,10 +4853,12 @@ class PaperSound(object):
     def set_text(self, txt):
         """جملته هو. فاضية = التنبيه الأصلي بالمقاطع زي ما كان."""
         self._text = str(txt or "").strip()
+        self._warm(self._text, self._names)
 
     def set_jam_text(self, txt):
         """جملة الحشر. فاضية = الجملة الافتراضية بنفس الروح."""
         self._jam_text = str(txt or "").strip()
+        self._warm(self._jam_text, self._jam_names)
 
     def start(self):
         with self._lock:
@@ -4496,6 +4957,32 @@ class PaperSound(object):
                 return True
         return True
 
+    def _say_oc(self, line, ev):
+        """بينطق بصوت OneCore: بيجهّز WAV (مرة واحدة وبعد كده من الكاش) وبعدين بيشغّله."""
+        if not self._oc:
+            return False
+        path, err = onecore_wav(line, self._oc)
+        if not path:
+            self._note("Sound: OneCore voice did not work (%s) - going back to the built-in clips" % err)
+            self._oc = ""
+            return False
+        if ev.is_set():
+            return True
+        return self._play_file(path, ev)
+
+    def _speak(self, voice, arabic, line, ev, secs=None):
+        """ينطق سطر واحد: SAPI الأول، وبعده OneCore. False معناها مفيش صوت يقرا السطر ده."""
+        if voice is not None and (arabic or not _has_arabic(line)):
+            return self._say(voice, line, ev, secs)
+        if self._oc and _has_arabic(line):
+            return self._say_oc(line, ev)
+        return False
+
+    def _can_speak(self, voice, arabic, line):
+        if voice is not None and (arabic or not _has_arabic(line)):
+            return True
+        return bool(self._oc and _has_arabic(line))
+
     def _play_file(self, path, ev):
         """بيشغّل ملف WAV من بره (صوته هو) وبيستنى مدته. False لو مقدرش."""
         if winsound is None or not path:
@@ -4532,9 +5019,9 @@ class PaperSound(object):
         line = _fill_printer(text, names)
         if not line:
             return True
-        if voice is not None and (arabic or not _has_arabic(line)):
+        if self._can_speak(voice, arabic, line):
             secs = min(40.0, 2.5 + len(line) / 11.0)     # على قد طول الجملة
-            if self._say(voice, line, ev, secs):
+            if self._speak(voice, arabic, line, ev, secs):
                 return True
             return False                     # الصوت وقع: من هنا ورايح التنبيه الأصلي
         # مفيش صوت عربي على الجهاز: منقراهاش بالإنجليزي عشان ما تطلعش كلام مش مفهوم
@@ -4571,9 +5058,9 @@ class PaperSound(object):
         if ev.is_set():
             return True
         line = jam_default_text(names)
-        if voice is not None and (arabic or not _has_arabic(line)):
+        if self._can_speak(voice, arabic, line):
             secs = min(40.0, 2.5 + len(line) / 11.0)
-            if self._say(voice, line, ev, secs):
+            if self._speak(voice, arabic, line, ev, secs):
                 return True
             self._jam_beeps(ev)
             return False
@@ -4663,8 +5150,13 @@ class PaperSound(object):
         elif custom_alert_wav(kind):
             res = "file"
         else:
-            info = alert_voice_info()
-            if not info.get("any") or (_has_arabic(txt) and not info.get("arabic")):
+            info = voice_info_cached()      # اللي معروف بس: مفيش قراية أصوات على خيط الواجهة
+            if info is None:
+                voice_info_async()          # نحسبها في الخلفية للمرة الجاية
+                res = "voice"               # ما نقولش «مفيش صوت» واحنا لسه مش عارفين
+            elif not info.get("any") and not info.get("ar_onecore"):
+                res = "no_arabic"
+            elif _has_arabic(txt) and not info.get("arabic") and not info.get("ar_onecore"):
                 res = "no_arabic"
 
         def work():
@@ -4679,6 +5171,8 @@ class PaperSound(object):
                     voice, arabic = make_sapi_voice()
                 except Exception:
                     voice, arabic = None, False
+                if not self._oc:
+                    self._route()
                 self._preview_round(kind, ev, voice, arabic, txt, nm)
             except Exception:
                 pass
@@ -4716,6 +5210,23 @@ class PaperSound(object):
                         voice, arabic = make_sapi_voice()
                     except Exception:
                         voice, arabic = None, False
+                    if not self._said_route:
+                        self._said_route = True
+                        try:
+                            if arabic:
+                                self._note("Sound: Arabic SAPI voice \"%s\" - reading your sentence."
+                                           % self._sapi_name(voice))
+                            else:
+                                r = self._route()
+                                if r == "onecore":
+                                    self._note("Sound: OneCore voice \"%s\" (Windows speech) - "
+                                               "the sentence is made once as a WAV and then played."
+                                               % self._oc)
+                                else:
+                                    self._note("Sound: no Arabic voice found (%s) - using the built-in clips."
+                                               % (self._sapi_name(voice) if voice is not None else "no voice"))
+                        except Exception:
+                            pass
                 t0 = time.time()
                 try:
                     ok = self._round_all(ev, voice, arabic)
@@ -5535,7 +6046,8 @@ class ReportModel:
                 r["src"] = d.get("src", "")
                 r.update(state="printing", phys_ok=True, file=d["file"], file_i=d["file_i"], copy=d["copy"],
                          copies=d["copies"], page=d["page"], done=d["done"], total=d["total"],
-                         phys_frac=d.get("frac", 0.0), phys_sheets=d.get("printed_all", 0),
+                         phys_frac=d.get("frac", 0.0),
+                         phys_sheets=d.get("printed_sheets", d.get("printed_all", 0)),
                          phys_files=d.get("files_done", 0))
                 if r["t0"] is None:
                     r["t0"] = now
@@ -5831,6 +6343,7 @@ class Runner:
             host, c0 = None, None
         idle_since = None                 # آخر مرة كان فيه شغل في الطابور
         last_count, stable_since = None, None
+        logged_src = None                 # مصدر أرقام التقرير الحي: بنقوله مرة واحدة في اللوج
         last_off_check = 0.0              # آخر مرة سألنا المكنة: إنت شغالة ولا أوفلاين؟
         while not self.stop.is_set():
             with slow_op(self.emit, "watch %s" % printer):
@@ -5846,6 +6359,8 @@ class Runner:
                     idle_since = now
                 snap = list(plans)
                 done_all = total_all = files_done = left = 0
+                pages_all = 0              # الصفحات اللي خرجت من كل الأوامر (الورق بيتحوّل لصفحات)
+                pages_by_jid = {}
                 note, cur = "", None
                 info_by_jid = {}           # لكل أمر: لسه في الطابور؟ كام صفحة طلعت منه؟ قبله شغل؟
                 head_jid = None            # أول أمر لسه ما خلصش: هو اللي ممكن يكون بيطبع دلوقتي
@@ -5855,6 +6370,9 @@ class Runner:
                         seen.add(pl["jid"])
                     if j is not None and not (j["Status"] & DONE_JOB):
                         p = max(0, min(int(j.get("PagesPrinted", 0) or 0), pl["total"]))
+                        pp = max(0, min(int(j.get("PagesPrinted", 0) or 0),
+                                        int(pl.get("pages") or pl["total"])))
+                        pages_by_jid[pl["jid"]] = pp
                         left += 1
                         first_seen.setdefault(pl["jid"], now)
                         if cur is None:
@@ -5867,17 +6385,24 @@ class Runner:
                         # يا إما الطابعة مشغولة بشغل تاني، يا إما الشغل لسه ماوصلش للطابور
                         left += 1
                         p = 0
+                        pages_by_jid[pl["jid"]] = 0
                         info_by_jid[pl["jid"]] = dict(in_queue=True, pages_printed=0, completed=False,
                                                       ahead=head_jid is not None)
                     else:
                         p = pl["total"]
+                        pages_by_jid[pl["jid"]] = int(pl.get("pages") or pl["total"])
                         files_done += 1
                         info_by_jid[pl["jid"]] = dict(in_queue=False, pages_printed=pl["total"], completed=True)
                     if pl["jid"] in info_by_jid and not info_by_jid[pl["jid"]]["completed"] and head_jid is None:
                         head_jid = pl["jid"]
                     done_all += p
                     total_all += pl["total"]
+                    pages_all += pages_by_jid.get(pl["jid"], p)
                 d = dict(left=left, note=note, numbers=False, src="send")
+                # البلات بيتكلم ورق، والعدّاد/الدرايفر بيتكلموا صفحات: بنحوّل في مكان واحد
+                _pages_all = sum(int(pl.get("pages") or pl["total"]) for pl in snap) or 0
+                _sheets_all = sum(int(pl["total"] or 0) for pl in snap) or 0
+                _ratio = (_pages_all / float(_sheets_all)) if _sheets_all else 1.0
                 p_all, src_name = None, ""
                 if snap and host and c0 is not None:      # عدّاد المكنة: طلب مشترك كل ٣ ثواني على الأكثر
                     c = snmp_shared([host]).get(host)
@@ -5886,31 +6411,41 @@ class Runner:
                 counter_map = None        # كام ورقة من كل أمر خرجت من المكنة (من عدّادها)
                 if p_all is not None:
                     idx, base = 0, 0
-                    while idx < len(snap) - 1 and p_all - base >= snap[idx]["total"]:
-                        base += snap[idx]["total"]
+                    while idx < len(snap) - 1 and p_all - base >= int(snap[idx].get("pages") or snap[idx]["total"]):
+                        base += int(snap[idx].get("pages") or snap[idx]["total"])
                         idx += 1
                     pl = snap[idx]
-                    p = max(0, min(p_all - base, pl["total"]))
+                    pl_pages0 = int(pl.get("pages") or pl["total"])
+                    p_pages = max(0, min(p_all - base, pl_pages0))          # صفحات الأمر الحالي
+                    p = max(0, min(int(round(p_pages / _ratio)) if _ratio else p_pages, pl["total"]))
                     counter_map = {}
                     for k, plx in enumerate(snap):
                         counter_map[plx["jid"]] = (plx["total"] if k < idx else (p if k == idx else 0))
+                    pl_pages = int(pl.get("pages") or pl["total"])
                     i = max(0, min(p, pl["total"] - 1))
-                    est = total_all + max(0, n_files - len(snap)) * (total_all / float(len(snap)))
+                    est_pages = _pages_all + max(0, n_files - len(snap)) * (
+                        _pages_all / float(len(snap)) if snap else 0)
                     d.update(numbers=True, src=src_name, file=pl["file"], file_i=pl["file_i"],
                              copies=pl["copies"],
                              copy=copy_position(i, pl["n_sheets"], pl["copies"], pl["together"])[0],
-                             page=pl["labels"][i] if i < len(pl["labels"]) else "", done=p,
-                             total=pl["total"], frac=(p_all / est) if est else 0.0,
-                             printed_all=p_all, files_done=idx)
+                             page=pl["labels"][i] if i < len(pl["labels"]) else "", done=p_pages,
+                             total=pl_pages, frac=(p_all / est_pages) if est_pages else 0.0,
+                             printed_all=p_all, printed_sheets=int(round(p_all / _ratio)) if _ratio else p_all,
+                             files_done=idx)
                 elif cur is not None and not cur[2]:          # مفيش عدّاد: أرقام الدرايفر
                     pl, p = cur[0], cur[1]
+                    pp = pages_by_jid.get(pl["jid"], p)          # الصفحات الحقيقية للأمر الحالي
+                    pl_pages = int(pl.get("pages") or pl["total"])
                     i = max(0, min(p, pl["total"] - 1))
-                    est = total_all + max(0, n_files - len(snap)) * (total_all / float(len(snap)))
+                    est_pages = _pages_all + max(0, n_files - len(snap)) * (
+                        _pages_all / float(len(snap)) if snap else 0)
                     d.update(numbers=True, file=pl["file"], file_i=pl["file_i"], copies=pl["copies"],
                              copy=copy_position(i, pl["n_sheets"], pl["copies"], pl["together"])[0],
-                             page=pl["labels"][i] if i < len(pl["labels"]) else "", done=p,
-                             total=pl["total"], frac=(done_all / est) if est else 0.0,
-                             printed_all=done_all, files_done=files_done, src="driver")
+                             page=pl["labels"][i] if i < len(pl["labels"]) else "", done=pp,
+                             total=pl_pages, frac=(pages_all / est_pages) if est_pages else 0.0,
+                             printed_all=pages_all,
+                             printed_sheets=int(round(pages_all / _ratio)) if _ratio else pages_all,
+                             files_done=files_done, src="driver")
                 if self.tracker is not None and info_by_jid:
                     # الشغل اللي خلص بيتشال، والباقي بيتحدد: ما بدأش / بدأ يطبع / مش معروف
                     driver_reliable = not (cur is not None and cur[2])
@@ -5928,6 +6463,16 @@ class Runner:
                             off = True      # الطابور نفسه بيقول إن فيه مشكلة (أوفلاين/ورق/عطل)
                         if self.tracker.offline_alert(printer, off):
                             self.emit(("rep", "recover", printer, {"jobs": self.tracker.pending(printer)}))
+                if not logged_src:
+                    logged_src = d.get("src") or "send"
+                    try:
+                        _what = {"printer": "printer counter (SNMP) on %s" % (host or "?"),
+                                 "driver": "driver job pages (spooler)",
+                                 "send": ("sent numbers only - no printer IP/counter" if not host
+                                          else "sent numbers only - counter unreadable")}.get(logged_src, logged_src)
+                        self.emit("Live numbers for %s: %s" % (printer, _what))
+                    except Exception:
+                        pass
                 self.emit(("rep", "phys", printer, d))
             # خلص بجد بس لما الطابور يفضل فاضي شوية والعدّاد يبقى واقف
             if p_all is not None:
@@ -7084,13 +7629,22 @@ if tk is not None:
                 self._refresh_row(p)
             self._refresh_summary()
 
-        def handle(self, kind, printer, d):
+        def handle(self, kind, printer, d, defer=False):
             events = self.model.apply(kind, printer, d)
-            if printer in self.widgets:
-                self._refresh_row(printer)
-            self._refresh_summary()
-            self._schedule_drops()
+            if not defer:
+                self.flush([printer])
             return events
+
+        def flush(self, names=None):
+            """تحديث الجدول مرة واحدة بعد دفعة رسايل الطباعة (أرخص من صف لكل رسالة)."""
+            try:
+                for p in (names or ()):
+                    if p in self.widgets:
+                        self._refresh_row(p)
+                self._refresh_summary()
+                self._schedule_drops()
+            except Exception:
+                pass
 
         def finalize(self, stopped=False):
             events = self.model.finalize(stopped)
@@ -7248,6 +7802,9 @@ if tk is not None:
                 pass
             self.on_apply(self.printer, mode, target, jobs)
 
+    DRAIN_BUDGET = 0.012   # ثانية: أقصى وقت تقضيه الواجهة في قراءة رسايل الخلفية في المرة الواحدة
+    DRAIN_MAX_MSGS = 400   # وأقصى عدد رسايل في المرة الواحدة
+
     class App(BaseTk):
         def __init__(self):
             super().__init__()
@@ -7260,6 +7817,10 @@ if tk is not None:
             # تنبيه الورق: خيار محفوظ في الإعدادات، وبيبدأ شغله مع فتح البرنامج
             self.paper_alert = tk.BooleanVar(value=bool(self.cfg.get("paper_alert", True)))
             self._paper_wins = PaperAlerts(self)
+            try:
+                self._paper_wins._sound.set_logger(self._sound_log)
+            except Exception:
+                pass
             self._paper_mon = None
             self._paper_watch = None      # خيط حركة الماوس/الكيبورد (منفصل عن سؤال المكن)
             self._err_kinds = set()      # أنواع الأخطاء اللي اتقالت له في الجلسة دي: الإشعار مرة واحدة لكل نوع
@@ -7418,6 +7979,7 @@ if tk is not None:
             self.apply_scale(self.size_name)
             self.load_printers()
             self.after(1200, self._paper_boot)      # تنبيه الورق: المراقبة تبدأ مع فتح البرنامج
+            self.after(1600, self._log_voices)      # الأصوات اللي على الجهاز: سطر في اللوج
             self._restore_geometry()
             self.v["handling"].trace_add("write", lambda *a: self._show_handling())
             self._show_handling()
@@ -8005,6 +8567,7 @@ if tk is not None:
                 pass
 
         def open_settings(self):
+            self._log_voices()
             if getattr(self, "_dlg", None) is not None:
                 try:
                     self._dlg.lift()
@@ -8070,8 +8633,9 @@ if tk is not None:
                               "ملف اسمه paper_jam.wav جنب البرنامج، ده اللي هيتشغّل بدل الكلام.",
                       wraplength=580, foreground="#7a7a7a").grid(row=7, column=0, columnspan=3, sticky="w",
                                                                   pady=(2, 0))
-            ttk.Label(f, text=self._voice_note(), wraplength=580, foreground="#7a7a7a").grid(
-                row=8, column=0, columnspan=3, sticky="w", pady=(2, 0))
+            self._voice_note_lbl = ttk.Label(f, text=self._voice_note(), wraplength=580,
+                                             foreground="#7a7a7a")
+            self._voice_note_lbl.grid(row=8, column=0, columnspan=3, sticky="w", pady=(2, 0))
             ttk.Label(f, text="Your options are saved automatically in:").grid(
                 row=9, column=0, columnspan=2, sticky="w", pady=(14, 0))
             ttk.Label(f, text=settings_path(), wraplength=420).grid(row=10, column=0, columnspan=2, sticky="w")
@@ -8346,21 +8910,78 @@ if tk is not None:
             except Exception:
                 pass
 
+        def _voice_found_note(self):
+            """جملة زيادة في رسالة «مفيش صوت عربي»: إيه اللي البرنامج لقاه فعلاً."""
+            try:
+                info = voice_info_cached()
+                if info is None:
+                    voice_info_async()
+                    return ""
+                txt = "\n\nاللي البرنامج شافه:\nSAPI: " + (voice_names(info.get("sapi")) or "مفيش")
+                txt += "\nOneCore: " + (voice_names(info.get("onecore")) or "مفيش")
+                if info.get("ar_onecore"):
+                    txt += ("\n\nوفي صوت عربي في ويندوز اسمه %s، والبرنامج بيستخدمه."
+                            % info["ar_onecore"])
+                return txt
+            except Exception:
+                return ""
+
+        def _sound_log(self, msg):
+            """سطر من محرّك الصوت في اللوج — من خيط تاني، فالكتابة بتمر على الطابور."""
+            try:
+                self.q.put(("slow", str(msg)))
+            except Exception:
+                pass
+
+        def _voices_line(self, info):
+            """سطر واحد بكل صوت ولغته."""
+            try:
+                sapi = "; ".join("%s [%s]" % (n, lang_tag(l)) if l else str(n)
+                                 for n, l in (info.get("sapi") or [])) or "none"
+                one = "; ".join("%s [%s]" % (n, lang_tag(l)) if l else str(n)
+                                for n, l in (info.get("onecore") or [])) or "none"
+                ar = info.get("ar_sapi") or info.get("ar_onecore") or "none"
+                return "Voices: SAPI %s | OneCore %s | Arabic: %s" % (sapi, one, ar)
+            except Exception:
+                return ""
+
+        def _log_voices(self):
+            """سطر الأصوات في اللوج. القراية نفسها في الخلفية — الواجهة ما بتستناهاش."""
+            try:
+                info = voice_info_async(lambda i: self.q.put(("voices", i)))
+                if info is not None:
+                    line = self._voices_line(info)
+                    if line:
+                        self.log.insert("end", line + "\n")
+                        self.log.yview_moveto(1)
+            except Exception:
+                pass
+
         def _voice_note(self):
-            """سطر بيقول له صوته هيتكلم إزاي — قبل ما يعتمد على الجملة."""
+            """سطر بيقول له صوته هيتكلم إزاي، وبعده كل الأصوات اللي البرنامج شافها فعلاً."""
             try:
                 p = custom_alert_wav()
                 if p:
                     return "الصوت: ملف %s اللي جنب البرنامج (أحسن من أي كلام آلي)." % os.path.basename(p)
-                info = alert_voice_info()
+                info = voice_info_async(lambda i: self.q.put(("voices", i)))
+                if info is None:
+                    return ("الصوت: بسأل ويندوز على الأصوات دلوقتي... (لو لسه، اقفل الإعدادات وافتحها تاني)")
                 if info.get("arabic"):
-                    return "الصوت: %s — عربي، فهيقرا جملتك زي ما هي." % (info.get("name") or "صوت ويندوز")
-                if info.get("any"):
-                    return ("مفيش صوت عربي على الجهاز (الموجود: %s)، فجملتك مش هتتقري وهيفضل "
-                            "التنبيه الأصلي يشتغل. حط ملف اسمه paper_alert.wav جنب البرنامج وهيتشغّل بدل الكلام."
-                            % (info.get("name") or "إنجليزي"))
-                return ("الجهاز مفيهوش صوت ويندوز خالص، فهيفضل التنبيه الأصلي يشتغل. "
-                        "حط ملف اسمه paper_alert.wav جنب البرنامج وهيتشغّل بدل الكلام.")
+                    first = ("الصوت: %s — عربي، فهيقرا جملتك زي ما هي."
+                             % (info.get("name") or "صوت ويندوز"))
+                elif info.get("ar_onecore"):
+                    first = ("الصوت: %s (صوت ويندوز العربي) — البرنامج بيحوّل جملتك لصوت مرة واحدة "
+                             "وبعدها بيشغّلها، فأول جملة بتاخد ثانية زيادة." % info["ar_onecore"])
+                elif info.get("any"):
+                    first = ("مفيش صوت عربي على الجهاز (الموجود: %s)، فجملتك مش هتتقري وهيفضل "
+                             "التنبيه الأصلي يشتغل. حط ملف اسمه paper_alert.wav جنب البرنامج وهيتشغّل بدل الكلام."
+                             % (info.get("name") or "إنجليزي"))
+                else:
+                    first = ("الجهاز مفيهوش صوت ويندوز خالص، فهيفضل التنبيه الأصلي يشتغل. "
+                             "حط ملف اسمه paper_alert.wav جنب البرنامج وهيتشغّل بدل الكلام.")
+                return (first + "\n\nالأصوات اللي البرنامج شافها:\nSAPI: "
+                        + (voice_names(info.get("sapi")) or "مفيش")
+                        + "\nOneCore: " + (voice_names(info.get("onecore")) or "مفيش"))
             except Exception:
                 return ""
 
@@ -8385,7 +9006,8 @@ if tk is not None:
                                     "مفيش صوت عربي على الجهاز، فالجملة مش هتتقري.\n\n"
                                     "اللي هتسمعه دلوقتي هو التنبيه الأصلي.\n"
                                     "لو عايز جملتك بصوت حلو: حط ملف اسمه paper_alert.wav جنب "
-                                    "batch_printer.py وهيتشغّل بدل الكلام.", parent=getattr(self, "_dlg", None))
+                                    "batch_printer.py وهيتشغّل بدل الكلام." + self._voice_found_note(),
+                                    parent=getattr(self, "_dlg", None))
 
         def _reset_alert_text(self):
             """يرجّع التنبيه الأصلي."""
@@ -8438,7 +9060,8 @@ if tk is not None:
                                     "مفيش صوت عربي على الجهاز، فالجملة مش هتتقري.\n\n"
                                     "اللي هتسمعه دلوقتي هو اسم المكنة وتلات نغمات.\n"
                                     "لو عايز جملتك بصوت حلو: حط ملف اسمه paper_jam.wav جنب "
-                                    "batch_printer.py وهيتشغّل بدل الكلام.", parent=getattr(self, "_dlg", None))
+                                    "batch_printer.py وهيتشغّل بدل الكلام." + self._voice_found_note(),
+                                    parent=getattr(self, "_dlg", None))
 
         def _reset_jam_text(self):
             """يرجّع جملة الحشر الافتراضية."""
@@ -9531,7 +10154,7 @@ if tk is not None:
             self.lb_files.bind("<<ListboxSelect>>", self._on_file_select)
             self.lb_files.bind("<Double-Button-1>", self._on_file_dblclick)
             # زراير الملفات: كل الزراير تفضل جوه اللافته على أي عرض نافذة. لو المكان ضاق،
-            # آخر زرار ينزل سطر جديد بدل ما يخرج بره اللافته ويختفي (استبدال و Clear).
+            # آخر زرار ينزل سطر جديد بدل ما يخرج بره اللافته ويختفي (Clear).
             self._fb = ttk.Frame(fl, height=28)
             self._fb.grid(row=2, column=0, columnspan=5, sticky="ew", padx=2, pady=(0, 4))
             try:
@@ -9542,18 +10165,27 @@ if tk is not None:
                 ttk.Button(self._fb, text="Add Files", command=self.add_files, width=10),
                 ttk.Button(self._fb, text="Add Folder", command=self.add_folder, width=10),
                 ttk.Button(self._fb, text="Remove", command=self.remove_sel, width=10),
-                ttk.Button(self._fb, text="استبدال", command=self.replace_original, width=10),
                 ttk.Button(self._fb, text="Clear", command=self.clear, width=10),
             ]
-            self.btn_replace = self._fb_btns[3]
-            self.btn_replace.bind("<Button-3>", self._replace_menu)
-            self._tip(self.btn_replace, "يحط مقاس صفحات كل ملف مختار جوه الملف الأصلي نفسه (استبدال، من غير نسخة). "
-                                        "كليك يمين: استبدال بمقاس معيّن زي A4.")
             self._fb_sig = None
             self._fb.bind("<Configure>", self._flow_file_buttons)
             self.after(150, self._flow_file_buttons)
             self.lb_total = ttk.Label(fl, text="Total: 0 pages in 0 files")
             self.lb_total.grid(row=3, column=0, columnspan=5, sticky="w", padx=6, pady=(0, 4))
+            # شريط الشغل في الخلفية: بيظهر لما نضيف ملفات أو نعدّ صفحات أو نحول Office
+            self._busy_reasons, self._busy_txt = set(), ""
+            self._printers_loading = False
+            self._busy_on = False
+            self._count_left = self._count_total = 0
+            self._office_left = self._office_total = 0
+            self._counting = set()
+            self._busy_box = ttk.Frame(fl)
+            self._busy_box.grid(row=4, column=0, columnspan=5, sticky="w", padx=6, pady=(0, 4))
+            self._busy_lbl = ttk.Label(self._busy_box, text="")
+            self._busy_lbl.pack(side="left", padx=(0, 8))
+            self._busy_bar = ttk.Progressbar(self._busy_box, length=120, mode="indeterminate")
+            self._busy_bar.pack(side="left")
+            self._busy_box.grid_remove()
 
             v["autorotate"].set(True)      # شغالين دايمًا ومخفيين
             v["autocenter"].set(True)
@@ -9770,16 +10402,44 @@ if tk is not None:
                     p.grid_remove()
 
         # ---------- الطابعات (مربعات)
-        def load_printers(self):
-            notes = []
-            self.all_printers = list_printers(notes)
+        def load_printers(self, wait=False):
+            """يقرا المكن من ويندوز. القراية نفسها في الخلفية: أول ثانية في البرنامج ما تتعلقش،
+            ولو ويندوز اتأخر (PowerShell مرفوض أو مكنة شبكة مش بترد) الشاشة تفضل شغالة والمكن يوصل لما يوصل."""
+            if getattr(self, "_printers_loading", False) and not wait:
+                return
+            self._printers_loading = True
+
+            def work():
+                notes = []
+                try:
+                    names = list_printers(notes)
+                except Exception as e:
+                    names = []
+                    notes.append("%r" % (e,))
+                try:
+                    dp = default_printer()
+                except Exception:
+                    dp = ""
+                self.q.put(("printers", names, dp, notes))
+
+            try:
+                threading.Thread(target=work, daemon=True, name="printers").start()
+            except Exception:                  # لو الخيط ما اشتغلش: الطريق القديم
+                self._printers_loading = False
+                self._apply_printers(list_printers([]), "", [])
+
+        def _apply_printers(self, names, dp="", notes=()):
+            """يرسم اللي الخلفية لقيته: المربعات والقايمة والمكنة المختارة (على خيط الواجهة)."""
+            self._printers_loading = False
+            notes = list(notes or ())
+            self.all_printers = list(names or [])
             self.printers = [p for p in self.all_printers if p not in self.hidden]
             order = self.cfg.get("printer_order")
             if isinstance(order, list) and order:
                 rank = {n: i for i, n in enumerate(order)}
                 self.printers.sort(key=lambda n: rank.get(n, len(rank)))
             self.cb["values"] = self.printers
-            dp, cur = default_printer(), self.v["printer"].get()
+            cur = self.v["printer"].get()
             self.v["printer"].set(cur if cur in self.printers else
                                   (dp if dp in self.printers else (self.printers[0] if self.printers else "")))
             self.sel &= set(self.printers)
@@ -11016,8 +11676,10 @@ if tk is not None:
         def _classify_async(self):
             """يعرف نوع كل ملف في الخلفية (مستند ولا سلايد) عشان تظهر الحروف في القايمة."""
             try:
+                counting = getattr(self, "_counting", ())
                 todo = [f for f in self.files
-                        if f not in self.kind_override and self.kind_cache.get(f) is None]
+                        if f not in self.kind_override and self.kind_cache.get(f) is None
+                        and f not in counting]
             except Exception:
                 return
             if not todo:
@@ -11608,63 +12270,99 @@ if tk is not None:
 
         # ---------- ملفات
         def add_paths(self, paths):
-            self._snapshot("add")
-            was_empty = not self.files        # أول ملفات في دفعة جديدة
-            added, new = 0, []
-            todo = []
-            for p in paths:
-                p = os.path.abspath(p)
-                if os.path.isdir(p):
+            """يضيف ملفات. التقليب في الفولدرات وفكّ الـ ZIP في الخلفية، والقايمة بتتحدث مرة واحدة."""
+            paths = [p for p in (paths or ()) if p]
+            if not paths:
+                return 0
+            try:
+                self._busy_reasons.add("add")
+                self._busy_sync()
+            except Exception:
+                pass
+
+            def work():
+                items, notes = [], []
+                for p in paths:
                     try:
-                        names = sorted(os.listdir(p))
-                    except Exception as e:   # فولدر مقفول أو مقطوع: نقلب على اللي بعده بدل ما الدفعة كلها تضيع
-                        self._err_log("folder: " + p, "%s: %s" % (type(e).__name__, e))
-                        self._notice_once("folder", "مش عارف أقرا الفولدر\n%s\n%s\n\nالتفاصيل في error_log.txt"
-                                          % (p, e))
+                        p = os.path.abspath(p)
+                    except Exception:
                         continue
-                    todo.extend(os.path.join(p, n) for n in names)
-                else:
-                    todo.append(p)
-            items = []
-            for f in todo:            # ملف مضغوط من الواتساب: نفكّه ونضيف اللي جواه
-                if f.lower().endswith(".zip") and os.path.isfile(f):
-                    got = unzip_files(f)
-                    if got:
-                        items.extend(got)
+                    if os.path.isdir(p):
                         try:
-                            self.log.insert("end", "ZIP %s: %d file(s)\n" % (os.path.basename(f), len(got)))
-                            self.log.yview_moveto(1)
-                        except Exception:
-                            pass
+                            names = sorted(os.listdir(p))
+                        except Exception as e:   # فولدر مقفول أو مقطوع: نقلب على اللي بعده
+                            notes.append(("err", p, "%s: %s" % (type(e).__name__, e)))
+                            continue
+                        todo = [os.path.join(p, n) for n in names]
                     else:
-                        try:
-                            self.log.insert("end", "ZIP %s: مفيش ملفات مفهومة جواه\n" % os.path.basename(f))
-                        except Exception:
-                            pass
-                    continue
-                items.append(f)
-            for f in items:
-                if (os.path.isfile(f) and os.path.splitext(f)[1].lower() in EXTS
-                        and not os.path.basename(f).startswith("~$") and f not in self.files):
-                    self.files.append(f)
-                    new.append(f)
-                    added += 1
-            if added:
+                        todo = [p]
+                    for f in todo:
+                        if f.lower().endswith(".zip") and os.path.isfile(f):
+                            try:                 # ملف مضغوط من الواتساب: نفكّه ونضيف اللي جواه
+                                got = unzip_files(f)
+                            except Exception as e:
+                                notes.append(("zipbad", f, str(e)))
+                                continue
+                            if got:
+                                items.extend(got)
+                                notes.append(("zipok", f, len(got)))
+                            else:
+                                notes.append(("zipbad", f, 0))
+                            continue
+                        items.append(f)
+                self.q.put(("add", items, notes))
+
+            try:
+                threading.Thread(target=work, daemon=True, name="add-files").start()
+            except Exception:
+                self._commit_added(paths, ())
+            return 0
+
+        def _commit_added(self, items, notes=()):
+            """يدخل الملفات اللي الخلفية لقتها في القايمة مرة واحدة، على خيط الواجهة."""
+            for note in (notes or ()):
                 try:
-                    self._inherit_copies(new)      # الملف الجديد ياخد رقم النسخ اللي في اللوحة
+                    if note[0] == "err":
+                        self._err_log("folder: " + note[1], note[2])
+                        self._notice_once("folder", "مش عارف أقرا الفولدر\n%s\n%s\n\nالتفاصيل في error_log.txt"
+                                          % (note[1], note[2]))
+                    elif note[0] == "zipok":
+                        self.log.insert("end", "ZIP %s: %d file(s)\n" % (os.path.basename(note[1]), note[2]))
+                        self.log.yview_moveto(1)
+                    elif note[0] == "zipbad":
+                        self.log.insert("end", "ZIP %s: مفيش ملفات مفهومة جواه\n" % os.path.basename(note[1]))
+                        self.log.yview_moveto(1)
                 except Exception:
                     pass
-                self._smart_off_by_user = False    # دفعة جديدة: نشوف تاني لو محتاجة Smart
-                if was_empty:                      # دفعة جديدة: سؤال البوكلت يتسأل تاني
-                    self._booklet_job_lang = None
-                self._auto_sort_files(by_name=True, force=True)
-                self._refresh_files()
-                self._classify_async()
-                self._count_pages_async(new)
-                self._convert_async([f for f in new if os.path.splitext(f)[1].lower() in OFFICE])
-                self._last_add_ts = time.time()
-                self.after(700, self._ask_slide_early)     # نافذة السلايد تظهر على طول
-            return added
+            was_empty = not self.files        # أول ملفات في دفعة جديدة
+            new = []
+            for f in (items or ()):
+                try:
+                    if (os.path.isfile(f) and os.path.splitext(f)[1].lower() in EXTS
+                            and not os.path.basename(f).startswith("~$") and f not in self.files):
+                        self.files.append(f)
+                        new.append(f)
+                except Exception:
+                    pass
+            if not new:
+                return 0
+            self._snapshot("add")
+            try:
+                self._inherit_copies(new)      # الملف الجديد ياخد رقم النسخ اللي في اللوحة
+            except Exception:
+                pass
+            self._smart_off_by_user = False    # دفعة جديدة: نشوف تاني لو محتاجة Smart
+            if was_empty:                      # دفعة جديدة: سؤال البوكلت يتسأل تاني
+                self._booklet_job_lang = None
+            self._auto_sort_files(by_name=True, force=True)
+            self._refresh_files()
+            # العدّ الأول: هو اللي بيفتح الملف مرة واحدة ويصنّفه، فالتصنيف مش بيفتحه تاني
+            self._count_pages_async(new)
+            self._classify_async()
+            self._convert_async([f for f in new if os.path.splitext(f)[1].lower() in OFFICE])
+            self._last_add_ts = time.time()
+            self.after(700, self._ask_slide_early)     # نافذة السلايد تظهر على طول
+            return len(new)
 
         def _on_drop(self, event):
             self.add_paths(self.tk.splitlist(event.data))
@@ -11854,34 +12552,24 @@ if tk is not None:
                 pass
 
 
-        def _replace_menu(self, event):
-            """كليك يمين على «استبدال»: نفس الاستبدال بمقاس معيّن."""
-            m = tk.Menu(self, tearoff=0)
-            m.add_command(label="استبدال بمقاس الملف نفسه",
-                          command=lambda: self.replace_original())
-            m.add_separator()
-            for lab, wh in _BUILTIN_SIZES.items():
-                m.add_command(label="استبدال بـ " + str(lab).split("  ")[0],
-                              command=lambda w=wh: self.replace_original(w))
-            try:
-                m.tk_popup(event.x_root, event.y_root)
-            finally:
-                try:
-                    m.grab_release()
-                except Exception:
-                    pass
-
-        def replace_original(self, wh_mm=None):
-            """مقاس صفحات كل ملف مختار بيتكتب جوه الملف الأصلي نفسه (استبدال، من غير نسخة احتياطية)."""
-            sel = list(self.lb_files.curselection())
-            paths = [self.files[i] for i in sel if 0 <= i < len(self.files)]
+        def replace_original(self, wh_mm=None, paths=None, parent=None):
+            """مقاس صفحات كل ملف مختار بيتكتب جوه الملف الأصلي نفسه (استبدال، من غير نسخة احتياطية).
+            paths: الملفات المختارة في نافذة المقاسات — من غيرها بياخد المختار من لستة الملفات."""
+            if paths is None:
+                sel = list(self.lb_files.curselection())
+                paths = [self.files[i] for i in sel if 0 <= i < len(self.files)]
+                keep_sel = sel[0] if sel else 0
+            else:
+                paths = [p for p in (paths or []) if p]
+                keep_sel = None
             if not paths:
-                messagebox.showinfo("استبدال", "اختار ملف أو أكتر من اللسته الأول، وبعدين دوس استبدال.")
+                messagebox.showinfo("استبدال", "اختار ملف أو أكتر من اللسته الأول، وبعدين دوس استبدال.",
+                                    parent=parent)
                 return
             pdfs = [p for p in paths if os.path.splitext(p)[1].lower() == ".pdf"]
             if not pdfs:
                 messagebox.showinfo("استبدال", "الاستبدال بيشتغل على ملفات PDF بس. "
-                                               "المختار كله مش PDF، فمفيش حاجة اتعملت.")
+                                               "المختار كله مش PDF، فمفيش حاجة اتعملت.", parent=parent)
                 return
             skipped = [p for p in paths if p not in pdfs]
             what = ("مقاس الملف نفسه" if wh_mm is None
@@ -11907,7 +12595,7 @@ if tk is not None:
                         fails.append("%s: %s" % (name, e))
                 for p in skipped:
                     fails.append("%s: مش PDF" % os.path.basename(p))
-                self.q.put(("replaced", done, same, fails, pdfs, sel[0] if sel else 0))
+                self.q.put(("replaced", done, same, fails, pdfs, keep_sel))
 
             threading.Thread(target=work, daemon=True).start()
 
@@ -11929,7 +12617,10 @@ if tk is not None:
             except Exception:
                 pass
             try:
-                self._refresh_files(keep_sel)      # بيعيد قراية الملف المفتوح من القرص
+                if keep_sel is None:
+                    self._refresh_files()          # من نافذة المقاسات: من غير تحديد قديم
+                else:
+                    self._refresh_files(keep_sel)  # بيعيد قراية الملف المفتوح من القرص
             except Exception:
                 pass
             msg = "اتعمل استبدال لـ %d ملف." % len(done)
@@ -12080,6 +12771,14 @@ if tk is not None:
             todo = [p for p in paths if p not in self.pages and os.path.splitext(p)[1].lower() not in OFFICE]
             if not todo or fitz is None:
                 return
+            try:                       # الملف بيتفتح مرة واحدة: العدّ والتصنيف من نفس الفتحة
+                self._counting |= set(todo)
+            except Exception:
+                self._counting = set(todo)
+            self._count_total += len(todo)
+            self._count_left += len(todo)
+            self._busy_reasons.add("count")
+            self._busy_sync()
 
             def work():
                 for p in todo:
@@ -12144,6 +12843,11 @@ if tk is not None:
                 self.office_state[p] = "pending"
                 self._refresh_row(p)
             self._update_total()
+            if todo:
+                self._office_total += len(todo)
+                self._office_left += len(todo)
+                self._busy_reasons.add("office")
+                self._busy_sync()
 
             def work():
                 try:
@@ -13399,6 +14103,30 @@ if tk is not None:
                 except Exception:
                     pass
 
+        def _pv_doc(self, src, stamp):
+            """الملف مفتوح مرة واحدة للمعاينة: مش بنفتحه من الأول مع كل صفحة.
+            آخر ٣ ملفات بيفضلوا مفتوحين (المعاينة بترسم الملف اللي جنب المختار كمان)،
+            والأقدم بيتقفل لوحده. بيتنادى من خيط المعاينة بس."""
+            key = (src, stamp)
+            cache = getattr(self, "_pvd_cache", None)
+            if cache is None:
+                cache = self._pvd_cache = collections.OrderedDict()
+            hit = cache.get(key)
+            if hit is not None:
+                cache.move_to_end(key)
+                return hit
+            doc = open_doc(src)
+            sizes = self._pv_sizes(doc, src)
+            got = (doc, sizes)
+            cache[key] = got
+            while len(cache) > 3:
+                _k, (old_doc, _s) = cache.popitem(last=False)
+                try:
+                    old_doc.close()
+                except Exception:
+                    pass
+            return got
+
         def _pv_make(self, job):
             """رسم ملف واحد في الخلفية (من غير أي لمسة للواجهة)."""
             if job and job[0] == "view":          # الصفحة اللي على الشاشة: ترجع للواجهة عن طريق الطابور
@@ -13417,8 +14145,7 @@ if tk is not None:
                 return
             doc = None
             try:
-                doc = open_doc(src)
-                sizes = self._pv_sizes(doc, src)
+                doc, sizes = self._pv_doc(src, stamp)
                 S = smart_settings(dict(S0), doc, path)
                 S = self._pv_file_enh(S, path)
                 page = min(max(1, page), max(1, len(sizes)))
@@ -13434,11 +14161,7 @@ if tk is not None:
             except Exception:
                 pass
             finally:
-                if doc is not None:
-                    try:
-                        doc.close()
-                    except Exception:
-                        pass
+                pass
 
         def _pv_make_view(self, job):
             """رسم الصفحة اللي على الشاشة في الخلفية، وبعدين نحطها في الطابور للواجهة."""
@@ -13453,8 +14176,7 @@ if tk is not None:
                 src = self._pv_src(path)
                 if not src:
                     return
-                doc = open_doc(src)
-                sizes = self._pv_sizes(doc, src)
+                doc, sizes = self._pv_doc(src, stamp)
                 page = min(max(1, page), max(1, len(sizes)))
                 numbered = bool(S.get("number")) and self._doc_needs_numbers(doc, path)
                 with slow_op(self.q.put, "preview render"):
@@ -13466,11 +14188,7 @@ if tk is not None:
             except Exception:
                 res = None
             finally:
-                if doc is not None:
-                    try:
-                        doc.close()
-                    except Exception:
-                        pass
+                pass
             try:
                 if gen == self._pv_view_gen:       # المستخدم ما اتحركش: الواجهة تستلمها
                     self.q.put(("pv", key, res, gen))
@@ -13491,8 +14209,7 @@ if tk is not None:
                 if not src:
                     return
                 with slow_op(self.q.put, "preview rough render"):
-                    doc = open_doc(src)
-                    sizes = self._pv_sizes(doc, src)
+                    doc, sizes = self._pv_doc(src, stamp)
                     page = min(max(1, page), max(1, len(sizes)))
                     res = preview_render(doc, sizes, page, S, cw, ch, rough=True)
                 if res and not res.get("err"):
@@ -13502,11 +14219,7 @@ if tk is not None:
             except Exception:
                 res = None
             finally:
-                if doc is not None:
-                    try:
-                        doc.close()
-                    except Exception:
-                        pass
+                pass
             try:
                 if gen == self._pv_view_gen:       # المستخدم ما اتحركش: الواجهة تستلمها
                     self.q.put(("pv", key, res, gen, "rough"))
@@ -13576,12 +14289,62 @@ if tk is not None:
 
         def set_page(self, n):
             self.cur = n
+            if getattr(self, "_snapping", False):
+                return                    # جاي من التقريب نفسه: مش محتاج رسم تاني
             self.schedule_preview(40)
 
+        def _sel_pages(self, S=None):
+            """أرقام الصفحات المختارة (1 للأول) بالترتيب اللي هتتطبع بيه."""
+            try:
+                n = len(self.sizes)
+                if not n or self.doc is None:
+                    return []
+                S = S if S is not None else self.settings()
+                return [p + 1 for p in select_pages(S, n, min(max(1, self.cur), n) - 1)]
+            except Exception:
+                return []
+
+        def _snap_to_selection(self, S=None):
+            """الصفحة المعروضة لازم تكون جوه المدى: لو لأ، نروح لأقرب صفحة مختارة."""
+            pages = self._sel_pages(S)
+            if not pages or self.cur in pages:
+                return self.cur
+            self.cur = min(pages, key=lambda p: (abs(p - self.cur), p))
+            self._snapping = True
+            try:
+                self.slider.set(self.cur)
+            except Exception:
+                pass
+            finally:
+                self._snapping = False
+            return self.cur
+
+        def _page_label(self, S, n):
+            """«Page 120 of 300» وكمان عدد الصفحات المختارة لو فيه مدى."""
+            txt = "Page %d of %d" % (min(self.cur, n) if n else 0, n)
+            try:
+                if n and S and S.get("range") == "pages":
+                    sel = self._sel_pages(S)
+                    if sel:
+                        txt += "   (%d selected)" % len(sel)
+            except Exception:
+                pass
+            return txt
+
         def step(self, d):
+            """الصفحة اللي بعدها/اللي قبلها جوه المدى المختار بس."""
             n = len(self.sizes)
-            if n:
-                self.slider.set(min(n, max(1, self.cur + d)))
+            if not n:
+                return
+            pages = self._sel_pages()
+            if pages:
+                if self.cur in pages:
+                    i = pages.index(self.cur)
+                    self.slider.set(pages[min(len(pages) - 1, max(0, i + d))])
+                else:
+                    self.slider.set(pages[0] if d > 0 else pages[-1])
+                return
+            self.slider.set(min(n, max(1, self.cur + d)))
 
         def schedule_preview(self, delay=None):
             """يأجّل رسم المعاينة شوية عشان مايترسمش 20 مرة ورا بعض (delay=0 يعني على طول)."""
@@ -13591,7 +14354,7 @@ if tk is not None:
                 except Exception:
                     pass
                 self._after = None
-            self._after = self.after(120 if delay is None else max(0, int(delay)), self._pv_run)
+            self._after = self.after(200 if delay is None else max(0, int(delay)), self._pv_run)
 
         # ---------- قسم الأداء: إيه اللي بياخد وقت، وإيه اللي بيشغل البرنامج
         def open_perf(self):
@@ -13702,7 +14465,9 @@ if tk is not None:
                     pass
                 S = self._pv_file_enh(S)
             n = len(self.sizes)
-            self.lb_page.config(text="Page %d of %d" % (min(self.cur, n) if n else 0, n))
+            if self.doc is not None:
+                self._snap_to_selection(S)     # المعروض يبقى جوه المدى من أول لحظة
+            self.lb_page.config(text=self._page_label(S, n))
             cw, ch = self._pv_box()
             rw, rh = self._pv_render_box(cw, ch)
             key = pv_key(self.doc_path, self._pv_stamp, min(self.cur, n) if n else 0, rw, rh, S)
@@ -13729,6 +14494,9 @@ if tk is not None:
         # ---------- الطباعة
         def on_print(self):
             if getattr(self, "_sending", False):
+                return
+            if getattr(self, "_printers_loading", False) and not self.printers:
+                messagebox.showinfo("Print", "لسه بقرا الطابعات من ويندوز. ثانية وجرب تاني.")
                 return
             if not (fitz and HAS_WIN):
                 messagebox.showwarning("Print", "pymupdf / pywin32 not installed")
@@ -14312,6 +15080,38 @@ if tk is not None:
                 threading.Thread(target=work, daemon=True).start()
             go_btn = ttk.Button(bt, text="Resize and save...", style="Go.TButton", command=go)
             go_btn.pack(side="right", padx=2)
+
+            # ---------- «استبدال»: هنا جنب Resize and save، بنفس الشكل واللون
+            def replace_here(wh=None):
+                """ياخد الملفات المختارة في النافذة دي ويكتب مقاسها جوه الملف الأصلي نفسه."""
+                sel_i = list(lb.curselection())
+                chosen = [paths[i] for i in sel_i if 0 <= i < len(paths)]
+                if not chosen:
+                    messagebox.showinfo("استبدال", "اختار ملف أو أكتر من اللسته الأول، وبعدين دوس استبدال.",
+                                        parent=win)
+                    return
+                self.replace_original(wh, paths=chosen, parent=win)
+
+            def replace_menu_here(event):
+                mm = tk.Menu(win, tearoff=0)
+                mm.add_command(label="استبدال بمقاس الملف نفسه", command=lambda: replace_here())
+                mm.add_separator()
+                for lab, wh in _BUILTIN_SIZES.items():
+                    mm.add_command(label="استبدال بـ " + str(lab).split("  ")[0],
+                                   command=lambda w=wh: replace_here(w))
+                try:
+                    mm.tk_popup(event.x_root, event.y_root)
+                finally:
+                    try:
+                        mm.grab_release()
+                    except Exception:
+                        pass
+
+            rep_btn = ttk.Button(bt, text="استبدال", style="Go.TButton", command=replace_here)
+            rep_btn.pack(side="right", padx=(2, 6))
+            rep_btn.bind("<Button-3>", replace_menu_here)
+            self._tip(rep_btn, "يحط مقاس صفحات الملف المختار جوه الملف الأصلي نفسه (استبدال، من غير نسخة). "
+                               "كليك يمين: استبدال بمقاس معيّن زي A4.")
             win.after(200, poll)
 
         def on_stop(self):
@@ -15268,10 +16068,75 @@ if tk is not None:
             except Exception:
                 pass
 
+        # ---------- مؤشّر الشغل في الخلفية: الشاشة تفضل حيّة مهما كتر الشغل
+        def _busy_sync(self):
+            """يحدّث سطر الشغل من الحالة الحقيقية. بيتنادى من خيط الواجهة بس، ورخيص."""
+            try:
+                why = getattr(self, "_busy_reasons", set())
+                if "count" in why and getattr(self, "_count_left", 0) <= 0:
+                    why.discard("count")      # العدّ خلص: الشريط يقفل لوحده
+                if "office" in why and getattr(self, "_office_left", 0) <= 0:
+                    why.discard("office")
+                parts = []
+                if "add" in why:
+                    parts.append("بضيف الملفات...")
+                if "count" in why:
+                    total = max(0, getattr(self, "_count_total", 0))
+                    left = max(0, getattr(self, "_count_left", 0))
+                    parts.append("بعدّ الصفحات %d/%d" % (max(0, total - left), total))
+                if "office" in why:
+                    total = max(0, getattr(self, "_office_total", 0))
+                    left = max(0, getattr(self, "_office_left", 0))
+                    parts.append("بحوّل Office %d/%d" % (max(0, total - left), total))
+                txt = "   ·   ".join(parts)
+                if txt == getattr(self, "_busy_txt", None):
+                    return
+                self._busy_txt = txt
+                if txt:
+                    self._busy_lbl.config(text=txt)
+                    if not getattr(self, "_busy_on", False):
+                        self._busy_on = True
+                        self._busy_box.grid()
+                        self._busy_bar.start(30)
+                elif getattr(self, "_busy_on", False):
+                    self._busy_on = False
+                    self._busy_bar.stop()
+                    self._busy_box.grid_remove()
+                    self._busy_lbl.config(text="")
+            except Exception:
+                pass
+
+        def _busy_end(self):
+            """الشغل خلص: نشيل السبب ونسيب الشريط يتقفل لو مفيش حاجة تانية."""
+            self._busy_reasons.clear()
+            self._busy_sync()
+
+        def _rows_changed(self):
+            """رسم واحد للقايمة والعدّاد بعد دفعة رسايل: أرخص بكتير من صف لكل رسالة."""
+            try:
+                if getattr(self, "_ft", False):
+                    self._apply_list()
+                else:
+                    self._refresh_files()
+            except Exception:
+                pass
+            try:
+                self._update_total()
+            except Exception:
+                pass
+
         def _drain(self):
+            """يقرا رسايل الخلفية. الوقت محدود والرسم مجمّع، فالواجهة ما تقفش أبدًا."""
+            more, dirty_rows, dirty_kinds = False, False, False
+            dirty_rep = set()
+            t0, n_msgs = time.time(), 0
             try:
                 while True:
+                    if n_msgs >= DRAIN_MAX_MSGS or (n_msgs and time.time() - t0 > DRAIN_BUDGET):
+                        more = True            # لسه في رسايل: نرجع للواجهة ونكمّل بعد شوية
+                        break
                     m = self.q.get_nowait()
+                    n_msgs += 1
                     if isinstance(m, tuple):
                         if m[0] == "tile" and m[1] in self.tiles:
                             self.set_tile_status(m[1], m[2])
@@ -15280,10 +16145,22 @@ if tk is not None:
                         elif m[0] == "slow":
                             self.log.insert("end", m[1] + "\n")
                             self.log.yview_moveto(1)
+                        elif m[0] == "voices":
+                            line = self._voices_line(m[1]) if m[1] else ""
+                            if line:
+                                self.log.insert("end", line + "\n")
+                                self.log.yview_moveto(1)
+                            try:      # الإعدادات مفتوحة: السطر يتحدّث بالأصوات اللي لقاها
+                                lb = getattr(self, "_voice_note_lbl", None)
+                                if lb is not None and lb.winfo_exists():
+                                    lb.config(text=self._voice_note())
+                            except Exception:
+                                pass
                         elif m[0] == "pages":
                             self.pages[m[1]] = m[2]
-                            self._refresh_row(m[1])
-                            self._update_total()
+                            dirty_rows = True
+                            self._count_left = max(0, getattr(self, "_count_left", 0) - 1)
+                            self._busy_sync()
                         elif m[0] == "office":
                             if m[2] is None:
                                 self.office_state[m[1]] = "failed"
@@ -15291,8 +16168,9 @@ if tk is not None:
                             else:
                                 self.office_state.pop(m[1], None)
                                 self.pages[m[1]] = m[2]
-                            self._refresh_row(m[1])
-                            self._update_total()
+                            dirty_rows = True
+                            self._office_left = max(0, getattr(self, "_office_left", 0) - 1)
+                            self._busy_sync()
                             if m[1] == self.doc_path:
                                 self.load_doc(m[1])
                         elif m[0] == "sort":
@@ -15302,7 +16180,7 @@ if tk is not None:
                                 self._sync_kinds()
                             self._auto_smart_if_mixed()
                         elif m[0] == "kinds":
-                            self._sync_kinds()
+                            dirty_kinds = True
                             self._auto_smart_if_mixed()
                             self.after(200, self._ask_slide_early)
                         elif m[0] == "needpass":
@@ -15310,8 +16188,16 @@ if tk is not None:
                                 self._pw_queue.append(m[1])
                             self.after_idle(self._process_passwords)
                         elif m[0] == "rep":
-                            for ev in self.report.handle(m[1], m[2], m[3]):
+                            dirty_rep.add(m[2])
+                            for ev in self.report.handle(m[1], m[2], m[3], defer=True):
                                 self._report_event(ev)
+                        elif m[0] == "printers":
+                            self._apply_printers(m[1], m[2] if len(m) > 2 else "",
+                                                 m[3] if len(m) > 3 else ())
+                        elif m[0] == "add":
+                            self._commit_added(m[1], m[2] if len(m) > 2 else ())
+                            self._busy_reasons.discard("add")
+                            self._busy_sync()
                         elif m[0] == "paper":
                             self._paper_show(m[1])
                         elif m[0] == "paper_touch":
@@ -15337,7 +16223,16 @@ if tk is not None:
                     pass
             finally:
                 try:
-                    self.after(150, self._drain)
+                    if dirty_rep:
+                        self.report.flush(dirty_rep)
+                    if dirty_kinds:
+                        self._sync_kinds()
+                    if dirty_rows:
+                        self._rows_changed()
+                except Exception:
+                    pass
+                try:
+                    self.after(5 if more else 150, self._drain)
                 except Exception:
                     pass
 
