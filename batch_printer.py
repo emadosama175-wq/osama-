@@ -171,7 +171,11 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "200"
+VERSION = "207"
+
+# اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
+# الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
+APP_NAME = u"مطبعة أسامة"
 
 
 def app_version():
@@ -192,6 +196,13 @@ OFFICE = {".doc": "word", ".docx": "word", ".rtf": "word", ".xls": "excel", ".xl
 EXTS = {".pdf", ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".gif", ".xps", ".epub"} | set(OFFICE)
 
 SUBSETS = {"All pages in range": "all", "Odd pages only": "odd", "Even pages only": "even"}
+
+# الإعدادات اللي لو ظبطها بإيده تبقى هي اللي تمشي: مفيش سمارت ولا تعلّم ولا افتراضي يغلبها.
+# (الاسم هنا هو نفس اسم المتغير في v، واللي بيتحفظ في الإعدادات اسمه manual_keys)
+MANUAL_KEYS = ("range", "pages_text", "subset", "copies", "orient", "handling", "scale_mode",
+               "custom_pct", "duplex", "flip", "bind", "multi_n", "multi_order", "multi_border",
+               "multi_gap", "booklet_sub", "reverse", "number", "gray", "dpi", "tray_split",
+               "split", "autorotate", "autocenter", "enhance", "paper_by_pdf")
 ORIENTS = {"Auto portrait/landscape": "auto", "Portrait": "portrait", "Landscape": "landscape"}
 WHATS = {"Document": False, "Document and markups": True}
 ORDERS = {"Horizontal": "h", "Horizontal Reversed": "hr", "Vertical": "v", "Vertical Reversed": "vr"}
@@ -232,21 +243,52 @@ def preview_geo(landscape, dpi, paper=(210, 297), margin_mm=5):
     return Geo(px(w), px(h), px(margin_mm), px(margin_mm), px(w - margin_mm), px(h - margin_mm), dpi)
 
 
+_AR_DIGITS = dict((0x660 + i, str(i)) for i in range(10))     # ٠١٢٣٤٥٦٧٨٩
+_FA_DIGITS = dict((0x6F0 + i, str(i)) for i in range(10))     # ۰۱۲۳۴۵۶۷۸۹
+
+
 def parse_pages(text, n):
+    """«120-278» أو «120-» أو «-278» أو «1,5-9,12» — بأرقام عربية كمان."""
+    t = str(text or "").translate(_AR_DIGITS).translate(_FA_DIGITS).strip()
     out = []
-    for part in re.split(r"[,\s;،]+", text.strip()):
+    for part in re.split(r"[,;\s،]+", t):
+        part = part.strip()
         if not part:
             continue
-        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
-        if not m:
-            raise ValueError("Bad page range: " + part)
-        a = int(m.group(1))
-        b = int(m.group(2) or a)
+        part = (part.replace("\u2013", "-").replace("\u2014", "-")
+                    .replace("\u2026", "-").replace("..", "-")
+                    .replace("\u0625\u0644\u0649", "-").replace("\u0627\u0644\u0649", "-"))
+        m = re.fullmatch(r"(\d*)-(\d*)", part)
+        if m and (m.group(1) or m.group(2)):
+            a = int(m.group(1)) if m.group(1) else 1
+            b = int(m.group(2)) if m.group(2) else int(n)
+        else:
+            m = re.fullmatch(r"(\d+)", part)
+            if not m:
+                raise ValueError("Bad page range: " + part)
+            a = b = int(m.group(1))
         step = 1 if b >= a else -1
         for p in range(a, b + step, step):
             if 1 <= p <= n:
                 out.append(p - 1)
     return out
+
+
+def range_guard(S):
+    """لو خانة الصفحات فيها مدى والراديو واقف على All pages: المدى هو اللي يمشي.
+    عشان ما يحصلش تاني إنه يكتب 120-278 ويطبع الملف كله."""
+    try:
+        if str((S or {}).get("range") or "") in ("view", "page", "pages"):
+            return S                      # اختيار صريح منه: نسيبه زي ما هو
+        txt = str((S or {}).get("pages_text") or "").strip()
+        if not txt or not any(ch.isdigit() or ch in u"\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669"
+                              for ch in txt):
+            return S
+        out = dict(S)
+        out["range"] = "pages"
+        return out
+    except Exception:
+        return S
 
 
 def select_pages(S, n, cur):
@@ -3118,16 +3160,24 @@ def _doc_lang(doc):
 
 
 def smart_settings(S, doc, path=""):
-    """الطباعة الذكية: كل ملف بيتطبع بإعداداته بالظبط، والترتيب العربي/الإنجليزي بيتحدد من الملف نفسه."""
+    """الطباعة الذكية: كل ملف بيتطبع بإعداداته بالظبط، والترتيب العربي/الإنجليزي بيتحدد من الملف نفسه.
+    اللي هو ظابطه بإيده (S["manual"]) ما بيتلمسش هنا خالص — ده اختياره وهو اللي يمشي.
+    السمارت بيكمّل بس الحاجات اللي هو مسابهاش على الافتراضي."""
     if not S.get("smart"):
         return S
     out = dict(S)
-    out["range"] = "all"
-    out["reverse"] = False
-    out["scale_mode"] = "fit"
-    out["autorotate"] = True
-    out["autocenter"] = True
-    out["duplex"] = True
+    man = set(S.get("manual") or ())
+
+    def put(k, v):
+        """القيمة الأوتوماتيك بتتحط بس لو هو ماظبطهاش بإيده."""
+        if k not in man:
+            out[k] = v
+
+    put("reverse", False)
+    put("scale_mode", "fit")
+    put("autorotate", True)
+    put("autocenter", True)
+    put("duplex", True)
     try:
         _km = S.get("kind_map") or {}
         _kind = _km.get(path) or cached_kind(doc)
@@ -3138,10 +3188,10 @@ def smart_settings(S, doc, path=""):
             _bl = str((S.get("kind_lang") or {}).get(path) or S.get("booklet_lang") or "ar")
         except Exception:
             _bl = "ar"
-        out["handling"] = "booklet"
-        out["bind"] = "right" if _bl == "ar" else "left"
-        out["flip"] = "short"
-        out["orient"] = "landscape"
+        put("handling", "booklet")
+        put("bind", "right" if _bl == "ar" else "left")
+        put("flip", "short")
+        put("orient", "landscape")
     elif _kind == "slides":                 # نفس قاعدة التصنيف اللي في النافذة (+ اختياره اليدوي)
         cfg = S.get("smart_slides") or {}
         try:
@@ -3149,27 +3199,28 @@ def smart_settings(S, doc, path=""):
         except Exception:
             n = 4
         lang = cached_lang(doc) or cfg.get("lang") or "ar"
-        out["handling"] = "multi"
-        out["multi_n"] = n
-        out["multi_border"] = True
+        put("handling", "multi")
+        put("multi_n", n)
+        put("multi_border", True)
         # الفاصل زي ما هو في اللوحة (يقدر يغيّره)، والافتراضي ٥ مللي (نص سنتيمتر) لو الإعداد مش موجود
-        try:
-            _g = S.get("multi_gap_mm")
-            out["multi_gap_mm"] = 5.0 if _g in (None, "") else max(0.0, float(_g))
-        except (TypeError, ValueError):
-            out["multi_gap_mm"] = 5.0
+        if "multi_gap" not in man:
+            try:
+                _g = S.get("multi_gap_mm")
+                out["multi_gap_mm"] = 5.0 if _g in (None, "") else max(0.0, float(_g))
+            except (TypeError, ValueError):
+                out["multi_gap_mm"] = 5.0
         if n == 2:
-            out["multi_order"] = "h"
-            out["flip"] = "long"
-            out["orient"] = "portrait"
+            put("multi_order", "h")
+            put("flip", "long")
+            put("orient", "portrait")
         else:
-            out["multi_order"] = "hr" if lang == "ar" else "h"
-            out["flip"] = "short"
-            out["orient"] = "landscape"
+            put("multi_order", "hr" if lang == "ar" else "h")
+            put("flip", "short")
+            put("orient", "landscape")
     else:
-        out["handling"] = "scale"
-        out["orient"] = "portrait"
-        out["flip"] = "long"
+        put("handling", "scale")
+        put("orient", "portrait")
+        put("flip", "long")
     return out
 
 
@@ -3178,6 +3229,7 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
     if check:
         check_printer_ready(printer)
     _slow_emit = emit if emit is not None else (lambda _s: None)
+    S = range_guard(S)          # أي طريق بيوصل هنا: المدى المكتوب في الخانة بيمشي
     doc = open_doc(path)
     # الملف المتحدّل (وورد/إكسل/بوربوينت) بيتطبع من PDF مؤقت باسم تاني، لكن اختياراته —
     # النوع T/S/B ولغة البوكلت ومستطيلات التحسين — متسجلة باسم الملف اللي هو شايفه في القايمة.
@@ -3619,6 +3671,12 @@ PAPER_ALERT_QUERY_SECS = 8.0     # سؤال مكنة واحدة: لو عدّى �
 PAPER_ALERT_SOUND_SECS = 5.0     # سكون بين كل مرة والتانية طالما النافذة مفتوحة
 PRINTER_STATUS_PAPER_OUT = 0x00000010
 JOB_STATUS_PAPEROUT = 0x00000040
+PRINTER_STATUS_PAPER_JAM = 0x00000008     # 0x8: الورق محشور (MS-RPRN)
+WMI_ERROR_NO_PAPER = 4                    # DetectedErrorState: مفيش ورق
+WMI_ERROR_JAM = 8                         # DetectedErrorState: محشور
+OID_HR_ERROR_STATE = "1.3.6.1.2.1.25.3.5.1.2.1"    # hrPrinterDetectedErrorState
+SNMP_JAM_BIT = 0x04                       # بت ٥ = محشور (بت ٠ = أعلى بت في أول بايت)
+SNMP_NO_PAPER_BIT = 0x40                  # بت ١ = مفيش ورق
 
 PA_W, PA_H = 780, 560            # مقاس النافذة الأساسي
 
@@ -3635,6 +3693,8 @@ PILL_EDGE = "#F0CD96"
 PILL_INK = "#B0741E"
 NAME_BG = "#F1F5F9"
 NAME_EDGE = "#DCE3EC"
+JAM_RED = "#C0503F"              # خط النافذة وعنوانها لما الورق يحشر
+JAM_INK = "#9E3B2E"
 
 # الاسم اللي بيظهر لو المكنة من غير اسم
 PA_UNKNOWN = "Printer"
@@ -3643,8 +3703,9 @@ PA_UNKNOWN = "Printer"
 # --------------------------------------------------------------------
 #  هل المكنة محتاجة ورق؟ (من ويندوز نفسه، مش من البرنامج)
 # --------------------------------------------------------------------
-def paper_out_now(printer):
-    """True محتاجة ورق / False شغالة / None مش عارفين."""
+def printer_problem_now(printer):
+    """'jam' (محشور) / 'paper' (محتاجة ورق) / False (تمام) / None (مش عارفين).
+    قراية واحدة من الـ spooler للاتنين مع بعض."""
     if not HAS_WIN:
         return None
     hp = None
@@ -3667,20 +3728,27 @@ def paper_out_now(printer):
         st = int(info.get("Status", 0) or 0)
     except Exception:
         st = 0
-    if st & PRINTER_STATUS_PAPER_OUT:
-        return True
+    if st & PRINTER_STATUS_PAPER_JAM:          # الورق محشور
+        return "jam"
+    if st & PRINTER_STATUS_PAPER_OUT:          # الدرج فاضي
+        return "paper"
     for j in jobs:
         try:
             if int(j.get("Status", 0) or 0) & JOB_STATUS_PAPEROUT:
-                return True
+                return "paper"
         except Exception:
             pass
     return False
 
 
-def wmi_paper_out(printer):
-    """للمكن اللي الـ spooler ساكت عنها (غالبًا شبكة): نسأل ويندوز برضه.
-    True / False / None."""
+def paper_out_now(printer):
+    """True محتاجة ورق / False شغالة / None مش عارفين (زي الأول)."""
+    v = printer_problem_now(printer)
+    return None if v is None else bool(v)
+
+
+def wmi_error_state(printer):
+    """رقم DetectedErrorState من ويندوز (4 = مفيش ورق، 8 = محشور) أو None لو مقدرناش نسأل."""
     if not HAS_WIN:
         return None
     try:
@@ -3693,7 +3761,7 @@ def wmi_paper_out(printer):
         rows = svc.ExecQuery("SELECT DetectedErrorState FROM Win32_Printer WHERE Name = '%s'" % name)
         for r in rows:
             try:
-                return int(r.DetectedErrorState) == 4      # 4 = No Paper
+                return int(r.DetectedErrorState)
             except Exception:
                 return None
     except Exception:
@@ -3701,17 +3769,89 @@ def wmi_paper_out(printer):
     return None
 
 
-def paper_state_map(printers, wmi_due=()):
-    """{اسم المكنة: True/False/None} — الـ spooler هو الطريق السريع،
-    وWMI بيسند المكن اللي الـ spooler ساكت عنها."""
+def wmi_paper_out(printer):
+    """زي الأول: True/False/None — من WMI."""
+    v = wmi_error_state(printer)
+    return None if v is None else (v == WMI_ERROR_NO_PAPER)
+
+
+def _snmp_first_octet(val):
+    """أول بايت من OCTET STRING (أعلى بت فيه = بت ٠، زي RFC 2790)."""
+    try:
+        b = bytearray(val or b"")
+    except Exception:
+        return None
+    if not b:
+        return None
+    return b[0]
+
+
+def snmp_problem(host, timeout=0.8):
+    """'jam' / 'paper' / False / None — المكنة نفسها على الشبكة بتقول حالتها.
+    ده بيشتغل حتى لو درايفر ويندوز مش بيبلّغ عن الحشر."""
+    if not host:
+        return None
+    tag, val = _snmp_get(host, OID_HR_ERROR_STATE, timeout=timeout)
+    if tag != 0x04 or not val:                 # 0x04 = OCTET STRING
+        return None
+    first = _snmp_first_octet(val)
+    if first is None:
+        return None
+    if first & SNMP_JAM_BIT:
+        return "jam"
+    if first & SNMP_NO_PAPER_BIT:
+        return "paper"
+    return False
+
+
+_HOST_CACHE = {}
+_HOST_AT = {}
+_HOST_TTL = 1800.0
+
+
+def printer_ip_cached(name, ttl=_HOST_TTL):
+    """IP المكنة مع كاش نص ساعة: printer_host بيسأل ويندوز وبيلف الشبكة، مش كل ٥ ثواني."""
+    now = time.time()
+    ip = _HOST_CACHE.get(name)
+    if ip and now - _HOST_AT.get(name, 0.0) < ttl:
+        return ip
+    try:
+        ip = printer_host(name)
+    except Exception:
+        ip = None
+    _HOST_CACHE[name] = ip
+    _HOST_AT[name] = now
+    return ip
+
+
+def problem_state_map(printers, slow_due=()):
+    """{اسم المكنة: "jam"/"paper"/False/None}
+    الـ spooler هو الطريق السريع. اللي الـ spooler ساكت عنه بنسأله WMI، وبعدين SNMP
+    للمكن اللي ليها IP — والاتنين على التكتيلة البطيئة عشان ما نغرقش الشبكة."""
     out = {}
     for name in printers:
-        st = paper_out_now(name)
-        if st is False and name in wmi_due:
-            w = wmi_paper_out(name)
-            if w is True:
-                st = True
+        st = printer_problem_now(name)
+        if not st and name in slow_due:
+            w = wmi_error_state(name)
+            if w == WMI_ERROR_JAM:
+                st = "jam"
+            elif w == WMI_ERROR_NO_PAPER:
+                st = "paper"
+            if not st:
+                ip = printer_ip_cached(name)
+                if ip:
+                    s = snmp_problem(ip)
+                    if s:
+                        st = s
         out[name] = st
+    return out
+
+
+def paper_state_map(printers, wmi_due=()):
+    """زي الأول بالظبط: {اسم المكنة: True/False/None} — للكود القديم والاختبارات."""
+    out = {}
+    for n, v in problem_state_map(printers, wmi_due).items():
+        out[n] = None if v is None else bool(v)
     return out
 
 
@@ -3794,12 +3934,91 @@ def draw_printer_art(cv, ox, oy, size, tray=0.85, surprise=0.0):
     rr(86, front_top + 15, 114, front_top + 20, 2.5, "#ACB8C8")
 
 
-def draw_card(cv, w, h, name, fonts, tray=0.85, countdown=None, hint=True):
-    """نافذة التنبيه كاملة. cv = كانفس (Tk أو PIL)، w/h = مقاس النافذة بالبكسل."""
+def draw_jam_art(cv, ox, oy, size):
+    """مكنة اتفتح وشها وإيد بتشيل ورقة متكوّمة — شكل مختلف باين من أول نظرة."""
+    k = size / 200.0
+
+    def P(x, y):
+        return ox + x * k, oy + y * k
+
+    def poly(pts, fill, outline=None, width=0.0):
+        cv.poly([P(x, y) for x, y in pts], fill, outline, width * k)
+
+    def rr(x0, y0, x1, y1, r, fill, outline=None, width=0.0):
+        a, b = P(x0, y0)
+        c, d = P(x1, y1)
+        cv.rrect(a, b, c, d, r * k, fill, outline, width * k)
+
+    def ln(x0, y0, x1, y1, fill, width=1.0):
+        a, b = P(x0, y0)
+        c, d = P(x1, y1)
+        cv.line(a, b, c, d, fill, width * k)
+
+    def ov(x0, y0, x1, y1, fill, outline=None, width=0.0):
+        a, b = P(x0, y0)
+        c, d = P(x1, y1)
+        cv.oval(a, b, c, d, fill, outline, width * k)
+
+    # مثلث تحذير على الشمال
+    poly([(26, 10), (44, 42), (8, 42)], "#F7DCD6", JAM_RED, 1.6)
+    rr(24.4, 19, 27.6, 31, 1.2, JAM_INK)
+    rr(24.4, 33.6, 27.6, 36.6, 1.2, JAM_INK)
+
+    # الوش العلوي
+    poly([(56, 34), (144, 34), (158, 48), (42, 48)], "#E6EBF2", "#ACB7C5", 1.2)
+    poly([(64, 37), (136, 37), (146, 45), (54, 45)], "#D6DDE7")
+
+    # الجسم
+    rr(42, 46, 158, 150, 9, "#F6F8FB", "#A6B2C1", 2.2)
+    poly([(146, 48), (158, 48), (158, 148), (146, 148)], "#EEF2F7")
+
+    # مخرج الورق
+    rr(54, 58, 146, 74, 3, "#CED5DF", "#B4BECB", 1.2)
+    rr(57, 61, 143, 71, 2, "#B8C1CE")
+    ln(57, 61, 143, 61, "#96A1B0", 1.6)
+
+    # لوحة التحكم + لمبة حمرا
+    rr(116, 80, 150, 96, 3, "#E7ECF3", "#BAC4D1", 1.2)
+    rr(121, 84, 139, 92, 1.5, "#384452")
+    ov(141.4, 85.4, 146.6, 90.6, JAM_RED, None, 0)
+
+    # الباب مفتوح وجوه المكنة باين
+    rr(50, 98, 150, 148, 5, "#5A6674", "#46525F", 1.6)
+    for i in range(3):
+        ov(58 + i * 30, 105, 72 + i * 30, 113, "#8C98A6", "#76828F", 1.0)
+        ov(58 + i * 30, 121, 72 + i * 30, 129, "#7C8896", "#68747F", 1.0)
+
+    # الورقة المحشورة: متكوّمة وطالعة من الفتحة
+    poly([(96, 142), (92, 120), (100, 106), (96, 90), (110, 80), (120, 88),
+          (126, 76), (138, 84), (134, 100), (144, 110), (136, 124), (142, 142)],
+         "#FBFCFE", "#C6D0DD", 1.2)
+    ln(104, 112, 122, 98, "#D8E0EA", 1.4)
+    ln(110, 128, 130, 114, "#D8E0EA", 1.4)
+    ln(99, 96, 109, 104, "#D8E0EA", 1.4)
+
+    # الباب اللي اتفتح ونزل لتحت
+    poly([(48, 148), (152, 148), (160, 178), (40, 178)], "#EDF2F8", "#96A2B2", 1.6)
+    poly([(48, 148), (152, 148), (153, 154), (47, 154)], "#D6DEE9")
+    rr(92, 162, 108, 168, 3, "#ACB8C8")
+
+    # الإيد: دراع + كف + صوابع شايلة الورقة
+    poly([(158, 96), (200, 86), (200, 116), (158, 122)], "#E8C6A2", "#C9A17C", 1.2)
+    rr(150, 92, 162, 124, 3, "#7E8FA6", "#6B7B92", 1.0)
+    ov(128, 94, 156, 120, "#E8C6A2", "#C9A17C", 1.2)
+    for i in range(4):
+        rr(119 - i * 1.5, 96 + i * 6, 139 - i * 1.5, 100 + i * 6, 2, "#E8C6A2", "#C9A17C", 1.0)
+
+
+def draw_card(cv, w, h, name, fonts, tray=0.85, countdown=None, hint=True, kind="paper"):
+    """نافذة التنبيه كاملة. cv = كانفس (Tk أو PIL)، w/h = مقاس النافذة بالبكسل.
+    kind = "paper" (محتاجة ورق) أو "jam" (الورق محشور) — نفس الشكل بروح مختلفة."""
     s = w / float(PA_W)
 
     def S(v):
         return v * s
+
+    jam = (kind == "jam")
+    accent = JAM_RED if jam else AMBER
 
     # الإطار
     cv.rrect(0, 0, w - 1, h - 1, S(16), WHITE, SHELL_EDGE, max(1.0, S(1.5)))
@@ -3807,29 +4026,39 @@ def draw_card(cv, w, h, name, fonts, tray=0.85, countdown=None, hint=True):
     cv.rrect(S(1), S(1), w - S(1), S(52), S(15), TITLE_BG)
     cv.poly([(S(1), S(34)), (w - S(1), S(34)), (w - S(1), S(52)), (S(1), S(52))], TITLE_BG)
     cv.line(S(1), S(52), w - S(1), S(52), TITLE_EDGE, max(1.0, S(1)))
-    cv.rrect(S(1), S(1), w - S(1), S(6), S(3), AMBER)
+    cv.rrect(S(1), S(1), w - S(1), S(6), S(3), accent)
 
     cy = S(28)
-    # أيقونة صغيرة على اليمين
+    # أيقونة صغيرة على اليمين: ورقة أو مثلث تحذير
     ix0, iy0, ix1, iy1 = w - S(52), S(15), w - S(26), S(41)
     cv.rrect(ix0, iy0, ix1, iy1, S(6), PILL_BG, PILL_EDGE, max(1.0, S(1)))
     cx, cyy = (ix0 + ix1) / 2.0, (iy0 + iy1) / 2.0
-    cv.rrect(cx - S(7), cyy - S(2), cx + S(7), cyy + S(6), S(2), "#BE8228")
-    cv.poly([(cx - S(5), cyy - S(7)), (cx + S(5), cyy - S(7)),
-             (cx + S(5), cyy - S(1)), (cx - S(5), cyy - S(1))], "#BE8228")
+    if jam:
+        cv.poly([(cx, cyy - S(8.5)), (cx + S(9), cyy + S(6)), (cx - S(9), cyy + S(6))],
+                "#F7DCD6", JAM_RED, max(1.0, S(1)))
+        cv.rrect(cx - S(1.1), cyy - S(4), cx + S(1.1), cyy + S(1.5), S(0.8), JAM_INK)
+        cv.rrect(cx - S(1.1), cyy + S(2.6), cx + S(1.1), cyy + S(4.6), S(0.8), JAM_INK)
+    else:
+        cv.rrect(cx - S(7), cyy - S(2), cx + S(7), cyy + S(6), S(2), "#BE8228")
+        cv.poly([(cx - S(5), cyy - S(7)), (cx + S(5), cyy - S(7)),
+                 (cx + S(5), cyy - S(1)), (cx - S(5), cyy - S(1))], "#BE8228")
 
-    cv.text(w - S(62), cy, "Batch Printer", S(17), "bold", "#4A5360", "e")
-    tw = cv.textwidth("Batch Printer", S(17), "bold")
+    cv.text(w - S(62), cy, APP_NAME, S(17), "bold", "#4A5360", "e", rtl=True)
+    tw = cv.textwidth(APP_NAME, S(17), "bold")
     pw = cv.textwidth("تنبيه", S(14), "bold")
     px1 = w - S(62) - tw - S(14)
     cv.rrect(px1 - pw - S(20), cy - S(12), px1, cy + S(12), S(11), PILL_BG, PILL_EDGE, max(1.0, S(1)))
     cv.text(px1 - S(10), cy + S(1), "تنبيه", S(14), "bold", PILL_INK, "e", rtl=True)
 
-    # ظل خفيف تحت المكنة
-    draw_printer_art(cv, w / 2.0 - S(140), S(46), S(280), tray=tray)
+    # الرسم
+    if jam:
+        draw_jam_art(cv, w / 2.0 - S(140), S(46), S(280))
+    else:
+        draw_printer_art(cv, w / 2.0 - S(140), S(46), S(280), tray=tray)
 
     # العنوان
-    cv.text(w / 2.0, S(388), "محتاجة ورق", S(62), "bold", INK, "s", rtl=True)
+    cv.text(w / 2.0, S(388), "الورق محشور" if jam else "محتاجة ورق", S(62), "bold",
+            JAM_INK if jam else INK, "s", rtl=True)
 
     # اسم المكنة: كبير وواضح، وبيتصغّر لو الاسم طويل
     size = S(30)
@@ -3843,7 +4072,12 @@ def draw_card(cv, w, h, name, fonts, tray=0.85, countdown=None, hint=True):
     cv.text(w / 2.0, y0 + S(26), name, size, "bold", NAME_INK, "center")
 
     if hint:
-        cv.text(w / 2.0, S(488), "حطّ ورق في الدرج وكمّل الطباعة", S(20), "normal", MUTED, "center", rtl=True)
+        if jam:
+            cv.text(w / 2.0, S(488), "افتح المكنة وشيل الورق المحشور وكمّل الطباعة", S(20), "normal",
+                    MUTED, "center", rtl=True)
+        else:
+            cv.text(w / 2.0, S(488), "حطّ ورق في الدرج وكمّل الطباعة", S(20), "normal", MUTED,
+                    "center", rtl=True)
         cv.text(w / 2.0, S(516), "تدوس على النافذة أو Esc عشان تقفلها", S(15), "normal", "#A6AEBA",
                 "center", rtl=True)
 
@@ -3853,7 +4087,7 @@ def draw_card(cv, w, h, name, fonts, tray=0.85, countdown=None, hint=True):
         yb, bh = h - S(16), S(6)
         cv.rrect(x0, yb, x1, yb + bh, bh / 2.0, "#EDF0F4")
         if rem > 0:
-            cv.rrect(x0, yb, x0 + (x1 - x0) * rem, yb + bh, bh / 2.0, AMBER)
+            cv.rrect(x0, yb, x0 + (x1 - x0) * rem, yb + bh, bh / 2.0, accent)
 
 
 def layout_windows(n, screen_w, screen_h, gap=36, min_scale=0.55):
@@ -3945,12 +4179,16 @@ class TkCanvas(object):
 # --------------------------------------------------------------------
 
 def paper_alert_sync(alerts, states):
-    """القرار كله في مكان واحد: مين يظهر، ومين يتقفل، ومين مسموح يرجع تاني.
-    states = {اسم المكنة: True/False/None}"""
+    """القرار كله في مكان واحد: مين يظهر، وإيه نوع تنبيهه، ومين يتقفل، ومين مسموح يرجع تاني.
+    states = {اسم المكنة: "jam" / "paper" / True / False / None}"""
     states = states or {}
+    items = []
     for n, v in states.items():
-        alerts.note(n, v)
-    alerts.sync([n for n, v in states.items() if v is True])
+        kd = "jam" if v == "jam" else ("paper" if (v is True or v == "paper") else None)
+        alerts.note(n, kd if kd else v)
+        if kd:
+            items.append((n, kd))
+    alerts.sync(items)
 
 
 PAPER_ALERT_VOICE_SECS = 8.0     # أقصى وقت نستناه لاسم المكنة يتقال
@@ -3999,6 +4237,95 @@ def alert_wav_path(kind):
         return p
 
 
+ALERT_CUSTOM_NAMES = ("paper_alert.wav", "alert_voice.wav", "alert_custom.wav")
+JAM_CUSTOM_NAMES = ("paper_jam.wav", "jam_alert.wav", "alert_jam.wav")
+
+# الجملة الافتراضية للحشر: نفس روح تنبيه الورق (المكنة بتتكلم عن نفسها)
+JAM_DEFAULT_TEXT = u"الورق محشور جوه {printer}. افتحني وشيله. الطالب مستني."
+JAM_DEFAULT_SOLO = u"الورق محشور جوايا. افتحني وشيله. الطالب مستني."
+
+
+def jam_default_text(names):
+    """جملة الحشر الافتراضية، ومعاها اسم المكنة لو عنده اسم."""
+    nm = [str(n) for n in (names or []) if n]
+    if not nm:
+        return JAM_DEFAULT_SOLO
+    return _fill_printer(JAM_DEFAULT_TEXT, nm)
+
+
+def _app_dir():
+    """فولدر البرنامج نفسه (الملف اللي هو شغّاله)."""
+    try:
+        return os.path.dirname(os.path.abspath(__file__))
+    except Exception:
+        return os.getcwd()
+
+
+def custom_alert_wav(kind="paper"):
+    """ملف صوت جاهز لجملته هو: جنب البرنامج، أو جنب ملف الإعدادات.
+    لو موجود بنشغّله بدل الكلام الآلي — كده ينفع نحط صوت أحسن بعدين من غير كود.
+    kind = "paper" (paper_alert.wav) أو "jam" (paper_jam.wav)."""
+    names = JAM_CUSTOM_NAMES if kind == "jam" else ALERT_CUSTOM_NAMES
+    for folder in (_app_dir(), os.path.dirname(settings_path())):
+        for nm in names:
+            try:
+                p = os.path.join(folder, nm)
+                if os.path.isfile(p):
+                    return p
+            except Exception:
+                pass
+    return None
+
+
+def alert_voice_info():
+    """(في صوت؟ عربي؟ اسمه) — للشرح في الإعدادات، من غير ما نغيّر أي حاجة."""
+    info = dict(any=False, arabic=False, name="")
+    if not HAS_COM:
+        return info
+    com = False
+    try:
+        pythoncom.CoInitialize()
+        com = True
+    except Exception:
+        pass
+    try:
+        v = win32client.Dispatch("SAPI.SpVoice")
+        info["any"] = True
+        try:
+            info["name"] = str(v.Voice.GetDescription())
+        except Exception:
+            pass
+        try:
+            ar = v.GetVoices("Language=401", "")      # 401 = عربي
+            if ar.Count > 0:
+                info["arabic"] = True
+                try:
+                    info["name"] = str(ar.Item(0).GetDescription())
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    except Exception:
+        pass
+    finally:
+        if com:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+    return info
+
+
+def _fill_printer(text, names):
+    """{printer} أو {اسم المكنة} في جملته يتحولوا لاسم المكنة الحقيقي."""
+    s = str(text or "")
+    nm = u"، ".join([str(n) for n in (names or []) if n])
+    for k in ("{printer}", "{name}", "{المكنة}", "{اسم المكنة}", "{اسم_المكنة}"):
+        if k in s:
+            s = s.replace(k, nm)
+    return re.sub(r"\s{2,}", " ", s).strip()
+
+
 def make_sapi_voice():
     """(الصوت، عربي؟) من ويندوز نفسه. (None, False) لو مفيش صوت خالص."""
     if not HAS_COM:
@@ -4021,17 +4348,56 @@ def make_sapi_voice():
 class PaperSound(object):
     """تنبيه الورق بالصوت: صفير، مقطع «أنا مكنة»، اسم المكنة بصوت ويندوز،
     ومقطع «حد يحطلي ورق. الطالب عايز يروح.» — وبعدها سكون ٥ ثواني، وهكذا.
+    ولما الورق يحشر: نفس الصفير وجملة الحشر (اللي هو كتبها أو الافتراضية).
     كله في خيط لوحده: مش بيوقف الواجهة ولا طابور الطباعة."""
 
     def __init__(self):
         self._ev = None
         self._th = None
         self._lock = threading.Lock()
-        self._names = []
+        self._names = []          # مكن الورق
+        self._text = ""           # جملة الورق
+        self._jam_names = []      # مكن الحشر
+        self._jam_text = ""       # جملة الحشر
+        self._groups = []         # [("paper", [أسماء])، ("jam", [أسماء])] — اللي بيتقال في المرة
+        self._pv = None
         self._tried = False
+
+    # ---------- إعداد
+    def _rebuild(self):
+        g = []
+        if self._names or not self._jam_names:
+            g.append(("paper", list(self._names)))
+        if self._jam_names:
+            g.append(("jam", list(self._jam_names)))
+        self._groups = g
 
     def set_names(self, names):
         self._names = [str(n) for n in (names or []) if n]
+        self._rebuild()
+
+    def set_jam_names(self, names):
+        self._jam_names = [str(n) for n in (names or []) if n]
+        self._rebuild()
+
+    def set_groups(self, groups):
+        """[(نوع، [أسماء])] — النوع "paper" أو "jam". نافذتين مختلفين = جملتين في نفس المرة."""
+        paper, jam = [], []
+        for kd, ns in (groups or []):
+            if kd == "jam":
+                jam = [str(n) for n in (ns or []) if n]
+            else:
+                paper = [str(n) for n in (ns or []) if n]
+        self._names, self._jam_names = paper, jam
+        self._rebuild()
+
+    def set_text(self, txt):
+        """جملته هو. فاضية = التنبيه الأصلي بالمقاطع زي ما كان."""
+        self._text = str(txt or "").strip()
+
+    def set_jam_text(self, txt):
+        """جملة الحشر. فاضية = الجملة الافتراضية بنفس الروح."""
+        self._jam_text = str(txt or "").strip()
 
     def start(self):
         with self._lock:
@@ -4093,13 +4459,34 @@ class PaperSound(object):
                 pass
 
     @staticmethod
-    def _say(voice, text, ev):
-        """بينطق الأسماء. False لو الصوت مش شغال (ساعتها بنكمّل بالمقاطع بس)."""
+    def _jam_beeps(ev=None):
+        """تلات نغمات مختلفة عن صفيرة الورق: الحشر بيتعرف من غير كلام."""
+        if winsound is None:
+            return
+        for f in (880, 660, 880):
+            if ev is not None and ev.is_set():
+                return
+            try:
+                winsound.Beep(f, 130)
+            except Exception:
+                try:
+                    winsound.MessageBeep(winsound.MB_ICONHAND)
+                except Exception:
+                    pass
+                return
+
+    @staticmethod
+    def _say(voice, text, ev, secs=None):
+        """بينطق الكلام. False لو الصوت مش شغال (ساعتها بنكمّل بالمقاطع بس)."""
+        try:
+            voice.Speak("", 2)            # نفضّى أي كلام قديم لسه في الطابور
+        except Exception:
+            pass
         try:
             voice.Speak(text, 1)          # غير متزامن
         except Exception:
             return False
-        end = time.time() + PAPER_ALERT_VOICE_SECS
+        end = time.time() + max(1.0, float(secs or PAPER_ALERT_VOICE_SECS))
         while time.time() < end and not ev.is_set():
             try:
                 if voice.WaitUntilDone(200):
@@ -4109,25 +4496,210 @@ class PaperSound(object):
                 return True
         return True
 
-    def _round(self, ev, voice, arabic):
-        """صفير، «أنا مكنة»، اسم المكنة، «حد يحطلي ورق...»."""
-        self._beep()
+    def _play_file(self, path, ev):
+        """بيشغّل ملف WAV من بره (صوته هو) وبيستنى مدته. False لو مقدرش."""
+        if winsound is None or not path:
+            return False
+        try:
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        except Exception:
+            return False
+        secs = 0.0
+        try:
+            with wave.open(path, "rb") as w:
+                secs = float(w.getnframes()) / float(w.getframerate() or 1)
+        except Exception:
+            secs = 0.0
+        end = time.time() + max(0.4, min(120.0, secs or 5.0))
+        while time.time() < end:
+            if ev.is_set():
+                try:
+                    winsound.PlaySound(None, winsound.SND_PURGE)
+                except Exception:
+                    pass
+                return True
+            time.sleep(0.05)
+        return True
+
+    # ---------- جولات الصوت
+    def _round_custom(self, ev, voice, arabic, text, names, kind="paper"):
+        """جملته هو: ملف صوت جاهز لو موجود، وإلا كلام ويندوز، وإلا التنبيه الأصلي."""
+        p = custom_alert_wav(kind)
+        if p and self._play_file(p, ev):
+            return True
         if ev.is_set():
             return True
+        line = _fill_printer(text, names)
+        if not line:
+            return True
+        if voice is not None and (arabic or not _has_arabic(line)):
+            secs = min(40.0, 2.5 + len(line) / 11.0)     # على قد طول الجملة
+            if self._say(voice, line, ev, secs):
+                return True
+            return False                     # الصوت وقع: من هنا ورايح التنبيه الأصلي
+        # مفيش صوت عربي على الجهاز: منقراهاش بالإنجليزي عشان ما تطلعش كلام مش مفهوم
+        if kind == "jam":
+            return self._jam_round(ev, voice, arabic, names)
         self._play("intro", ev)
         if ev.is_set():
             return True
-        names = list(self._names)
+        self._play("outro", ev)
+        return True
+
+    def _paper_round(self, ev, voice, arabic, names):
+        """التنبيه الأصلي: «أنا مكنة» + اسم المكنة + «حد يحطلي ورق...»."""
+        self._play("intro", ev)
+        if ev.is_set():
+            return True
+        names = [n for n in (names or []) if n]
         failed = False
         if voice is not None and names:
             if not arabic:                       # اسم عربي من غير صوت عربي: ما نقراهوش غلط
                 names = [n for n in names if not _has_arabic(n)]
-            if names and not self._say(voice, u"\u060c ".join(names), ev):
+            if names and not self._say(voice, u"، ".join(names), ev):
                 failed = True                    # الصوت وقع: من هنا ورايح المقاطع بس
         if ev.is_set():
             return True
         self._play("outro", ev)
         return not failed
+
+    def _jam_round(self, ev, voice, arabic, names):
+        """الحشر: جملة واحدة بنفس الروح. من غير مقاطع الورق — دي بتقول «عايزة ورق» غلط."""
+        p = custom_alert_wav("jam")          # paper_jam.wav لو حاطه بياخد مكان الكلام
+        if p and self._play_file(p, ev):
+            return True
+        if ev.is_set():
+            return True
+        line = jam_default_text(names)
+        if voice is not None and (arabic or not _has_arabic(line)):
+            secs = min(40.0, 2.5 + len(line) / 11.0)
+            if self._say(voice, line, ev, secs):
+                return True
+            self._jam_beeps(ev)
+            return False
+        # مفيش صوت عربي: المكنة بتقول اسمها، وبعدها تلات نغمات
+        self._play("intro", ev)
+        if ev.is_set():
+            return True
+        nm = [n for n in (names or []) if n]
+        if voice is not None and nm:
+            if not arabic:
+                nm = [n for n in nm if not _has_arabic(n)]
+            if nm:
+                self._say(voice, u"، ".join(nm), ev)
+        if ev.is_set():
+            return True
+        self._jam_beeps(ev)
+        return True
+
+    def _one(self, ev, voice, arabic, kind, names):
+        """جولة واحدة لنوع واحد (من غير الصفير: الصفير مرة واحدة في أول المرة)."""
+        txt = (self._jam_text if kind == "jam" else self._text) or ""
+        if str(txt).strip():
+            return self._round_custom(ev, voice, arabic, str(txt).strip(), names, kind)
+        if kind == "jam":
+            return self._jam_round(ev, voice, arabic, names)
+        return self._paper_round(ev, voice, arabic, names)
+
+    def _round_all(self, ev, voice, arabic):
+        """صفير واحد، وبعدها كل نوع مفتوح بيتقال مرة: ورق، وبعده حشر."""
+        self._beep()
+        if ev.is_set():
+            return True
+        ok = True
+        for kind, names in (self._groups or [("paper", [])]):
+            if ev.is_set():
+                break
+            try:
+                r = self._one(ev, voice, arabic, kind, names)
+            except Exception:
+                r = True
+            if r is False:
+                ok = False
+        return ok
+
+    def _round(self, ev, voice, arabic, text=None, names=None):
+        """جولة الورق لوحدها (زي الأول): صفير، وبعدها جملته أو «أنا مكنة» + الاسم + المقطع."""
+        self._beep()
+        if ev.is_set():
+            return True
+        txt = (self._text if text is None else text) or ""
+        nm = list(self._names if names is None else names)
+        if str(txt).strip():
+            return self._round_custom(ev, voice, arabic, str(txt).strip(), nm, "paper")
+        return self._paper_round(ev, voice, arabic, nm)
+
+    def _preview_round(self, kind, ev, voice, arabic, txt, nm):
+        """مرة واحدة بس، بنفس ترتيب التنبيه الحقيقي."""
+        self._beep()
+        if ev.is_set():
+            return True
+        if str(txt).strip():
+            return self._round_custom(ev, voice, arabic, str(txt).strip(), nm, kind)
+        if kind == "jam":
+            return self._jam_round(ev, voice, arabic, nm)
+        return self._paper_round(ev, voice, arabic, nm)
+
+    def preview(self, text=None, names=None, kind="paper"):
+        """يسمّع الجملة مرة واحدة بنفس طريقة التنبيه. بيرجّع:
+        "empty" (مفيش جملة — للورق بس)، "file" (هيشغّل ملف الصوت)،
+        "voice" (هيقراها ويندوز)، "no_arabic" (مفيش صوت عربي فهيشغّل التنبيه الأصلي)."""
+        if text is None:
+            txt = (self._jam_text if kind == "jam" else self._text)
+        else:
+            txt = text
+        txt = str(txt or "").strip()
+        nm = list(self._names if names is None else names)
+        try:
+            if self._pv is not None:
+                self._pv.set()
+        except Exception:
+            pass
+        ev = threading.Event()
+        self._pv = ev
+        res = "voice"
+        if not txt and kind != "jam":
+            res = "empty"
+        elif custom_alert_wav(kind):
+            res = "file"
+        else:
+            info = alert_voice_info()
+            if not info.get("any") or (_has_arabic(txt) and not info.get("arabic")):
+                res = "no_arabic"
+
+        def work():
+            try:
+                if HAS_COM:
+                    pythoncom.CoInitialize()
+            except Exception:
+                pass
+            voice, arabic = None, False
+            try:
+                try:
+                    voice, arabic = make_sapi_voice()
+                except Exception:
+                    voice, arabic = None, False
+                self._preview_round(kind, ev, voice, arabic, txt, nm)
+            except Exception:
+                pass
+            finally:
+                try:
+                    if voice is not None:
+                        voice.Speak("", 1 | 2)
+                except Exception:
+                    pass
+                try:
+                    if winsound is not None:
+                        winsound.PlaySound(None, winsound.SND_PURGE)
+                except Exception:
+                    pass
+                try:
+                    if HAS_COM:
+                        pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+        threading.Thread(target=work, daemon=True).start()
+        return res
 
     def _run(self, ev):
         try:
@@ -4146,7 +4718,7 @@ class PaperSound(object):
                         voice, arabic = None, False
                 t0 = time.time()
                 try:
-                    ok = self._round(ev, voice, arabic)
+                    ok = self._round_all(ev, voice, arabic)
                 except Exception:
                     ok = True
                 if ok is False:
@@ -4171,6 +4743,7 @@ class PaperSound(object):
                     pythoncom.CoUninitialize()
             except Exception:
                 pass
+
 
 
 def _force_visible(win):
@@ -4206,6 +4779,27 @@ class PaperAlerts(object):
         self._sound = PaperSound()
         self._esc = False
 
+    def set_alert_text(self, txt):
+        """جملة تنبيه الورق اللي هو كتبها (فاضية = الأصلي)."""
+        try:
+            self._sound.set_text(txt)
+        except Exception:
+            pass
+
+    def set_jam_text(self, txt):
+        """جملة تنبيه الحشر اللي هو كتبها (فاضية = الافتراضية)."""
+        try:
+            self._sound.set_jam_text(txt)
+        except Exception:
+            pass
+
+    def preview_alert(self, txt=None, names=None, kind="paper"):
+        """«اسمعها» في الإعدادات — للورق أو للحشر."""
+        try:
+            return self._sound.preview(txt, names, kind)
+        except Exception:
+            return "empty"
+
     # ---------- ويندوز
     def _screen(self):
         try:
@@ -4213,7 +4807,7 @@ class PaperAlerts(object):
         except Exception:
             return 1920, 1080
 
-    def _make(self, name, size):
+    def _make(self, name, size, kind="paper"):
         w = tk.Toplevel(self.app)
         try:
             w.overrideredirect(True)
@@ -4229,7 +4823,7 @@ class PaperAlerts(object):
             pass
         cv = tk.Canvas(w, highlightthickness=0, bd=0, bg=WHITE)
         cv.pack(fill="both", expand=True)
-        self.wins[name] = {"win": w, "cv": cv, "size": size}
+        self.wins[name] = {"win": w, "cv": cv, "size": size, "kind": kind}
         self._paint(name, size)
         self._bind_close(name, w, cv)
         return w
@@ -4280,7 +4874,12 @@ class PaperAlerts(object):
         """بعد أي تغيير: الصوت وEsc على قد النوافذ المفتوحة."""
         if self.wins:
             self._bind_esc()
-            self._sound.set_names(list(self.wins))
+            groups = []
+            for kd in ("paper", "jam"):
+                ns = [n for n, d in self.wins.items() if (d.get("kind") or "paper") == kd]
+                if ns:
+                    groups.append((kd, ns))
+            self._sound.set_groups(groups)
             self._sound.start()
         else:
             self._sound.stop()
@@ -4303,7 +4902,7 @@ class PaperAlerts(object):
             cv.configure(width=w, height=h)
             if self.family is None:
                 self.family = paper_font_family(self.app)
-            draw_card(TkCanvas(cv, self.family), w, h, name, None)
+            draw_card(TkCanvas(cv, self.family), w, h, name, None, kind=(d.get("kind") or "paper"))
         except Exception:
             pass
 
@@ -4338,8 +4937,29 @@ class PaperAlerts(object):
             _force_visible(d["win"])
 
     # ---------- الواجهة اللي البرنامج بينادي عليها
-    def sync(self, names):
-        names = [n for n in dict.fromkeys(names) if n and n not in self.dismissed]
+    @staticmethod
+    def _pairs(items):
+        """[(اسم، نوع)] — بيقبل أسماء لوحدها (نوعها ورق) أو أزواج (اسم، نوع)."""
+        out = []
+        for it in (items or []):
+            if isinstance(it, (tuple, list)):
+                nm = it[0] if it else None
+                kd = it[1] if len(it) > 1 else "paper"
+            else:
+                nm, kd = it, "paper"
+            if nm:
+                out.append((str(nm), "jam" if kd == "jam" else "paper"))
+        return out
+
+    def sync(self, items):
+        """items = أسماء أو [(اسم، "paper"/"jam")]. نافذة واحدة لكل مكنة، بشكل اللي هي فيه."""
+        pairs, seen = [], set()
+        for nm, kd in self._pairs(items):
+            if nm in seen or nm in self.dismissed:
+                continue
+            seen.add(nm)
+            pairs.append((nm, kd))
+        names = [n for n, _ in pairs]
         keep = set(names)
         for n in list(self.wins):
             if n not in keep:
@@ -4348,13 +4968,14 @@ class PaperAlerts(object):
             self._changed()
             return
         size, rows, per_row = layout_windows(len(names), *self._screen())
-        for n in names:
+        for n, kd in pairs:
             d = self.wins.get(n)
             if d is None:
-                self._make(n, size)
-            elif d.get("size") != size:      # المقاس اتغير بس: نعيد الرسم
+                self._make(n, size, kd)
+            elif d.get("size") != size or (d.get("kind") or "paper") != kd:
                 d["size"] = size
-                self._paint(n, size)
+                d["kind"] = kd
+                self._paint(n, size)          # المقاس أو النوع اتغير: نعيد الرسم
         self._place(names, size, rows, per_row)
         self._changed()
 
@@ -4495,7 +5116,7 @@ class PaperMonitor(threading.Thread):
     @staticmethod
     def _probe(name, wmi, box):
         try:
-            box["v"] = paper_state_map([name], (name,) if wmi else ())[name]
+            box["v"] = problem_state_map([name], (name,) if wmi else ())[name]
         except Exception:
             box["v"] = None
 
@@ -6630,9 +7251,12 @@ if tk is not None:
     class App(BaseTk):
         def __init__(self):
             super().__init__()
-            self.title("Batch Printer v" + app_version())   # النسخة الحقيقية اللي هو شغالها
+            self.title(APP_NAME)      # اسمه هو، من غير رقم نسخة (الرقم في VERSION جوه الكود)
             self._set_app_icon()
             self.cfg = load_settings()
+            # اللي ظبطه بإيده في أي وقت: بيتحفظ مع الإعدادات، وهو اللي يمشي على أي حاجة أوتوماتيك
+            self._manual = set(self.cfg.get("manual_keys") or ())
+            self._auto = 0                 # البرنامج وهو بيكتب القيم: مش اختيار منه
             # تنبيه الورق: خيار محفوظ في الإعدادات، وبيبدأ شغله مع فتح البرنامج
             self.paper_alert = tk.BooleanVar(value=bool(self.cfg.get("paper_alert", True)))
             self._paper_wins = PaperAlerts(self)
@@ -6772,15 +7396,16 @@ if tk is not None:
             self.after(750, self._fix_v_split)
             self._setup_renaming()
             self._restore_vars()
+            self._watch_manual()        # من هنا ورايح: كل تغيير بإيده بيتسجل
             self._sync_transfer_flag()
             try:
                 self.v["transfer_jobs"].trace_add("write", lambda *a: self._sync_transfer_flag())
             except Exception:
                 pass
             self._migrate_gap5()               # صفر قديم في الإعدادات المحفوظة -> ٥ مللي (مرة واحدة)
-            try:                       # البوكلت إعداد شغل مش إعداد دائم: منبدأش على Booklet بقايمة فاضية
-                if self.v["handling"].get() == "booklet":
-                    self.v["handling"].set("scale")
+            try:      # البوكلت إعداد شغل مش إعداد دائم — إلا لو هو ظبطه بإيده، ساعتها يفضل زي ما هو
+                if self.v["handling"].get() == "booklet" and "handling" not in self._manual:
+                    self._set_auto("handling", "scale")
                     self._show_handling()
             except Exception:
                 pass
@@ -7420,11 +8045,40 @@ if tk is not None:
                               "ورق، أو بعد ١٠ ثواني من أول حركة ماوس.",
                       wraplength=420, foreground="#7a7a7a").grid(row=3, column=1, columnspan=2, sticky="w",
                                                                   padx=10, pady=(2, 0))
+            ttk.Label(f, text="كلام التنبيه").grid(row=4, column=0, sticky="nw", pady=(12, 0))
+            ttk.Entry(f, textvariable=self.v_alert_text, width=42).grid(
+                row=4, column=1, sticky="w", padx=10, pady=(12, 0))
+            _vb = ttk.Frame(f)
+            _vb.grid(row=4, column=2, sticky="w", pady=(12, 0))
+            ttk.Button(_vb, text="اسمعها", command=self._test_alert_text).pack(side="left", padx=(0, 4))
+            ttk.Button(_vb, text="رجّع الأصلي", command=self._reset_alert_text).pack(side="left")
+            ttk.Label(f, text="كلام الحشر").grid(row=5, column=0, sticky="nw", pady=(10, 0))
+            ttk.Entry(f, textvariable=self.v_jam_text, width=42).grid(
+                row=5, column=1, sticky="w", padx=10, pady=(10, 0))
+            _vj = ttk.Frame(f)
+            _vj.grid(row=5, column=2, sticky="w", pady=(10, 0))
+            _vj1 = ttk.Frame(_vj)
+            _vj1.pack(side="top", fill="x")
+            ttk.Button(_vj1, text="اسمعها", command=self._test_jam_text).pack(side="left", padx=(0, 4))
+            ttk.Button(_vj1, text="رجّع الأصلي", command=self._reset_jam_text).pack(side="left")
+            ttk.Label(f, text="اكتب جملتك زي ما تحب وهي اللي هتتقال في تنبيه الورق. سيبها فاضية عشان "
+                              "يرجع للتنبيه الأصلي. لو عايز اسم المكنة جوه الجملة اكتب {printer}.",
+                      wraplength=580, foreground="#7a7a7a").grid(row=6, column=0, columnspan=3, sticky="w",
+                                                                  pady=(2, 0))
+            ttk.Label(f, text="ونفس الحكاية لو الورق اتحشر: جملة لوحدها في خانة «كلام الحشر». سيبها فاضية "
+                              "وهيقول: «الورق محشور جوه {printer}. افتحني وشيله. الطالب مستني.» ولو حطيت "
+                              "ملف اسمه paper_jam.wav جنب البرنامج، ده اللي هيتشغّل بدل الكلام.",
+                      wraplength=580, foreground="#7a7a7a").grid(row=7, column=0, columnspan=3, sticky="w",
+                                                                  pady=(2, 0))
+            ttk.Label(f, text=self._voice_note(), wraplength=580, foreground="#7a7a7a").grid(
+                row=8, column=0, columnspan=3, sticky="w", pady=(2, 0))
             ttk.Label(f, text="Your options are saved automatically in:").grid(
-                row=4, column=0, columnspan=2, sticky="w", pady=(14, 0))
-            ttk.Label(f, text=settings_path(), wraplength=420).grid(row=5, column=0, columnspan=2, sticky="w")
+                row=9, column=0, columnspan=2, sticky="w", pady=(14, 0))
+            ttk.Label(f, text=settings_path(), wraplength=420).grid(row=10, column=0, columnspan=2, sticky="w")
+            ttk.Label(f, text=u"الإصدار: v%s" % app_version(), foreground="#7a7a7a").grid(
+                row=10, column=2, sticky="e")
             bf = ttk.Frame(f)
-            bf.grid(row=6, column=0, columnspan=2, sticky="e", pady=(14, 0))
+            bf.grid(row=11, column=0, columnspan=2, sticky="e", pady=(14, 0))
             ttk.Button(bf, text="Open folder", command=self._open_settings_folder).pack(side="left", padx=4)
             ttk.Button(bf, text="المقاسات المتعلّمة", command=self.open_learned).pack(side="left", padx=4)
             ttk.Button(bf, text="رجّع ترتيب الزراير", command=self.reset_ui_order).pack(side="left", padx=4)
@@ -7432,7 +8086,7 @@ if tk is not None:
             ttk.Button(bf, text="Close", command=close).pack(side="left", padx=4)
             ttk.Label(f, text="Tip: right-click any button, checkbox or title to rename it.\n"
                               "Right-click a printer to rename it (the real name stays in the tooltip).",
-                      wraplength=420).grid(row=7, column=0, columnspan=2, sticky="w", pady=(12, 0))
+                      wraplength=420).grid(row=10, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
         def open_learned(self):
             """المقاسات اللي البرنامج اتعلمها من تصحيحاته: يشوفها، ينسخها، أو يمسحها."""
@@ -7546,13 +8200,18 @@ if tk is not None:
         def reset_settings(self):
             if not messagebox.askyesno("Reset settings", "Reset all options to their defaults?"):
                 return
+            self._manual = set()                # إعادة الضبط: مفيش اختيار يدوي بعد كده
             for k, val in self.defaults.items():
                 if k == "printer":
                     continue
                 try:
-                    self.v[k].set(val)
+                    self._set_auto(k, val)
                 except Exception:
                     pass
+            try:      # جملة التنبيه كمان ترجع للأصلي
+                self.v_alert_text.set("")
+            except Exception:
+                pass
             self._booklet_job_lang = None      # إعادة الضبط = دفعة جديدة: سؤال البوكلت يتسأل تاني
             self.sel = set()
             self.hidden = set()
@@ -7621,7 +8280,14 @@ if tk is not None:
                     "kind_learn": dict(getattr(self, "kind_learn", {}) or {}),
                     "tb_order": (list(self._tb_order) if getattr(self, "_tb_order", None)
                                  else (self.cfg.get("tb_order") or list(TB_DEFAULT))),
+                    "manual_keys": sorted(getattr(self, "_manual", ())),
                     "paper_alert": bool(self.paper_alert.get()),
+                    "paper_alert_text": str(getattr(self, "v_alert_text", None).get()
+                                            if getattr(self, "v_alert_text", None) is not None else
+                                            (self.cfg.get("paper_alert_text") or "")).strip(),
+                    "paper_jam_text": str(getattr(self, "v_jam_text", None).get()
+                                          if getattr(self, "v_jam_text", None) is not None else
+                                          (self.cfg.get("paper_jam_text") or "")).strip(),
                     "tray_cfg": dict(self.cfg.get("tray_cfg") or {})}
 
         def save_now(self):
@@ -7632,17 +8298,155 @@ if tk is not None:
 
         def _restore_vars(self):
             self._migrate_bw_gray()
+            try:      # جملة تنبيه الورق المحفوظة توصل للصوت على طول
+                self._paper_wins.set_alert_text(self.alert_text())
+                self.v_alert_text.trace_add("write", lambda *a: self._alert_text_changed())
+            except Exception:
+                pass
+            try:      # ونفس الحكاية لجملة الحشر
+                self._paper_wins.set_jam_text(self.jam_text())
+                self.v_jam_text.trace_add("write", lambda *a: self._jam_text_changed())
+            except Exception:
+                pass
             for k, val in clean_saved(self.cfg.get("vars")).items():
                 if k in self.v:
                     try:
                         self.v[k].set(val)
                     except Exception:
                         pass
-            try:      # زرار الدرج ما يفضلش شغال من غير درجات محفوظة
-                if self.v["tray_split"].get() and not tray_cfg_ok(self.cfg.get("tray_cfg") or {}):
-                    self.v["tray_split"].set(False)
+            try:      # زرار الدرج: لو ظبطه بإيده بيفضل شغال، والطباعة بتقول إن الدرج مش موجود
+                if (self.v["tray_split"].get() and not tray_cfg_ok(self.cfg.get("tray_cfg") or {})
+                        and "tray_split" not in self._manual):
+                    self._set_auto("tray_split", False)
             except Exception:
                 pass
+
+        def alert_text(self):
+            """جملة تنبيه الورق اللي هو كتبها (فاضية = التنبيه الأصلي)."""
+            try:
+                return str(self.v_alert_text.get() or "").strip()
+            except Exception:
+                return str(self.cfg.get("paper_alert_text") or "").strip()
+
+        def _alert_text_changed(self):
+            """الجملة بتتحفظ لوحدها، وبتوصل للتنبيه من غير ما يقفل البرنامج."""
+            try:
+                txt = self.alert_text()
+                self.cfg["paper_alert_text"] = txt
+                self._paper_wins.set_alert_text(txt)
+            except Exception:
+                pass
+            try:
+                if getattr(self, "_alert_save_job", None):
+                    self.after_cancel(self._alert_save_job)
+            except Exception:
+                pass
+            try:
+                self._alert_save_job = self.after(700, self.save_now)
+            except Exception:
+                pass
+
+        def _voice_note(self):
+            """سطر بيقول له صوته هيتكلم إزاي — قبل ما يعتمد على الجملة."""
+            try:
+                p = custom_alert_wav()
+                if p:
+                    return "الصوت: ملف %s اللي جنب البرنامج (أحسن من أي كلام آلي)." % os.path.basename(p)
+                info = alert_voice_info()
+                if info.get("arabic"):
+                    return "الصوت: %s — عربي، فهيقرا جملتك زي ما هي." % (info.get("name") or "صوت ويندوز")
+                if info.get("any"):
+                    return ("مفيش صوت عربي على الجهاز (الموجود: %s)، فجملتك مش هتتقري وهيفضل "
+                            "التنبيه الأصلي يشتغل. حط ملف اسمه paper_alert.wav جنب البرنامج وهيتشغّل بدل الكلام."
+                            % (info.get("name") or "إنجليزي"))
+                return ("الجهاز مفيهوش صوت ويندوز خالص، فهيفضل التنبيه الأصلي يشتغل. "
+                        "حط ملف اسمه paper_alert.wav جنب البرنامج وهيتشغّل بدل الكلام.")
+            except Exception:
+                return ""
+
+        def _test_alert_text(self):
+            """«اسمعها»: نفس اللي هيحصل وقت التنبيه، مرة واحدة."""
+            try:
+                txt = self.alert_text()
+                self.cfg["paper_alert_text"] = txt
+                self._paper_wins.set_alert_text(txt)
+            except Exception:
+                pass
+            names = list(getattr(self, "sel", None) or []) or list(getattr(self, "printers", [])[:1])
+            try:
+                kind = self._paper_wins.preview_alert(txt, names)
+            except Exception:
+                kind = "empty"
+            if kind == "empty":
+                messagebox.showinfo("تنبيه الورق", "الجملة فاضية، فالتنبيه الأصلي هو اللي بيشتغل. "
+                                                  "اكتب جملتك الأول وبعدين دوس اسمعها.", parent=getattr(self, "_dlg", None))
+            elif kind == "no_arabic":
+                messagebox.showinfo("تنبيه الورق",
+                                    "مفيش صوت عربي على الجهاز، فالجملة مش هتتقري.\n\n"
+                                    "اللي هتسمعه دلوقتي هو التنبيه الأصلي.\n"
+                                    "لو عايز جملتك بصوت حلو: حط ملف اسمه paper_alert.wav جنب "
+                                    "batch_printer.py وهيتشغّل بدل الكلام.", parent=getattr(self, "_dlg", None))
+
+        def _reset_alert_text(self):
+            """يرجّع التنبيه الأصلي."""
+            try:
+                self.v_alert_text.set("")
+            except Exception:
+                pass
+            self._alert_text_changed()
+
+        def jam_text(self):
+            """جملة تنبيه الحشر اللي هو كتبها (فاضية = الافتراضية)."""
+            try:
+                return str(self.v_jam_text.get() or "").strip()
+            except Exception:
+                return str(self.cfg.get("paper_jam_text") or "").strip()
+
+        def _jam_text_changed(self):
+            """الجملة بتتحفظ لوحدها، وبتوصل للتنبيه من غير ما يقفل البرنامج."""
+            try:
+                txt = self.jam_text()
+                self.cfg["paper_jam_text"] = txt
+                self._paper_wins.set_jam_text(txt)
+            except Exception:
+                pass
+            try:
+                if getattr(self, "_jam_save_job", None):
+                    self.after_cancel(self._jam_save_job)
+            except Exception:
+                pass
+            try:
+                self._jam_save_job = self.after(700, self.save_now)
+            except Exception:
+                pass
+
+        def _test_jam_text(self):
+            """«اسمعها» للحشر: نفس اللي هيحصل وقت الحشر، مرة واحدة."""
+            try:
+                txt = self.jam_text()
+                self.cfg["paper_jam_text"] = txt
+                self._paper_wins.set_jam_text(txt)
+            except Exception:
+                pass
+            names = list(getattr(self, "sel", None) or []) or list(getattr(self, "printers", [])[:1])
+            try:
+                kind = self._paper_wins.preview_alert(txt, names, "jam")
+            except Exception:
+                kind = "voice"
+            if kind == "no_arabic":
+                messagebox.showinfo("تنبيه الحشر",
+                                    "مفيش صوت عربي على الجهاز، فالجملة مش هتتقري.\n\n"
+                                    "اللي هتسمعه دلوقتي هو اسم المكنة وتلات نغمات.\n"
+                                    "لو عايز جملتك بصوت حلو: حط ملف اسمه paper_jam.wav جنب "
+                                    "batch_printer.py وهيتشغّل بدل الكلام.", parent=getattr(self, "_dlg", None))
+
+        def _reset_jam_text(self):
+            """يرجّع جملة الحشر الافتراضية."""
+            try:
+                self.v_jam_text.set("")
+            except Exception:
+                pass
+            self._jam_text_changed()
 
         def _migrate_bw_gray(self):
             """الأبيض والأسود اتشال من البرنامج: أي إعداد محفوظ كان مفعّل أسود وأبيض يرجع رمادي."""
@@ -7687,8 +8491,8 @@ if tk is not None:
                     zero = abs(float(cur.replace(",", "."))) < 1e-9
                 except Exception:
                     zero = (cur == "")
-                if zero:
-                    self.v["multi_gap"].set("5")
+                if zero and "multi_gap" not in getattr(self, "_manual", ()):
+                    self._set_auto("multi_gap", "5")
                 self.cfg["gap5_done"] = True       # خلصت: مش هتتنفذ تاني
                 vs = self.cfg.get("vars")
                 if not isinstance(vs, dict):
@@ -8167,6 +8971,8 @@ if tk is not None:
             S, B, I = tk.StringVar, tk.BooleanVar, tk.IntVar
             self.v_size = S(value=self.size_name)
             self.v_theme = S(value=self.theme)
+            self.v_alert_text = S(value=str(self.cfg.get("paper_alert_text") or ""))
+            self.v_jam_text = S(value=str(self.cfg.get("paper_jam_text") or ""))
             self.v = dict(
                 printer=S(), copies=I(value=1), collate=B(value=True), gray=B(), number=B(), enhance=B(),
                 dpi=S(value="Normal (200 dpi)"),
@@ -8196,7 +9002,53 @@ if tk is not None:
             """الشيك بوكس الداخلي بيتبع الملف المختار: محسّن ولا لأ."""
             try:
                 f = self.selected_file()
-                self.v["enhance"].set(bool(f and f in self.enh_files))
+                self._set_auto("enhance", bool(f and f in self.enh_files))
+            except Exception:
+                pass
+
+        def _set_auto(self, key, value):
+            """البرنامج بيكتب القيمة دي بنفسه (سمارت/تعلّم/افتراضي): مش بتتسجل كاختيار منه."""
+            self._auto += 1
+            try:
+                self.v[key].set(value)
+            except Exception:
+                pass
+            finally:
+                self._auto = max(0, self._auto - 1)
+
+        def _mark_manual(self, k):
+            """اتسجل إن ده اختيار بإيده: يفضل يمشي حتى لو السمارت عايز غير كده."""
+            if getattr(self, "_auto", 0) or k not in MANUAL_KEYS:
+                return
+            try:
+                self._manual.add(k)
+            except Exception:
+                pass
+
+        def _watch_manual(self):
+            """أي تغيير في إعداد من الإعدادات: لو بإيده يتسجل في _manual."""
+            for k in MANUAL_KEYS:
+                if k not in self.v:
+                    continue
+                try:
+                    self.v[k].trace_add("write", lambda *a, kk=k: self._mark_manual(kk))
+                except Exception:
+                    pass
+
+        def _pages_typed(self):
+            """أي كتابة أو لزق في خانة الصفحات: الراديو يروح على Pages لوحده.
+            كده مستحيل يكتب مدى ويطبع الملف كله."""
+            try:
+                txt = str(self.v["pages_text"].get() or "").strip()
+            except Exception:
+                return
+            if not txt:
+                return
+            if not any(ch.isdigit() or u"\u0660" <= ch <= u"\u0669" for ch in txt):
+                return
+            try:
+                if str(self.v["range"].get()) != "pages":
+                    self.v["range"].set("pages")
             except Exception:
                 pass
 
@@ -8212,7 +9064,7 @@ if tk is not None:
                 copies = max(1, int(g("copies")))
             except Exception:
                 copies = 1
-            return dict(
+            return range_guard(dict(
                 copies=copies, collate=g("collate"), gray=g("gray"), bw=False, number=g("number"), enhance=g("enhance"),   # bw دايماً False: الأبيض والأسود مابقاش موجود
                 enhance_files=set(self.enh_files), enh_params=self._enh_params(),
                 enh_rect_map=dict(self.enh_rects),
@@ -8236,6 +9088,7 @@ if tk is not None:
                 orient=ORIENTS[_tbl(g("orient"), ORIENTS, "Auto portrait/landscape")],
                 markups=WHATS[_tbl(g("what"), WHATS, "Document")],
                 split=g("split"), dist_mode="chunk", smart=g("smart"),
+                manual=set(getattr(self, "_manual", ())),
                 kind_map=dict(self.kind_override),
                 kind_lang=dict(getattr(self, "_booklet_lang", {}) or {}),
                 booklet_lang=str(getattr(self, "_booklet_last", "ar") or "ar"),
@@ -8243,7 +9096,7 @@ if tk is not None:
                 price_stamp=bool(self.price_stamp.get()), price_map=dict(self.price_map),
                 tray_on=bool(g("tray_split")), tray_cfg=dict(self.cfg.get("tray_cfg") or {}),
                 sheet_price=self.sheet_price.get(), price_mode=dict(self.price_mode),
-                booklet_price=self.booklet_price.get())
+                booklet_price=self.booklet_price.get()))
 
         # ---------- حفظ مكان الفواصل اللي بيتسحب
         def _save_sashes(self, *_):
@@ -8495,9 +9348,20 @@ if tk is not None:
             ttk.Radiobutton(pf, text="Pages:", variable=v["range"], value="pages").pack(side="left")
             e = ttk.Entry(pf, textvariable=v["pages_text"], width=14)
             e.pack(side="left", padx=(2, 0))
-            e.bind("<KeyRelease>", lambda ev: v["range"].set("pages"))
+            for _seq in ("<KeyRelease>", "<Return>", "<KP_Enter>", "<<Paste>>", "<FocusOut>", "<ButtonRelease-1>"):
+                try:
+                    e.bind(_seq, lambda ev: self._pages_typed())
+                except Exception:
+                    pass
+            try:      # وأي تغيير في الخانة (لزق بالماوس كمان) بيحوّل الراديو على Pages
+                v["pages_text"].trace_add("write", lambda *a: self._pages_typed())
+            except Exception:
+                pass
             ttk.Checkbutton(rg, text="Reverse pages", variable=v["reverse"]).grid(row=2, column=0, sticky="w")
             ttk.Label(rg, text="Sample: 1,5-9,12").grid(row=2, column=1, sticky="w")
+            ttk.Label(rg, text="المدى على صفحات الملف نفسه: البوكلت و٢/٤ في الصفحة بيترتبوا بعده",
+                      foreground="#7a7a7a", wraplength=230).grid(row=4, column=0, columnspan=2,
+                                                                 sticky="w", pady=(2, 0))
             ttk.Label(rg, text="Subset:").grid(row=3, column=0, sticky="e", pady=3)
             ttk.Combobox(rg, textvariable=v["subset"], values=list(SUBSETS), state="readonly",
                          width=20).grid(row=3, column=1, sticky="w")
@@ -8666,15 +9530,28 @@ if tk is not None:
                 pass
             self.lb_files.bind("<<ListboxSelect>>", self._on_file_select)
             self.lb_files.bind("<Double-Button-1>", self._on_file_dblclick)
-            for i, (t, c) in enumerate((("Add Files", self.add_files), ("Add Folder", self.add_folder),
-                                        ("Remove", self.remove_sel))):
-                ttk.Button(fl, text=t, command=c, width=10).grid(row=2, column=i, padx=2, pady=(0, 4))
-            self.btn_replace = ttk.Button(fl, text="استبدال", command=self.replace_original, width=10)
-            self.btn_replace.grid(row=2, column=3, padx=2, pady=(0, 4))
+            # زراير الملفات: كل الزراير تفضل جوه اللافته على أي عرض نافذة. لو المكان ضاق،
+            # آخر زرار ينزل سطر جديد بدل ما يخرج بره اللافته ويختفي (استبدال و Clear).
+            self._fb = ttk.Frame(fl, height=28)
+            self._fb.grid(row=2, column=0, columnspan=5, sticky="ew", padx=2, pady=(0, 4))
+            try:
+                self._fb.grid_propagate(False)    # عرضه من اللافته، مش من عرض الزراير
+            except Exception:
+                pass
+            self._fb_btns = [
+                ttk.Button(self._fb, text="Add Files", command=self.add_files, width=10),
+                ttk.Button(self._fb, text="Add Folder", command=self.add_folder, width=10),
+                ttk.Button(self._fb, text="Remove", command=self.remove_sel, width=10),
+                ttk.Button(self._fb, text="استبدال", command=self.replace_original, width=10),
+                ttk.Button(self._fb, text="Clear", command=self.clear, width=10),
+            ]
+            self.btn_replace = self._fb_btns[3]
             self.btn_replace.bind("<Button-3>", self._replace_menu)
             self._tip(self.btn_replace, "يحط مقاس صفحات كل ملف مختار جوه الملف الأصلي نفسه (استبدال، من غير نسخة). "
                                         "كليك يمين: استبدال بمقاس معيّن زي A4.")
-            ttk.Button(fl, text="Clear", command=self.clear, width=10).grid(row=2, column=4, padx=2, pady=(0, 4))
+            self._fb_sig = None
+            self._fb.bind("<Configure>", self._flow_file_buttons)
+            self.after(150, self._flow_file_buttons)
             self.lb_total = ttk.Label(fl, text="Total: 0 pages in 0 files")
             self.lb_total.grid(row=3, column=0, columnspan=5, sticky="w", padx=6, pady=(0, 4))
 
@@ -8864,13 +9741,21 @@ if tk is not None:
             try:
                 if self.v["handling"].get() == "booklet":
                     if not self.v["duplex"].get():
-                        self.v["duplex"].set(True)
-                    self.v["flip"].set("short")
+                        if "duplex" in getattr(self, "_manual", ()):
+                            # هو قافل الوجهين بإيده: اختياره يمشي، بس البوكلت محتاج وجهين
+                            self.log.insert("end", "Booklet: two-sided is off because you turned it off. "
+                                                   "A booklet needs two-sided - turn it back on for a proper booklet.\n")
+                            self.log.yview_moveto(1)
+                        else:
+                            self._set_auto("duplex", True)      # البوكلت من غير وجهين مفيش
+                    if "flip" not in getattr(self, "_manual", ()):
+                        self._set_auto("flip", "short")
                     self.rb_flip_long.state(["disabled"])
                     self.rb_flip_short.state(["disabled"])
                 elif self.v["handling"].get() == "scale":
-                    # تكست: البرنامج قاراها تكست، فالقَلب على الحرف الطويل — مقفولة مش بمزاجه
-                    self.v["flip"].set("long")
+                    # تكست: البرنامج قاراها تكست، فالقَلب على الحرف الطويل — إلا لو هو اختار بنفسه
+                    if "flip" not in getattr(self, "_manual", ()):
+                        self._set_auto("flip", "long")
                     self.rb_flip_long.state(["!disabled"])
                     self.rb_flip_short.state(["disabled"])
                 else:
@@ -9947,30 +10832,37 @@ if tk is not None:
 
 
         def _apply_kind_panel(self, new, blang=None):
-            """إعدادات النوع تظهر على اللوحة على طول (من غير أي نافذة)."""
+            """إعدادات النوع تظهر على اللوحة على طول (من غير أي نافذة).
+            اللي هو ظابطه بإيده ما بيتلمسش — النوع بيتغير، واختياراته تفضل."""
             try:
-                v = self.v
+                man = getattr(self, "_manual", ())
+
+                def put(k, val):
+                    if k in man:
+                        return
+                    self._set_auto(k, val)
+
                 if new == "doc":
-                    v["handling"].set("scale")
-                    v["scale_mode"].set("fit")
-                    v["orient"].set("Portrait")
-                    v["flip"].set("long")
+                    put("handling", "scale")
+                    put("scale_mode", "fit")
+                    put("orient", "Portrait")
+                    put("flip", "long")
                 elif new == "booklet":
-                    v["handling"].set("booklet")
-                    v["booklet_sub"].set("Both sides")
-                    v["bind"].set("Right" if blang == "ar" else "Left")
-                    v["orient"].set("Landscape")
+                    put("handling", "booklet")
+                    put("booklet_sub", "Both sides")
+                    put("bind", "Right" if blang == "ar" else "Left")
+                    put("orient", "Landscape")
                 else:
                     cfg = self._slide_cfg or {}
                     n = str(cfg.get("n", "4") or "4")
                     ar = str(cfg.get("lang", "ar")) == "ar"
-                    v["handling"].set("multi")
-                    v["multi_n"].set(n)
-                    v["multi_order"].set("Horizontal Reversed" if ar else "Horizontal")
-                    v["multi_border"].set(True)
-                    v["multi_gap"].set("5")
-                    v["flip"].set("long" if n == "2" else "short")
-                    v["orient"].set("Portrait" if n == "2" else "Landscape")
+                    put("handling", "multi")
+                    put("multi_n", n)
+                    put("multi_order", "Horizontal Reversed" if ar else "Horizontal")
+                    put("multi_border", True)
+                    put("multi_gap", "5")
+                    put("flip", "long" if n == "2" else "short")
+                    put("orient", "Portrait" if n == "2" else "Landscape")
             except Exception:
                 pass
 
@@ -10286,31 +11178,36 @@ if tk is not None:
             return res["lang"]
 
         def _apply_smart_panel(self, cfg):
-            """يظبط لوحة الإعدادات على الحالة المختارة (للعرض)، والطباعة بتقرر لكل ملف لوحده."""
+            """يظبط لوحة الإعدادات على الحالة المختارة (للعرض)، والطباعة بتقرر لكل ملف لوحده.
+            اللي هو ظابطه بإيده ما بيتلمسش، والمدى والـ Subset والعكس بتوعه ما بيتلمسوش خالص."""
             v = self.v
             cfg = cfg or {}
             n = str(cfg.get("n", "4"))
-            v["handling"].set("multi")
-            v["multi_n"].set(n)
+
+            def put(k, val):
+                if k in getattr(self, "_manual", ()):     # اختياره هو: نسيبه
+                    return
+                self._set_auto(k, val)
+
+            put("handling", "multi")
+            put("multi_n", n)
             if n == "2":
-                v["multi_order"].set("Horizontal")
-                v["flip"].set("long")
-                v["orient"].set("Portrait")
+                put("multi_order", "Horizontal")
+                put("flip", "long")
+                put("orient", "Portrait")
             else:
-                v["multi_order"].set("Horizontal Reversed" if cfg.get("lang", "ar") == "ar" else "Horizontal")
-                v["flip"].set("short")
-                v["orient"].set("Landscape")
-            v["multi_border"].set(True)
-            v["multi_gap"].set("5")
-            v["scale_mode"].set("fit")
-            v["duplex"].set(True)
-            v["autorotate"].set(True)
-            v["autocenter"].set(True)
-            v["paper_by_pdf"].set(False)
-            v["range"].set("all")
-            v["subset"].set("All pages in range")
-            v["reverse"].set(False)
-            v["smart"].set(True)
+                put("multi_order", "Horizontal Reversed" if cfg.get("lang", "ar") == "ar" else "Horizontal")
+                put("flip", "short")
+                put("orient", "Landscape")
+            put("multi_border", True)
+            put("multi_gap", "5")
+            put("scale_mode", "fit")
+            put("duplex", True)
+            put("autorotate", True)
+            put("autocenter", True)
+            put("paper_by_pdf", False)
+            # المدى و Subset و Reverse: دول اختياره لكل طبعة، والسمارت ما بيلمسهمش (كان باج 120-278)
+            self._set_auto("smart", True)
             try:
                 self._show_handling()
             except Exception:
@@ -10906,6 +11803,57 @@ if tk is not None:
                 pass
             return "break"
 
+        def _flow_file_buttons(self, event=None):
+            """زراير الملفات بتتوزع على قد عرض لافته الملفات.
+
+            كانوا في سطر واحد ثابت: على نافذة ضيقة أو بشاشة مكبّرة (125-150%) السطر
+            كان بيطول عن اللافته، فـ«استبدال» و Clear يخرجوا بره الحد ويختفوا.
+            دلوقتي: لو السطر مش سايبه، آخر زرار ينزل سطر جديد — الترتيب زي ما هو."""
+            try:
+                btns = getattr(self, "_fb_btns", None)
+                bar = getattr(self, "_fb", None)
+                if not btns or bar is None:
+                    return
+                W = bar.winfo_width()
+                panel = bar.master
+                try:
+                    pw = panel.winfo_width()
+                except Exception:
+                    pw = 0
+                if pw > 20:                     # ما نتعداش حدود اللافته نفسها
+                    W = min(W, pw - 10)
+                if W <= 1:
+                    return
+                gap = 6                         # padx 2+2 وفرق بسيط
+                need = [max(40, b.winfo_reqwidth()) + gap for b in btns]
+                rows, cur, curw = [], [], 0
+                for k, w in enumerate(need):
+                    if cur and (curw + w) > (W - 4):
+                        rows.append(cur)
+                        cur, curw = [], 0
+                    cur.append(k)
+                    curw += w
+                if cur:
+                    rows.append(cur)
+                rh = max([b.winfo_reqheight() for b in btns] + [22]) + 4
+                sig = (tuple(tuple(r) for r in rows), int(rh))
+                if sig != getattr(self, "_fb_sig", None):
+                    self._fb_sig = sig
+                    for b in btns:
+                        b.grid_forget()
+                    for r, idxs in enumerate(rows):
+                        for c, k in enumerate(idxs):
+                            btns[k].grid(row=r, column=c, padx=2, pady=1, sticky="w")
+                h = int(rh * len(rows))
+                try:
+                    if int(bar.cget("height")) != h:
+                        bar.configure(height=h)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+
         def _replace_menu(self, event):
             """كليك يمين على «استبدال»: نفس الاستبدال بمقاس معيّن."""
             m = tk.Menu(self, tearoff=0)
@@ -11429,7 +12377,7 @@ if tk is not None:
                 cur = ""
             if (many and cur == "all") or (multi and cur == "pages" and not one):
                 try:
-                    self.v["split"].set("files")
+                    self._set_auto("split", "files")     # وضع مش ينفع في الحالة دي: يتصحّح
                 except Exception:
                     pass
 
@@ -12791,6 +13739,12 @@ if tk is not None:
             self._kind_menu_close()       # رايح يطبع: مفيش لافته نوع مفتوحة فوق الشغل
             self.save_now()
             S = self.settings()
+            if S.get("range") == "pages":
+                try:      # يبان في اللوج إن المدى هو اللي رايح للمكنة
+                    self.log.insert("end", "Pages: %s\n" % str(S.get("pages_text") or ""))
+                    self.log.yview_moveto(1)
+                except Exception:
+                    pass
             files = list(self.files)
             if getattr(self, "split_one", None) and self.split_one in self.files:
                 files = [self.split_one]          # الملف اللي اتسحب على Pages لوحده
@@ -12913,7 +13867,7 @@ if tk is not None:
                 self.split_one = None
                 self._mark_pages_chip()
                 try:
-                    self.v["split"].set("files")
+                    self._set_auto("split", "files")
                     self._sync_copy_rule()
                 except Exception:
                     pass
