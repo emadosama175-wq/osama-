@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "228"
+VERSION = "231"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -7157,6 +7157,57 @@ def settings_path():
     return os.path.join(base, "BatchPrinter", "settings.json")
 
 
+SMART_LAYOUT_RECOVERY = "smart_layout_recovery_230"
+SMART_LAYOUT_KEYS = frozenset(("handling", "multi_n", "multi_order", "orient"))
+
+
+def _settings_atomic_bytes(path, data):
+    """Write a complete file alongside its destination before replacing it."""
+    fd, tmp = tempfile.mkstemp(prefix=".smart-layout-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def _recover_smart_layout(path, original, settings):
+    """One-time, approved layout unlock. Keep the prior settings file for rollback."""
+    if settings.get(SMART_LAYOUT_RECOVERY) is True:
+        return settings
+    manual = settings.get("manual_keys", [])
+    if not isinstance(manual, list) or any(not isinstance(k, str) for k in manual):
+        log_error("settings", "Smart layout recovery skipped: invalid manual_keys")
+        return settings
+    cleared = sorted(set(manual) & SMART_LAYOUT_KEYS)
+    updated = dict(settings, **{SMART_LAYOUT_RECOVERY: True})
+    if cleared:
+        updated["manual_keys"] = [k for k in manual if k not in SMART_LAYOUT_KEYS]
+    try:
+        if cleared:
+            backup = path + ".before-smart-layout-v230.bak"
+            if not os.path.exists(backup):
+                _settings_atomic_bytes(backup, original)
+            else:
+                with open(backup, "rb") as f:
+                    if f.read() != original:
+                        raise ValueError("previous Smart layout backup exists and differs")
+        data = json.dumps(updated, ensure_ascii=False, indent=1).encode("utf-8")
+        _settings_atomic_bytes(path, data)
+    except Exception:
+        log_error("settings", "Smart layout recovery not applied: " + traceback.format_exc())
+        return settings
+    if cleared:
+        log_error("settings", "Smart layout returned to Smart for: " + ", ".join(cleared))
+    return updated
+
+
 def load_settings():
     """يقرا الإعدادات. لو الملف الأساسي باظ (قفل في نص الحفظ مثلًا) بيرجع للنسخة الاحتياطية
     بدل ما يرجّع إعدادات فاضية ويمسح اختياراته ونوع كل ملف.
@@ -7165,8 +7216,9 @@ def load_settings():
     got, used_bak = {}, False
     for p in (main, main + ".bak"):
         try:
-            with open(p, encoding="utf-8") as f:
-                d = json.load(f)
+            with open(p, "rb") as f:
+                raw = f.read()
+            d = json.loads(raw.decode("utf-8"))
         except Exception as e:
             if p == main:
                 log_error("settings", "cannot read %s: %r" % (p, e))
@@ -7175,7 +7227,7 @@ def load_settings():
             got, used_bak = d, (p != main)
             break
     if not got:
-        return {}
+        return {SMART_LAYOUT_RECOVERY: True}   # fresh settings: no legacy flags to unlock
     if used_bak:
         log_error("settings", "main settings unreadable - using the backup")
     try:
@@ -7190,7 +7242,7 @@ def load_settings():
                       % (ver, SETTINGS_VER))
         except Exception:
             pass
-    return got
+    return _recover_smart_layout(main, raw, got)
 
 
 def save_settings(d):
@@ -9256,6 +9308,7 @@ if tk is not None:
                     "tb_order": (list(self._tb_order) if getattr(self, "_tb_order", None)
                                  else (self.cfg.get("tb_order") or list(TB_DEFAULT))),
                     "manual_keys": sorted(getattr(self, "_manual", ())),
+                    SMART_LAYOUT_RECOVERY: self.cfg.get(SMART_LAYOUT_RECOVERY) is True,
                     "paper_alert": bool(self.paper_alert.get()),
                     "paper_alert_text": str(getattr(self, "v_alert_text", None).get()
                                             if getattr(self, "v_alert_text", None) is not None else
@@ -12910,6 +12963,7 @@ if tk is not None:
                     "split_one": getattr(self, "split_one", None),
                     "vars": {k: v.get() for k, v in self.v.items() if v is not None},
                     "slide_cfg": dict(self._slide_cfg) if self._slide_cfg else None,
+                    "manual_keys": set(self._manual),
                 })
                 del stack[:-30]
             except Exception:
@@ -12941,14 +12995,11 @@ if tk is not None:
                 except Exception:
                     pass
                 self._copies_busy = True       # الرجوع مش تغيير من المستخدم: ما يوزّعش النسخ تاني
+                self._manual = set(snap.get("manual_keys", self._manual))
                 try:
                     for k, val in (snap.get("vars") or {}).items():     # الإعدادات كمان، مش الملفات بس
-                        var = self.v.get(k)
-                        if var is not None:
-                            try:
-                                var.set(val)
-                            except Exception:
-                                pass
+                        if k in self.v:
+                            self._set_auto(k, val)
                 finally:
                     self._copies_busy = False
                 try:                            # وأي توزيع كان مستني يلغي نفسه
@@ -13139,31 +13190,24 @@ if tk is not None:
         def _apply_text_defaults(self):
             """مسح الملفات بيرجّع إعدادات النص العادي (A4) بدل إعدادات السلايد."""
             for k, val in self.TEXT_DEFAULTS.items():
-                var = self.v.get(k)
-                if var is None:
-                    continue
-                try:
-                    var.set(val)
-                except Exception:
-                    pass
+                if k in self.v and self.v[k] is not None:
+                    self._set_auto(k, val)
             try:
                 self._show_handling()
             except Exception:
                 pass
 
         def clear(self):
+            """يفضّي القايمة وحالة الدفعة بس، من غير تغيير إعدادات الطباعة أو المكن أو الأنواع المحفوظة."""
             self._snapshot("clear")
             self.files = []
             self._sort_pending = False
             self.done_files.clear()
             self._slide_asked_key = None
-            self._clear_split_one()
-            self._reset_slide_cfg()
-            self._apply_text_defaults()
-            try:                       # دفعة جديدة: نلغي المكن اللي كان متحدد
-                self._clear_tiles()
-            except Exception:
-                pass
+            self._booklet_job_lang = None
+            if self.split_one:
+                self._clear_split_one()
+                self._set_auto("split", "files")    # Pages المؤقت مربوط بالملف اللي اتمسح
             self._refresh_files()
 
         def _reset_slide_cfg(self):
