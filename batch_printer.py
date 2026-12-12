@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "227"
+VERSION = "228"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -7135,26 +7135,90 @@ def add_space_pdf(src_path, dest, pts, which="all"):
         src.close()
 
 
+SETTINGS_VER = 2          # إصدار شكل ملف الإعدادات: بيترفع لما الشكل يتغير
+_KIND_FAIL_MAX = 20       # أقصى عدد أسطر فشل تعرف في اللوج في الجلسة الواحدة
+_KIND_FAIL = {"n": 0, "lock": threading.Lock()}
+
+
+def log_kind_fail(where, path, detail=""):
+    """فشل التعرف على نوع ملف: سطر واحد في اللوج باسم الملف والسبب، وبحد أقصى في الجلسة."""
+    try:
+        with _KIND_FAIL["lock"]:
+            if _KIND_FAIL["n"] >= _KIND_FAIL_MAX:
+                return
+            _KIND_FAIL["n"] += 1
+        log_error("kind %s: %s" % (where, os.path.basename(str(path or ""))), detail)
+    except Exception:
+        pass
+
+
 def settings_path():
     base = os.environ.get("APPDATA") or os.path.expanduser("~")
     return os.path.join(base, "BatchPrinter", "settings.json")
 
 
 def load_settings():
-    try:
-        with open(settings_path(), encoding="utf-8") as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except Exception:
+    """يقرا الإعدادات. لو الملف الأساسي باظ (قفل في نص الحفظ مثلًا) بيرجع للنسخة الاحتياطية
+    بدل ما يرجّع إعدادات فاضية ويمسح اختياراته ونوع كل ملف.
+    ولو الملف بإصدار قديم، بياخد نسخة احتياطية باسم فيه الإصدار قبل أي ترقية."""
+    main = settings_path()
+    got, used_bak = {}, False
+    for p in (main, main + ".bak"):
+        try:
+            with open(p, encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception as e:
+            if p == main:
+                log_error("settings", "cannot read %s: %r" % (p, e))
+            continue
+        if isinstance(d, dict) and d:
+            got, used_bak = d, (p != main)
+            break
+    if not got:
         return {}
+    if used_bak:
+        log_error("settings", "main settings unreadable - using the backup")
+    try:
+        ver = int(got.get("ver") or 0)
+    except Exception:
+        ver = 0
+    if ver < SETTINGS_VER:
+        try:
+            if os.path.exists(main) and os.path.getsize(main) > 2:
+                shutil.copyfile(main, main + ".v%d.bak" % ver)
+            log_error("settings", "upgrading settings v%d -> v%d (backup kept)"
+                      % (ver, SETTINGS_VER))
+        except Exception:
+            pass
+    return got
 
 
 def save_settings(d):
+    """حفظ آمن: الملف بيتكتب في ملف مؤقت وبيتفلش على الديسك، وبعدين بيتنقل مكانه مرة واحدة.
+    لو البرنامج اتقفل أو وقع في نص الحفظ، ملف الإعدادات القديم يفضل سليم زي ما هو.
+    وبيتكتب معاه رقم إصدار الشكل، عشان أي ترقية بعد كده تبقى معروفة."""
     try:
         p = settings_path()
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
+        try:
+            d = dict(d)
+            d["ver"] = SETTINGS_VER
+        except Exception:
+            pass
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
+            try:
+                f.flush()
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        try:                     # نسخة احتياطية من الملف الشغال قبل ما نستبدله
+            if os.path.exists(p) and os.path.getsize(p) > 2:
+                shutil.copyfile(p, p + ".bak")
+        except Exception:
+            pass
+        os.replace(tmp, p)       # استبدال ذرّي: الملف ما يتقطعش أبدًا
     except Exception:
         pass
 
@@ -11838,6 +11902,7 @@ if tk is not None:
             try:
                 d = open_doc(path)
             except Exception:
+                log_kind_fail("open", path, traceback.format_exc())
                 return "doc"
             try:
                 lk = self._learned_kind_mm(self._doc_first_mm(d))
@@ -11845,6 +11910,7 @@ if tk is not None:
                     return lk                # مقاس اتعلمه من تصحيحاته قبل كده
                 return _doc_kind(d, os.path.basename(path))
             except Exception:
+                log_kind_fail("detect", path, traceback.format_exc())
                 return "doc"
             finally:
                 try:
@@ -12107,6 +12173,7 @@ if tk is not None:
                     try:
                         self.kind_cache[p] = self._file_kind(p)
                     except Exception:
+                        log_kind_fail("classify", p, traceback.format_exc())
                         self.kind_cache[p] = "doc"
                 self.q.put(("kinds",))
             threading.Thread(target=work, daemon=True).start()
