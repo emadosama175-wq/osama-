@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "223"
+VERSION = "227"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -1577,6 +1577,135 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=Non
     if S["gray"]:      # رمادي: كل صفحة بتتحول رمادي (درجات) قبل ما تتبعت للطابعة
         img = img.convert("L")
     return img
+
+
+class _SheetPrep(object):
+    """بيجهّز أوراق الأمر في الخلفية بالترتيب، والمكدس محدود: ورقتين قدام اللي بيتبعت."""
+
+    def __init__(self, render, seq, depth=2):
+        self.render = render
+        self.seq = seq
+        self.q = queue.Queue(maxsize=max(1, int(depth)))
+        self.stop_ev = threading.Event()
+        self.th = threading.Thread(target=self._run, daemon=True, name="print-prep")
+
+    def start(self):
+        self.th.start()
+        return self
+
+    def _run(self):
+        prev_sh, prev_img = None, None
+        for sh in self.seq:
+            if self.stop_ev.is_set():
+                return
+            if sh is prev_sh and prev_img is not None:
+                item = (sh, prev_img, None)
+            else:
+                img = None
+                try:
+                    img = self.render(sh)
+                    item = (sh, img, None)
+                except Exception as e:
+                    item = (sh, None, e)
+                prev_sh, prev_img = sh, img
+            while not self.stop_ev.is_set():
+                try:
+                    self.q.put(item, timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+
+    def get(self):
+        while True:
+            try:
+                return self.q.get(timeout=0.2)
+            except queue.Empty:
+                if not self.th.is_alive():
+                    return (None, None, RuntimeError("page preparation stopped"))
+
+    def stop(self):
+        self.stop_ev.set()
+        try:
+            self.th.join(5.0)
+        except Exception:
+            pass
+
+
+# ====================================================================
+#  كاش رسم الورقة بين المكنات
+#  لو أكتر من مكنة بتطبع نفس الملف بنفس الإعدادات، الورقة تترسم مرة واحدة
+#  والباقي يستناها وياخد نفس الصورة بالظبط. مفيش أي فرق في اللي بيتبعت.
+# ====================================================================
+_SHEET_LOCK = threading.Lock()
+_SHEET_CACHE = {}          # مفتاح -> {"ev", "img", "stats", "err", "users"}
+_SHEET_MAX = 8             # سقف أمان: أقصى عدد أوراق محجوزة في الرام في نفس اللحظة
+
+
+def _sheet_key(path, geo, sheet, S, number, num_pt):
+    """مفتاح الرسم: كل حاجة بتأثر على بكسلات الورقة. لو أي حاجة مش متأكد منها، نرجّع None."""
+    try:
+        g = (round(float(geo.W), 3), round(float(geo.H), 3), round(float(geo.l), 3),
+             round(float(geo.t), 3), round(float(geo.r), 3), round(float(geo.b), 3),
+             round(float(geo.dpi), 3))
+        er = S.get("enh_rects") or {}
+        return (repr(sheet), repr(number), repr(num_pt), file_stamp(path), g,
+                repr(S.get("handling")), repr(S.get("bleed")), repr(S.get("gray")),
+                repr(S.get("markups")), repr(S.get("enhance")), repr(S.get("enhance_crop")),
+                repr(sorted((S.get("enh_params") or {}).items())),
+                repr(sorted((str(k), [round(float(x), 6) for x in v]) for k, v in er.items())))
+    except Exception:
+        return None
+
+
+def sheet_image(doc, path, sheet, geo, S, number=False, stats=None, num_pt=None):
+    """صورة الورقة زي ما هتتبعت للمكنة، بمرة رسم واحدة لو أكتر من مكنة بتطبع نفس الورقة."""
+    key = _sheet_key(path, geo, sheet, S, number, num_pt)
+    if key is None:                      # مش قادرين نضمن المفتاح: نرسم عادي زي الأول
+        return render_sheet(doc, sheet, geo, S, number=number, stats=stats, num_pt=num_pt)
+    with _SHEET_LOCK:
+        ent = _SHEET_CACHE.get(key)
+        owner = ent is None
+        if owner:
+            ent = {"ev": threading.Event(), "img": None, "stats": None, "err": None, "users": 1}
+            _SHEET_CACHE[key] = ent
+            while len(_SHEET_CACHE) > _SHEET_MAX:      # سقف أمان: الأقدم يخرج
+                old = next((k for k in _SHEET_CACHE if k != key), None)
+                if old is None:
+                    break
+                _SHEET_CACHE.pop(old, None)
+        else:
+            ent["users"] += 1
+    if not owner:                        # مكنة تانية بترسم نفس الورقة: نستناها وناخد صورتها
+        ent["ev"].wait(180.0)
+        with _SHEET_LOCK:
+            ent["users"] -= 1
+            if ent["users"] <= 0:
+                _SHEET_CACHE.pop(key, None)
+        if ent["err"]:
+            raise RuntimeError(ent["err"])
+        if ent["img"] is None:
+            return render_sheet(doc, sheet, geo, S, number=number, stats=stats, num_pt=num_pt)
+        if stats is not None and ent["stats"]:
+            for k, v in ent["stats"].items():
+                stats.setdefault(k, set()).update(v)
+        return ent["img"]
+    try:
+        st = {}
+        img = render_sheet(doc, sheet, geo, S, number=number, stats=st, num_pt=num_pt)
+        if stats is not None:
+            for k, v in st.items():
+                stats.setdefault(k, set()).update(v)
+        ent["img"], ent["stats"] = img, st
+        return img
+    except Exception as e:
+        ent["err"] = str(e)
+        raise
+    finally:
+        ent["ev"].set()
+        with _SHEET_LOCK:
+            ent["users"] -= 1
+            if ent["users"] <= 0:
+                _SHEET_CACHE.pop(key, None)
 
 
 # ====================================================================
@@ -3504,24 +3633,40 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
                             labels=[sheet_pages_label(x) for x in job["sides"]])))
                     except Exception:
                         pass
-                for sh in job["sides"]:
-                    if stop is not None and stop.is_set():
-                        break
-                    report(sent)
-                    if sh is not prev:
-                        with _render_slot():     # مكنة واحدة أو اتنين بترسم في نفس الوقت، مش كلهم
-                            with slow_op(_slow_emit, "render page %d" % (sent + 1)):
-                                img = render_sheet(doc, sh, geo, S, number=number, stats=stats,
-                                                   num_pt=num_pt)
-                        if price_text and sent == 0:
-                            img = draw_price_box(img, price_text, geo)
-                        dib = ImageWin.Dib(img)
-                        prev = sh
-                    _dev(jdc.StartPage)
-                    dib.draw(jdc.GetHandleOutput(), (-ox, -oy, pw - ox, ph - oy))
-                    _dev(jdc.EndPage)
-                    sent += 1
-                    cpu_yield()              # بعد كل ورقة: الواجهة تلحق ترد على الدوسات
+                _prep_n = [0]
+
+                def _render_one(sh, _geo=geo, _S=S, _stats=stats, _num=number, _npt=num_pt):
+                    """رسم ورقة واحدة (بيتنادى من خيط التجهيز، والترتيب محفوظ بالطابور)."""
+                    _prep_n[0] += 1
+                    with _render_slot():     # مكنة واحدة أو اتنين بترسم في نفس الوقت، مش كلهم
+                        with slow_op(_slow_emit, "render page %d" % _prep_n[0]):
+                            return sheet_image(doc, path, sh, _geo, _S, number=_num, stats=_stats,
+                                               num_pt=_npt)
+
+                # الورق بيتجهّز في الخلفية وانت لسه بتبعت اللي قبله: المكنة ما تستناش.
+                # الورقة الكبيرة (فوق ٨ ميجا) بنجهّز واحدة قدام بس، عشان الرام ما تتقلش.
+                _sh_mb = (float(geo.W) * float(geo.H) * 3.0) / (1024.0 * 1024.0)
+                prep = _SheetPrep(_render_one, job["sides"], depth=(1 if _sh_mb > 8.0 else 2)).start()
+                try:
+                    for sh in job["sides"]:
+                        if stop is not None and stop.is_set():
+                            break
+                        _sh, img, err = prep.get()
+                        if err is not None:
+                            raise err
+                        report(sent)
+                        if sh is not prev:
+                            if price_text and sent == 0:
+                                img = draw_price_box(img.copy(), price_text, geo)   # نسخة: الصورة مشتركة
+                            dib = ImageWin.Dib(img)
+                            prev = sh
+                        _dev(jdc.StartPage)
+                        dib.draw(jdc.GetHandleOutput(), (-ox, -oy, pw - ox, ph - oy))
+                        _dev(jdc.EndPage)
+                        sent += 1
+                        cpu_yield()          # بعد كل ورقة: الواجهة تلحق ترد على الدوسات
+                finally:
+                    prep.stop()
                 _dev(jdc.EndDoc)
             finally:
                 if jdc is not dc:
@@ -9421,6 +9566,14 @@ if tk is not None:
                 _crash_dump("closed normally (user closed the window)")
             except Exception:
                 pass
+            for _t in ("_sel_save",):
+                try:
+                    _v = getattr(self, _t, None)
+                    if _v is not None:
+                        self.after_cancel(_v)
+                        setattr(self, _t, None)
+                except Exception:
+                    pass
             try:
                 self._paper_stop()
             except Exception:
@@ -10098,6 +10251,10 @@ if tk is not None:
             top.grid(row=0, column=0, sticky="ew", padx=8, pady=(2, 2))
             ttk.Label(top, text="Name:").grid(row=0, column=0, sticky="e", padx=4, pady=3)
             self.cb = ttk.Combobox(top, textvariable=v["printer"], state="readonly", width=40)
+            try:
+                v["printer"].trace_add("write", lambda *a: self._printer_var_changed())
+            except Exception:
+                pass
             self.cb.grid(row=0, column=1, sticky="w")
             ttk.Button(top, text="Properties", command=self.open_props).grid(row=0, column=2, padx=6)
             self.btn_refresh = ttk.Button(top, text="Refresh", command=self._refresh_all)
@@ -10663,7 +10820,7 @@ if tk is not None:
                 self.printers.sort(key=lambda n: rank.get(n, len(rank)))
             self.cb["values"] = self.printers
             cur = self.v["printer"].get()
-            self.v["printer"].set(cur if cur in self.printers else
+            self._set_printer_var(cur if cur in self.printers else
                                   (dp if dp in self.printers else (self.printers[0] if self.printers else "")))
             self.sel &= set(self.printers)
             self._build_tiles()
@@ -10984,7 +11141,7 @@ if tk is not None:
             self.cb["values"] = self.printers
             cur, dp = self.v["printer"].get(), default_printer()
             if cur not in self.printers:
-                self.v["printer"].set(dp if dp in self.printers else (self.printers[0] if self.printers else ""))
+                self._set_printer_var(dp if dp in self.printers else (self.printers[0] if self.printers else ""))
             self.sel &= set(self.printers)
             self._build_tiles()
 
@@ -11046,31 +11203,65 @@ if tk is not None:
                 self.sel.discard(n)
             else:
                 self.sel.add(n)
-            self.paint_tile(n)
+            self._sel_changed()
+
+        def _sel_changed(self):
+            """بعد أي تغيير في الاختيار: البطاقات تتحدّث، والاختيار يتسجل (بحفظ مؤجل للدوس السريع)."""
+            for m in self.tiles:
+                try:
+                    self.paint_tile(m)
+                except Exception:
+                    pass
+            try:
+                old = getattr(self, "_sel_save", None)
+                if old is not None:
+                    self.after_cancel(old)
+            except Exception:
+                pass
+            try:
+                self._sel_save = self.after(400, self.save_now)
+            except Exception:
+                self._sel_save = None
+
+        def _set_printer_var(self, val):
+            """تغيير خانة الاسم من الكود نفسه (مش منه): ما نلمسش اختياره."""
+            self._sel_sync = True
+            try:
+                self.v["printer"].set(val)
+            finally:
+                self._sel_sync = False
+
+        def _printer_var_changed(self):
+            """لو اختار مكنة من خانة الاسم بإيده: تبقى هي الاختيار، زي ما دوس على البطاقة."""
+            if getattr(self, "_sel_sync", False):
+                return
+            try:
+                p = self.v["printer"].get()
+            except Exception:
+                return
+            if p and p in self.printers and self.sel != {p}:
+                self.sel = {p}
+                self._sel_changed()
 
         def pick_tile(self, n, ctrl=False):
-            """كليك عادي = المكنة لوحدها. Ctrl+كليك = يضيفها أو يشيلها والباقي زي ما هو."""
-            if ctrl:
-                if n in self.sel:
-                    self.sel.discard(n)
-                else:
-                    self.sel.add(n)
+            """دوسة عادية = تعلّم المكنة، ودوسة تانية على واحدة معلّمة = تشيلها.
+            من غير Ctrl ومن غير تأكيد — والاختيار اللي بيعمله بإيده هو اللي بيسري."""
+            if n in self.sel:
+                self.sel.discard(n)
             else:
-                self.sel = {n}
-            for m in self.tiles:
-                self.paint_tile(m)
+                self.sel.add(n)
+            self._sel_changed()
 
         def _select_all_tiles(self):
             self.sel = set(self.printers)
-            for n in self.tiles:
-                self.paint_tile(n)
+            self._sel_changed()
 
         def _clear_tiles(self):
             self.sel = set()
             for n in self.tiles:
-                self.paint_tile(n)
                 if self.tiles[n].get("status"):
                     self.set_tile_status(n, "")
+            self._sel_changed()
 
         # ---------- سحب المكنة لترتيبها
         def _tile_press(self, e, n):
@@ -13510,7 +13701,8 @@ if tk is not None:
                 rects = {}
             state = {"page": min(max(0, int(self.cur) - 1), n_pages - 1), "after": True, "job": None,
                      "photo": None, "fit": None, "drag": None, "thumbs": {}, "queue": queue.Queue(),
-                     "rects": rects}
+                     "rects": rects, "rq": queue.Queue(), "rgen": 0,
+                     "wq": queue.Queue(maxsize=1), "stop": False, "src": None}
 
             win = tk.Toplevel(self)
             win.title("تحسين الصور")
@@ -13563,58 +13755,143 @@ if tk is not None:
             def current_rect():
                 return state["rects"].get(state["page"])
 
-            def page_image(idx):
-                """صورة الصفحة زي ما هتتطبع: قص الورقة + تعديل الميل + التحديد اليدوي."""
-                sc = 1.7                              # لو أي حاجة فشلت: نفس القديم بالظبط
-                try:                                  # نفس قاعدة المعاينة: ٣ أضعاف مقاس العرض
-                    _pw, _ph = float(self.doc[idx].rect.width), float(self.doc[idx].rect.height)
-                    _cw, _ch = max(160, cv.winfo_width()), max(160, cv.winfo_height())
-                    _fit = min(_cw / max(1.0, _pw), _ch / max(1.0, _ph))
-                    sc = max(1.2, min(4.2, _fit * _ss_factor(_pw * _fit, _ph * _fit)))
-                except Exception:
-                    sc = 1.7
-                img = render_page(self.doc[idx], sc, None, False)
-                if v_crop.get() > 0:
+            _unset = object()
+
+            def page_image(idx, doc=None, sc=None, crop=None, rect=_unset, after=None, prm=None):
+                """صورة الصفحة زي ما هتتطبع: قص الورقة + تعديل الميل + التحديد اليدوي.
+                لو جالها doc من بره بتشتغل على خيط لوحدها (مفيش أي لمسة للواجهة جواها)."""
+                d = doc if doc is not None else self.doc
+                if sc is None:
+                    sc = 1.7                          # لو أي حاجة فشلت: نفس القديم بالظبط
+                    try:                              # نفس قاعدة المعاينة: ٣ أضعاف مقاس العرض
+                        _pw, _ph = float(d[idx].rect.width), float(d[idx].rect.height)
+                        _cw, _ch = max(160, cv.winfo_width()), max(160, cv.winfo_height())
+                        _fit = min(_cw / max(1.0, _pw), _ch / max(1.0, _ph))
+                        sc = max(1.2, min(4.2, _fit * _ss_factor(_pw * _fit, _ph * _fit)))
+                    except Exception:
+                        sc = 1.7
+                if crop is None:
+                    crop = v_crop.get()
+                img = render_page(d[idx], sc, None, False)
+                if crop > 0:
                     try:
-                        fx = scan_fix(self.doc, idx)
+                        fx = scan_fix(d, idx)
                         if fx:
                             img = warp_page(img, fx, sc)
                             img = _trim_paper(img)
                             img = _straighten_page(img)
-                            if v_crop.get() > 1:
-                                m = min(0.008, 0.00008 * v_crop.get())
+                            if crop > 1:
+                                m = min(0.008, 0.00008 * crop)
                                 iw, ih = img.size
                                 dx, dy = int(iw * m), int(ih * m)
                                 if dx or dy:
                                     img = img.crop((dx, dy, iw - dx, ih - dy))
-                        elif page_is_scan(self.doc[idx]):
+                        elif page_is_scan(d[idx]):
                             img = _trim_paper(img)
                     except Exception:
                         pass
-                rc = current_rect()
+                rc = current_rect() if rect is _unset else rect
                 if rc:
                     img = crop_norm(img, rc)
-                if state["after"]:
-                    img = enhance_image(img, dpi=sc * 72.0, p=params())
+                if (after if after is not None else state["after"]):
+                    img = enhance_image(img, dpi=sc * 72.0, p=(prm if prm is not None else params()))
                 return img
 
-            def render():
+            def paint(idx, img):
+                """يحط الصورة على الكانفس (خيط الواجهة بس)."""
+                cw, chh = max(160, cv.winfo_width()), max(160, cv.winfo_height())
+                w, h = img.size
+                k = min(cw / float(w), chh / float(h), 1.0)
+                dw, dh = max(1, int(w * k)), max(1, int(h * k))
+                disp = img.resize((dw, dh), Image.LANCZOS) if k < 1.0 else img
+                state["photo"] = ImageTk.PhotoImage(disp)
+                x0, y0 = (cw - dw) // 2, (chh - dh) // 2
+                state["fit"] = (x0, y0, dw, dh)
+                cv.delete("all")
+                cv.create_image(x0, y0, image=state["photo"], anchor="nw")
+                if state["drag"]:
+                    cv.create_rectangle(*state["drag"], outline="#2563eb", width=2, dash=(4, 3), tags="sel")
+                lb_page.config(text="صفحة %d من %d%s" % (
+                    idx + 1, n_pages, "   (عليها تحديد)" if state["rects"].get(idx) else ""))
+
+            def poll_img():
+                """يستلم الصورة اللي اتجهزت في الخلفية ويعرضها لو لسه هي المطلوبة."""
                 try:
-                    img = page_image(state["page"])
+                    while True:
+                        gen, idx, img, err = state["rq"].get_nowait()
+                        if gen != state.get("rgen") or idx != state["page"]:
+                            continue              # اتأخرت: المستخدم بقى على صفحة تانية
+                        if img is None:
+                            cv.delete("all")
+                            cv.create_text(16, 16, anchor="nw", text="مش قادر يعرض الصفحة%s" % (
+                                (": %s" % err) if err else ""))
+                        else:
+                            paint(idx, img)
+                except queue.Empty:
+                    pass
+                except Exception:
+                    pass
+                try:
+                    win.after(60, poll_img)
+                except Exception:
+                    pass
+
+            def enh_worker():
+                """خيط واحد للرسم: بيفتح نسخة من الملف مرة واحدة، وبياخد آخر طلب بس."""
+                d = None
+                while not state.get("stop"):
+                    try:
+                        req = state["wq"].get(timeout=0.25)
+                    except queue.Empty:
+                        continue
+                    if req is None:
+                        break
+                    gen, idx, sc, crop, rc, aft, prm = req
+                    img, err = None, None
+                    try:
+                        if d is None:
+                            d = open_doc(state["src"])      # نسخة لوحدنا: مش نلمس ملف المعاينة
+                        img = page_image(idx, doc=d, sc=sc, crop=crop, rect=rc, after=aft, prm=prm)
+                    except Exception as e:
+                        err = str(e)
+                        if d is not None:
+                            try:
+                                d.close()
+                            except Exception:
+                                pass
+                            d = None
+                    state["rq"].put((gen, idx, img, err))
+                if d is not None:
+                    try:
+                        d.close()
+                    except Exception:
+                        pass
+
+            def render():
+                """بياخد الأرقام من الواجهة على طول، والرسم الثقيل في خيط لوحده: النافذة ما تقفش."""
+                try:
+                    idx = state["page"]
+                    state["rgen"] = state.get("rgen", 0) + 1
+                    gen = state["rgen"]
                     cw, chh = max(160, cv.winfo_width()), max(160, cv.winfo_height())
-                    w, h = img.size
-                    k = min(cw / float(w), chh / float(h), 1.0)
-                    dw, dh = max(1, int(w * k)), max(1, int(h * k))
-                    disp = img.resize((dw, dh), Image.LANCZOS) if k < 1.0 else img
-                    state["photo"] = ImageTk.PhotoImage(disp)
-                    x0, y0 = (cw - dw) // 2, (chh - dh) // 2
-                    state["fit"] = (x0, y0, dw, dh)
-                    cv.delete("all")
-                    cv.create_image(x0, y0, image=state["photo"], anchor="nw")
-                    if state["drag"]:
-                        cv.create_rectangle(*state["drag"], outline="#2563eb", width=2, dash=(4, 3), tags="sel")
-                    lb_page.config(text="صفحة %d من %d%s" % (
-                        state["page"] + 1, n_pages, "   (عليها تحديد)" if current_rect() else ""))
+                    prm, aft, crop = params(), state["after"], v_crop.get()
+                    rc = state["rects"].get(idx)
+                    sc = 1.7
+                    try:
+                        _pw, _ph = float(self.doc[idx].rect.width), float(self.doc[idx].rect.height)
+                        _fit = min(cw / max(1.0, _pw), chh / max(1.0, _ph))
+                        sc = max(1.2, min(4.2, _fit * _ss_factor(_pw * _fit, _ph * _fit)))
+                    except Exception:
+                        sc = 1.7
+                    while True:                       # الطلبات اللي فاتت مالها لازمة
+                        try:
+                            state["wq"].get_nowait()
+                        except queue.Empty:
+                            break
+                    try:
+                        state["wq"].put_nowait((gen, idx, sc, crop, rc, aft, prm))
+                    except queue.Full:
+                        pass
                 except Exception as e:
                     cv.delete("all")
                     cv.create_text(16, 16, anchor="nw", text="مش قادر يعرض الصفحة: %s" % e)
@@ -13880,6 +14157,21 @@ if tk is not None:
             cv.bind("<Configure>", lambda e: schedule())
             draw_strip()
             load_thumbs()
+            try:                                  # نفس الملف اللي المعاينة فاتحة منه
+                state["src"] = self._pv_src_used or f
+            except Exception:
+                state["src"] = f
+            threading.Thread(target=enh_worker, daemon=True, name="enh-render").start()
+
+            def _on_destroy(e):
+                if e.widget is win:
+                    state["stop"] = True
+                    try:
+                        state["wq"].put_nowait(None)
+                    except Exception:
+                        pass
+            win.bind("<Destroy>", _on_destroy, add="+")
+            win.after(60, poll_img)          # يستلم الصور اللي بتترسم في الخلفية
             try:
                 win.grab_set()
             except tk.TclError:
@@ -14797,9 +15089,7 @@ if tk is not None:
                 except Exception:
                     pass
             printers = [p for p in self.printers if p in self.sel]
-            if not printers and self.v["printer"].get():
-                printers = [self.v["printer"].get()]
-            if not printers:
+            if not printers:            # مفيش مكنة مختارة: البرنامج ما يختارش عنه
                 messagebox.showwarning("Print", "Choose a printer")
                 return
             if not getattr(self, "_jobs", 0):
@@ -16108,8 +16398,6 @@ if tk is not None:
                 sf = self.selected_file()
                 files = [sf] if sf else []
             printers = [p for p in self.printers if p in self.sel]
-            if not printers and self.v["printer"].get():
-                printers = [self.v["printer"].get()]
             text = ""
             if not files:
                 text = "Add files first."
