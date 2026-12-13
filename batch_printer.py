@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "233"
+VERSION = "240"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -3462,6 +3462,10 @@ def smart_settings(S, doc, path=""):
         _forced = bool((S.get("kind_map") or {}).get(path))
     except Exception:
         _forced = False
+    try:                                   # اختيار الدفعة (٢/٤): للدفعة اللي اتسأل عليها بس
+        _batch = bool(path and path in (S.get("batch_slide") or ()))
+    except Exception:
+        _batch = False
     _TYPE_LAYOUT = ("handling", "multi_n", "multi_order", "orient", "flip")
 
     def put(k, v):
@@ -3476,7 +3480,8 @@ def smart_settings(S, doc, path=""):
     put("duplex", True)
     try:
         _km = S.get("kind_map") or {}
-        _kind = _km.get(path) or cached_kind(doc)
+        # نوع الملف اللي البرنامج عارفه فعلاً (بما فيه المقاس اللي اتعلمه) قبل التخمين الخام
+        _kind = _km.get(path) or (S.get("kind_now") or {}).get(path) or cached_kind(doc)
     except Exception:
         _kind = cached_kind(doc)
     if _kind == "booklet":                  # بوكلت بإيده (B): تجليد يمين للعربي وشمال للإنجليزي
@@ -3489,7 +3494,10 @@ def smart_settings(S, doc, path=""):
         put("flip", "short")
         put("orient", "landscape")
     elif _kind == "slides":                 # نفس قاعدة التصنيف اللي في النافذة (+ اختياره اليدوي)
-        cfg = S.get("smart_slides") or {}
+        if _batch:
+            _forced = True                 # سلايدات الدفعة دي: اختياره الجديد يغلب القفل القديم
+        # اختيار الدفعة (٢/٤) لسلايدات الدفعة دي بس؛ لو مفيش اختيار: الإعدادات العامة المحفوظة
+        cfg = (S.get("batch_cfg") if _batch else None) or S.get("smart_slides") or {}
         try:
             n = int(cfg.get("n") or 4)
         except Exception:
@@ -3743,6 +3751,20 @@ def distribute(files, printers, mode):
             plan[p] = files[start:end]
             start = end
     return plan
+
+
+def split_balanced(weights, parts):
+    """يقسم القايمة لقطع متصلة بنفس الترتيب، وكل قطعة قريبة من نفس الوزن (عدد الصفحات).
+    بيرجّع أرقام الأجزاء لكل عنصر: 0..parts-1 ومتزايدة دايمًا (القطع متصلة، الأكوام مترتبة)."""
+    parts = max(1, int(parts))
+    w = [max(1.0, float(x or 1)) for x in weights]
+    total = sum(w)
+    out, cum = [], 0.0
+    for x in w:
+        k = int((cum + x / 2.0) / total * parts)     # نص العنصر هو اللي يحدد قطعته
+        out.append(min(parts - 1, max(out[-1] if out else 0, k)))
+        cum += x
+    return out
 
 
 def chunk_list(seq, parts):
@@ -6670,9 +6692,18 @@ class Runner:
                         own[printers[k]].append(self.job(path, name, pg))
         else:
             jobs = [self.job(p, nm) for p, nm in self.items]
-            if S["smart"]:
+            if n > 1 and S["dist_mode"] == "chunk":
+                # قطع متصلة بنفس ترتيب القايمة، متوازنة بعدد الصفحات. مفيش طابور مشترك (حتى مع Smart):
+                # كل مكنة بتاخد حصتها من الأول، فمفيش حاجة بتستنى جوه البرنامج والأكوام مترتبة.
+                wts = []
                 for j in jobs:
-                    self.shared.put(j)
+                    try:
+                        wts.append(len(j["pages"]) if j.get("pages") else
+                                   len(select_pages(S, self.count_pages(j["path"]), self.cur)))
+                    except Exception:
+                        wts.append(1)
+                for j, k in zip(jobs, split_balanced(wts, n)):
+                    own[printers[k]].append(j)
             else:
                 own = distribute(jobs, printers, S["dist_mode"])
         self.st["pending"] = sum(len(v) for v in own.values()) + self.shared.qsize()
@@ -6680,6 +6711,18 @@ class Runner:
 
     def run(self):
         """الإرسال بس: كل ملف بيتسلّم لطابور ويندوز، والمكنة ما تستناش حد يخلص طباعة."""
+        try:
+            # دفعة جديدة والمكن مشغولة بدفعة قبلها (لسه بتبعت): الدفعة الجديدة تتوزع على المكن الفاضية بس.
+            # لو كل المكن مشغولة: نسيبها على الكل وهتستنى دورها.
+            _free = [p for p in self.printers if not _printer_lock(p).locked()]
+            if _free and len(_free) < len(self.printers):
+                _busy = [p for p in self.printers if p not in _free]
+                self.printers = _free
+                self.st["alive"] = len(_free)
+                self.emit("NOTE: الدفعة الجديدة اتوزعت على المكن الفاضية بس (%s). المشغولة بدفعة قبلها: %s"
+                          % (", ".join(_free), ", ".join(_busy)))
+        except Exception:
+            pass
         own = self.build()
         self.emit(("rep", "plan", None, {"files": self.st["pending"]}))
         if self.st["pending"] == 0:
@@ -7367,6 +7410,42 @@ def save_settings(d):
         os.replace(tmp, p)       # استبدال ذرّي: الملف ما يتقطعش أبدًا
     except Exception:
         pass
+
+
+_SAVE_STATE = {"pending": None, "busy": False, "lock": threading.Lock(), "io": threading.Lock()}
+
+
+def save_settings_async(d):
+    """يحفظ الإعدادات في خيط خلفي (الواجهة ما تستناش الديسك). لو جه حفظ تاني قبل ما الأول يخلص، آخر حالة بس هي اللي تتكتب."""
+    st = _SAVE_STATE
+    with st["lock"]:
+        st["pending"] = d
+        if st["busy"]:
+            return
+        st["busy"] = True
+
+    def work():
+        while True:
+            with st["lock"]:
+                data, st["pending"] = st["pending"], None
+                if data is None:
+                    st["busy"] = False
+                    return
+            try:
+                with st["io"]:
+                    save_settings(data)
+            except Exception:
+                pass
+    threading.Thread(target=work, daemon=True, name="settings-save").start()
+
+
+def save_settings_flush(d):
+    """حفظ فوري ومتزامن (عند قفل البرنامج): يستنى أي كتابة شغالة ويكتب آخر حالة."""
+    st = _SAVE_STATE
+    with st["lock"]:
+        st["pending"] = None
+    with st["io"]:
+        save_settings(d)
 
 
 def _truthy(v):
@@ -8445,11 +8524,17 @@ if tk is not None:
             self.sheet_price = tk.StringVar(value=str(self.cfg.get("sheet_price", "0.50")))
             # سعر البوكلت: مبلغ ثابت للكتيب كله مهما كان عدد صفحاته (٥ جنيه افتراضي، يتغيّر من نافذة السعر)
             self.booklet_price = tk.StringVar(value=str(self.cfg.get("booklet_price", DEFAULT_BOOKLET_PRICE)))
-            self._slide_cfg = self.cfg.get("slide_cfg") if isinstance(self.cfg.get("slide_cfg"), dict) else None
-            # آخر اختيار سلايدات اتأكد (٢ ولا ٤ + الترتيب): بيفضل محفوظ حتى بعد مسح القايمة
-            _sl = self.cfg.get("slide_last")
-            self._slide_last = {"n": str(_sl.get("n")), "lang": str(_sl.get("lang") or "ar")} \
-                if isinstance(_sl, dict) and str(_sl.get("n")) in ("2", "4") else None
+            # الإعدادات العامة المحفوظة للسلايدات (٢ ولا ٤ + الترتيب): اختيار الدفعة ما بيكتبش فيها خالص
+            def _valid_slide(_d):
+                return ({"n": str(_d.get("n")), "lang": str(_d.get("lang") or "ar")}
+                        if isinstance(_d, dict) and str(_d.get("n")) in ("2", "4") else None)
+            self._slide_last = _valid_slide(self.cfg.get("slide_last")) or _valid_slide(self.cfg.get("slide_cfg"))
+            self._slide_cfg = dict(self._slide_last) if self._slide_last else None
+            # اختيار ٢/٤ للدفعة الحالية بس (في الذاكرة، مش بيتحفظ): Clear أو قفل Smart بينهيه
+            self._batch_cfg = None
+            self._batch_asked = False       # اتسأل ٢ ولا ٤ للدفعة دي (حتى لو لغى)؟
+            self._lang_cache = {}           # لغة ملفات السلايد (بتتحسب في الخلفية)
+            self._asking_slide = False
             # البوكلت اليدوي (B): لكل ملف اختياره عربي/إنجليزي، وآخر اختيار هو الافتراضي للي بعده
             _bl = self.cfg.get("booklet_lang")
             self._booklet_lang = {str(k): v for k, v in _bl.items() if v in ("ar", "en")} \
@@ -9412,9 +9497,14 @@ if tk is not None:
                                           (self.cfg.get("paper_jam_text") or "")).strip(),
                     "tray_cfg": dict(self.cfg.get("tray_cfg") or {})}
 
-        def save_now(self):
+        def save_now(self, sync=False):
+            """بتجمع الإعدادات هنا (آمن على الواجهة) والكتابة على الديسك في الخلفية. sync=True عند القفل."""
             try:
-                save_settings(self.collect_settings())
+                data = self.collect_settings()
+                if sync:
+                    save_settings_flush(data)
+                else:
+                    save_settings_async(data)
             except Exception:
                 pass
 
@@ -9789,7 +9879,7 @@ if tk is not None:
                 self._paper_stop()
             except Exception:
                 pass
-            self.save_now()
+            self.save_now(sync=True)           # آخر حفظ قبل القفل: متزامن
             if self.tmpdir:
                 shutil.rmtree(self.tmpdir, ignore_errors=True)
             self.destroy()
@@ -10299,9 +10389,12 @@ if tk is not None:
                 split=g("split"), dist_mode="chunk", smart=g("smart"),
                 manual=set(getattr(self, "_manual", ())),
                 kind_map=dict(self.kind_override),
+                kind_now=dict((f, self._kind_quick(f)) for f in self.files),
                 kind_lang=dict(getattr(self, "_booklet_lang", {}) or {}),
                 booklet_lang=str(getattr(self, "_booklet_last", "ar") or "ar"),
                 smart_slides=self._slide_cfg, failover=False,
+                batch_cfg=(dict(self._batch_cfg) if getattr(self, "_batch_cfg", None) else None),
+                batch_slide=(set(self.files) if getattr(self, "_batch_cfg", None) else set()),
                 price_stamp=bool(self.price_stamp.get()), price_map=dict(self.price_map),
                 tray_on=bool(g("tray_split")), tray_cfg=dict(self.cfg.get("tray_cfg") or {}),
                 sheet_price=self.sheet_price.get(), price_mode=dict(self.price_mode),
@@ -11942,6 +12035,7 @@ if tk is not None:
                     cur = (tuple(self.files), tuple(self.pages.get(f) for f in self.files),
                            tuple(sorted(self.printed_mode.items())),
                            tuple(sorted((self._slide_cfg or {}).items())),
+                           tuple(sorted((self._batch_cfg or {}).items())), self.v["smart"].get(),
                            tuple(sorted((str(k), str(v)) for k, v in self.kind_override.items())),          # دوسة B جوه النافذة: الصف يتبني من جديد
                            tuple(sorted((str(k), str(v)) for k, v in getattr(self, "file_copies", {}).items())),   # نسخ كل ملف
                            self.v["duplex"].get(), self.v["handling"].get(),
@@ -11993,6 +12087,8 @@ if tk is not None:
             w, h = mm
             best, best_diff = "", None
             for key, kind in list(table.items()):
+                if kind != "slides":        # درس السلايد بس: تصحيح المستند ما يقلبش ملفات تانية
+                    continue
                 try:
                     kw, kh = str(key).split("x")
                     kw, kh = float(kw), float(kh)
@@ -12000,6 +12096,11 @@ if tk is not None:
                     continue
                 if kw <= 0 or kh <= 0:
                     continue
+                try:
+                    if _paper_size(kw, kh):  # مقاس ورق عادي: مش درس مقاس
+                        continue
+                except Exception:
+                    pass
                 dw = abs(w - kw) / kw
                 dh = abs(h - kh) / kh
                 if dw <= LEARN_TOL and dh <= LEARN_TOL:
@@ -12015,8 +12116,8 @@ if tk is not None:
                     self.kind_override.pop(next(iter(self.kind_override)), None)
             except Exception:
                 pass
-            if kind not in ("doc", "slides"):
-                return
+            if kind != "slides":
+                return                      # التصحيح لمستند: للملف ده بس، مش درس مقاس
             try:
                 d = open_doc(path)
             except Exception:
@@ -12030,6 +12131,11 @@ if tk is not None:
                     pass
             if not mm:
                 return
+            try:                            # مقاس ورق عادي (A4/Letter/...): التصحيح للملف ده بس
+                if _paper_size(mm[0], mm[1]):
+                    return
+            except Exception:
+                pass
             key = "%dx%d" % (int(round(mm[0])), int(round(mm[1])))
             self.kind_learn[key] = kind
             try:
@@ -12052,10 +12158,11 @@ if tk is not None:
                 log_kind_fail("open", path, traceback.format_exc())
                 return "doc"
             try:
+                k = _doc_kind(d, os.path.basename(path))
+                if k != "unsure":            # تصنيف واضح: التعلم ما يغيّرش رأيه
+                    return k
                 lk = self._learned_kind_mm(self._doc_first_mm(d))
-                if lk:
-                    return lk                # مقاس اتعلمه من تصحيحاته قبل كده
-                return _doc_kind(d, os.path.basename(path))
+                return lk or k               # مش واضح: المقاس اللي اتعلمه يفصل
             except Exception:
                 log_kind_fail("detect", path, traceback.format_exc())
                 return "doc"
@@ -12131,11 +12238,8 @@ if tk is not None:
                         return
                     self._set_auto(k, val)
 
-                if new == "doc":
-                    put("handling", "scale")
-                    put("scale_mode", "fit")
-                    put("orient", "Portrait")
-                    put("flip", "long")
+                if new in ("doc", "slides"):
+                    return                     # تصحيح T/S للملف ده بس: اللوحة (الإعدادات العامة) ما بتتغيرش
                 elif new == "booklet":
                     put("handling", "booklet")
                     put("booklet_sub", "Both sides")
@@ -12232,8 +12336,8 @@ if tk is not None:
                 self._refresh_files(i)
                 self._update_total()
                 self.schedule_preview()
-                if kind == "slides":                   # سؤال السلايد يتسأل تاني للملف ده
-                    self._slide_asked_key = None
+                if kind == "slides" and not self._batch_cfg:   # لسه مفيش اختيار للدفعة: يتسأل ٢ ولا ٤
+                    self._batch_asked = False
                 self._kind_screen_now(f, prev)         # شاشة النوع على طول (T مش بتفتح حاجة)
                 try:
                     self.log.insert("end", "%s  ->  %s\n" % (
@@ -12322,6 +12426,15 @@ if tk is not None:
                     except Exception:
                         log_kind_fail("classify", p, traceback.format_exc())
                         self.kind_cache[p] = "doc"
+                    try:                       # لغة السلايد تتحسب هنا في الخلفية، مش على الواجهة وقت السؤال
+                        if self.kind_cache.get(p) == "slides" and p not in self._lang_cache:
+                            _d = open_doc(p)
+                            try:
+                                self._lang_cache[p] = _doc_lang(_d)
+                            finally:
+                                _d.close()
+                    except Exception:
+                        pass
                 self.q.put(("kinds",))
             threading.Thread(target=work, daemon=True).start()
 
@@ -12331,9 +12444,14 @@ if tk is not None:
                 if self.v["smart"].get():
                     self._smart_off_by_user = False
                     self._classify_async()
+                    if self.files:                     # فيه سلايدات ولسه مفيش اختيار للدفعة: يتسأل مرة
+                        self.after(300, self._ask_slide_early)
                 else:
                     self._smart_off_by_user = True     # هو قفله بإيده: نحترم ده
+                    self._batch_cfg = None             # قفل Smart: اختيار الدفعة يخلص، والإعدادات العامة ترجع
+                    self._batch_asked = False
                 self._sync_kinds()
+                self.schedule_preview()
             except Exception:
                 pass
 
@@ -12366,7 +12484,8 @@ if tk is not None:
             if kind == "booklet":             # البوكلت: وجهين، زي لما اللوحة كانت على Booklet
                 return 1
             if S.get("smart") and kind == "slides":
-                return 3 if str((self._slide_cfg or {}).get("n", "4")) == "4" else 2
+                _c = self._batch_cfg or self._slide_cfg or {}
+                return 3 if str(_c.get("n", "4")) == "4" else 2
             if S.get("handling") == "multi":
                 try:
                     n = int(S.get("multi_n") or 1)
@@ -12387,7 +12506,7 @@ if tk is not None:
             win.configure(bg=P["BG"])
             win.resizable(False, False)
             res = {"cfg": None}
-            old = self._slide_cfg or {}
+            old = self._batch_cfg or self._slide_cfg or {}
             frm = ttk.Frame(win)
             frm.pack(fill="both", expand=True, padx=14, pady=12)
             ttk.Label(frm, text=head, font=self.f_bold).pack(anchor="w")
@@ -12408,7 +12527,7 @@ if tk is not None:
             ttk.Radiobutton(row2, text="English (starts left)", variable=v_lang,
                             value="en").pack(side="left", padx=4)
             ttk.Label(frm, text="الترتيب بيتحدد لكل ملف لوحده من كلامه، والاختيار ده للحالة اللي مفيش فيها كلام. "
-                                "وبعد ما تدوس OK هيكمل لوحده، مش هيسألك تاني.",
+                                "الاختيار ده للدفعة دي بس (لحد Clear)، والإعدادات العامة ما بتتغيرش. وبعد OK مش هيسألك تاني.",
                       wraplength=430, justify="left").pack(anchor="w", pady=(8, 0))
 
             def ok():
@@ -12509,8 +12628,10 @@ if tk is not None:
             for f in files:
                 d = None
                 try:
-                    if self._file_kind(f) != "slides":
+                    if self._kind_quick(f) != "slides":      # من غير فتح الملف
                         continue
+                    if f in self._lang_cache:                # محسوبة في الخلفية: مفيش فتح على الواجهة
+                        return self._lang_cache[f]
                     d = open_doc(f)
                     return _doc_lang(d)
                 except Exception:
@@ -12537,6 +12658,7 @@ if tk is not None:
             for f in unsure:
                 self.kind_override[f] = "slides" if ans else "doc"
                 self._learn_kind(f, self.kind_override[f])
+            self.save_now()                    # اختياره بيتحفظ مع باقي التصحيحات
 
         def _scan_kinds(self, files):
             self.config(cursor="watch")
@@ -12553,39 +12675,52 @@ if tk is not None:
             return n_slides, len(kinds) - n_slides
 
         def _ask_slide_early(self):
-            """أول ما ملفات السلايد تتنزل: نافذة السلايد تظهر على طول، من غير ما تستنى Print."""
+            """أول ما ملفات السلايد تتنزل: Smart يشتغل لوحده ويسأل مرة واحدة ٢ ولا ٤ للدفعة.
+            تكست بس: مفيش سؤال ومفيش تغيير في Smart. الاختيار للدفعة دي بس، والإعدادات العامة ما بتتلمسش."""
             try:
-                if not self.files or getattr(self, "running", False):
+                if not self.files or getattr(self, "running", False) or getattr(self, "_asking_slide", False):
                     return
                 if time.time() - getattr(self, "_last_add_ts", 0) < 0.8:
                     self.after(400, self._ask_slide_early)   # لسه بيضيف ملفات: نستنى يخلص
                     return
-                key = tuple(sorted(self.files))
-                if getattr(self, "_slide_asked_key", None) == key:
-                    return
                 for f in self.files:          # لسه بيتعرّفوا؟ نستنى نتيجة التصنيف
                     if f not in self.kind_override and self.kind_cache.get(f) is None:
                         return
-                has_slide = any(self._kind_quick(f) == "slides" for f in self.files)
-                if has_slide and not self.v["smart"].get() and not getattr(self, "_smart_off_by_user", False):
-                    self.v["smart"].set(True)     # فيه سلايدات: Smart يتشغّل لوحده
-                if not self.v["smart"].get() or not has_slide:
-                    self._slide_asked_key = key
-                    return
-                n_slides, n_docs = self._scan_kinds(self.files)
-                self._slide_asked_key = key
-                if not n_slides:
-                    return
-                cfg = self._slide_dialog("%d ملف:  %d سلايد  و  %d مستند" % (len(self.files), n_slides, n_docs),
-                                         self._first_slide_lang(self.files))
-                if cfg:
-                    self._slide_cfg = cfg
-                    self._slide_last = dict(cfg)      # آخر اختيار: الطباعة بتمشي عليه من غير سؤال
-                    self._apply_smart_panel(cfg)
-                    self.save_now()
+                smart_on = bool(self.v["smart"].get())
+                if getattr(self, "_batch_cfg", None) or getattr(self, "_batch_asked", False):
+                    return                    # الدفعة دي اتسألت (أو اختارت): مفيش سؤال تاني
+                if not smart_on and getattr(self, "_smart_off_by_user", False):
+                    return                    # قفل Smart بإيده: نحترم ده
+                self._asking_slide = True
+                try:
+                    # ملف محتار في نوعه ومفيش مقاس متعلّم: يسأل عن النوع الأول
+                    if any(f not in self.kind_override and self.kind_cache.get(f) == "unsure"
+                           for f in self.files):
+                        self._ask_unsure(self.files)
+                        self._sync_kinds()
+                    if not any(self._kind_quick(f) == "slides" for f in self.files):
+                        return                # تكست بس: يفضل زي ما هو
+                    if not self.v["smart"].get():
+                        self.v["smart"].set(True)     # فيه سلايدات: Smart يتشغّل لوحده
+                        try:
+                            self.log.insert("end", "Smart print ON: the list has slides.\n")
+                            self.log.yview_moveto(1)
+                        except Exception:
+                            pass
+                    n_slides, n_docs = self._scan_kinds(self.files)
+                    if not n_slides:
+                        return
+                    self._batch_asked = True
+                    cfg = self._slide_dialog("%d ملف:  %d سلايد  و  %d مستند" % (len(self.files), n_slides, n_docs),
+                                             self._first_slide_lang(self.files))
+                    if cfg:
+                        self._batch_cfg = dict(cfg)       # للدفعة دي بس: مش بيتكتب في الإعدادات العامة
+                        self.save_now()
                     self.schedule_preview()
+                finally:
+                    self._asking_slide = False
             except Exception:
-                pass
+                self._asking_slide = False
 
         def open_smart(self):
             """يظبط الطباعة الذكية من غير ما يطبع."""
@@ -12598,15 +12733,16 @@ if tk is not None:
                 cfg = self._slide_dialog(head, self._first_slide_lang(self.files))
                 if cfg is None:
                     return
-                self._slide_cfg = cfg
-                self._slide_last = dict(cfg)          # آخر اختيار: الطباعة بتمشي عليه من غير سؤال
-                self._apply_smart_panel(cfg)
-                msg = ("Smart print: %s سلايد في الصفحة، والترتيب بيتحدد من لغة كل ملف."
+                self._batch_cfg = dict(cfg)           # للدفعة دي بس
+                self._batch_asked = True
+                self._set_auto("smart", True)
+                msg = ("Smart print: %s سلايد في الصفحة للدفعة دي، والترتيب بيتحدد من لغة كل ملف."
                        % cfg["n"])
             else:
                 self.v["smart"].set(True)
                 msg = "Smart print: مفيش سلايدات، كل الملفات هتطبع طول ووش وضهر."
             self.save_now()
+            self.schedule_preview()
             try:
                 self.log.insert("end", msg + "   دوس Print.\n")
                 self.log.yview_moveto(1)
@@ -12982,8 +13118,10 @@ if tk is not None:
             except Exception:
                 pass
             self._smart_off_by_user = False    # دفعة جديدة: نشوف تاني لو محتاجة Smart
-            if was_empty:                      # دفعة جديدة: سؤال البوكلت يتسأل تاني
+            if was_empty:                      # دفعة جديدة: سؤال البوكلت و ٢/٤ يتسألوا تاني
                 self._booklet_job_lang = None
+                self._batch_cfg = None
+                self._batch_asked = False
             self._auto_sort_files(by_name=True, force=True)
             self._refresh_files()
             # العدّ الأول: هو اللي بيفتح الملف مرة واحدة ويصنّفه، فالتصنيف مش بيفتحه تاني
@@ -13057,6 +13195,8 @@ if tk is not None:
                     "split_one": getattr(self, "split_one", None),
                     "vars": {k: v.get() for k, v in self.v.items() if v is not None},
                     "slide_cfg": dict(self._slide_cfg) if self._slide_cfg else None,
+                    "batch_cfg": dict(self._batch_cfg) if self._batch_cfg else None,
+                    "batch_asked": bool(self._batch_asked),
                     "manual_keys": set(self._manual),
                 })
                 del stack[:-30]
@@ -13103,6 +13243,8 @@ if tk is not None:
                     pass
                 self._copies_after = None
                 self._slide_cfg = snap.get("slide_cfg")
+                self._batch_cfg = dict(snap.get("batch_cfg")) if snap.get("batch_cfg") else None
+                self._batch_asked = bool(snap.get("batch_asked"))
                 self.split_one = snap.get("split_one")
                 try:
                     self._mark_pages_chip()
@@ -13272,8 +13414,7 @@ if tk is not None:
                 del self.files[i]
             self._refresh_files(at)            # الاختيار يروح للملف اللي بعده، مش لأول واحد من فوق
             if not self.files:
-                self._reset_slide_cfg()
-                self._apply_text_defaults()
+                self._reset_slide_cfg()        # دفعة جديدة: اختيار ٢/٤ يخلص، والإعدادات العامة زي ما هي
 
         TEXT_DEFAULTS = dict(handling="scale", scale_mode="fit", multi_n="2", multi_order="Horizontal",
                              multi_border=True, multi_gap="5", duplex=True, flip="long",
@@ -13297,19 +13438,19 @@ if tk is not None:
             self.files = []
             self._sort_pending = False
             self.done_files.clear()
-            self._slide_asked_key = None
             self._booklet_job_lang = None
+            self._batch_cfg = None             # Clear بينهي اختيار ٢/٤ للدفعة
+            self._batch_asked = False
             if self.split_one:
                 self._clear_split_one()
                 self._set_auto("split", "files")    # Pages المؤقت مربوط بالملف اللي اتمسح
             self._refresh_files()
 
         def _reset_slide_cfg(self):
-            """مسح الملفات = دفعة جديدة: اختيار الدفعة يتمسح، لكن آخر اختيار محفوظ (slide_last) بيفضل."""
+            """دفعة جديدة: اختيار ٢/٤ بتاع الدفعة بيخلص. الإعدادات العامة المحفوظة وتصحيحات الملفات بتفضل."""
             self._booklet_job_lang = None      # دفعة جديدة: سؤال البوكلت يتسأل تاني
-            if self._slide_cfg is not None:
-                self._slide_cfg = None
-                self.save_now()
+            self._batch_cfg = None
+            self._batch_asked = False
 
         # ---------- عدد صفحات كل ملف + الإجمالي
         def _row_parts(self, f):
@@ -13408,7 +13549,10 @@ if tk is not None:
                         d = open_doc(p)
                         n = d.page_count
                         try:
-                            self.kind_cache[p] = _doc_kind(d, os.path.basename(p))
+                            _k = _doc_kind(d, os.path.basename(p))
+                            if _k == "unsure":     # مش واضح: المقاس اللي اتعلمه يفصل
+                                _k = self._learned_kind_mm(self._doc_first_mm(d)) or _k
+                            self.kind_cache[p] = _k
                         except Exception:
                             pass
                     except PasswordNeeded:
@@ -15258,27 +15402,17 @@ if tk is not None:
                 messagebox.showinfo("Print", "كل الملفات في القايمة اتطبعت خلاص.\n"
                                              "دوس على علامة \u2714 جنب أي ملف لو عايز تطبعه تاني.")
                 return
-            if S.get("smart") and not self._slide_cfg and files:
-                last = getattr(self, "_slide_last", None)
-                if isinstance(last, dict) and last:
-                    self._slide_cfg = dict(last)      # آخر اختيار عمله: نمشي عليه، مفيش سؤال عند الطباعة
-                    if any(self._kind_quick(f) == "slides" for f in files):
-                        self._apply_smart_panel(self._slide_cfg)   # اللوحة تبان زي اللي هيتطبع
-                    S = self.settings()
-                else:
-                    n_slides, n_docs = self._scan_kinds(files)     # أول مرة بس: نسأل مرة واحدة
-                    if n_slides:
-                        cfg = self._slide_dialog("%d ملف:  %d سلايد  و  %d مستند" % (len(files), n_slides, n_docs),
-                                                 self._first_slide_lang(files))
-                        if cfg:
-                            self._slide_cfg = cfg
-                            self._slide_last = dict(cfg)
-                            self._apply_smart_panel(cfg)
-                            self.save_now()
-                            S = self.settings()
-                        else:                  # لغى سؤال السلايد: منقفلش السمارت لو في بوكلت
-                            if not any(self._kind_quick(f) == "booklet" for f in files):
-                                S = dict(S, smart=False)
+            if S.get("smart") and files and not self._batch_cfg and not self._batch_asked:
+                # لسه ما اتسألش ٢ ولا ٤ للدفعة دي: نسأل مرة واحدة (غير كده الاختيار أو المحفوظ هو اللي يمشي)
+                n_slides, n_docs = self._scan_kinds(files)
+                if n_slides:
+                    self._batch_asked = True
+                    cfg = self._slide_dialog("%d ملف:  %d سلايد  و  %d مستند" % (len(files), n_slides, n_docs),
+                                             self._first_slide_lang(files))
+                    if cfg:
+                        self._batch_cfg = dict(cfg)
+                        self.save_now()
+                    S = self.settings()        # لو لغى: الإعدادات العامة المحفوظة هي اللي تمشي
             for f in files:      # أي PDF مقفول بكلمة سر: نطلبها قبل ما الطباعة تبدأ
                 if os.path.splitext(f)[1].lower() in OFFICE or not (f in self.locked or not self.pages.get(f)):
                     continue
