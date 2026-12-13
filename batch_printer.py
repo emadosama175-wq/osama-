@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "232"
+VERSION = "233"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -3456,10 +3456,17 @@ def smart_settings(S, doc, path=""):
         return S
     out = dict(S)
     man = set(S.get("manual") or ())
+    # نوع اختاره بإيده للملف ده (T/S/B): ترتيب الورقة يتبع النوع للملف ده بس،
+    # حتى لو عنده قفل يدوي على ترتيب الورقة من زمان. باقي الملفات والإعدادات العامة زي ما هي.
+    try:
+        _forced = bool((S.get("kind_map") or {}).get(path))
+    except Exception:
+        _forced = False
+    _TYPE_LAYOUT = ("handling", "multi_n", "multi_order", "orient", "flip")
 
     def put(k, v):
-        """القيمة الأوتوماتيك بتتحط بس لو هو ماظبطهاش بإيده."""
-        if k not in man:
+        """القيمة الأوتوماتيك بتتحط بس لو هو ماظبطهاش بإيده (إلا ترتيب النوع لملف اختاره بإيده)."""
+        if k not in man or (_forced and k in _TYPE_LAYOUT):
             out[k] = v
 
     put("reverse", False)
@@ -12151,7 +12158,7 @@ if tk is not None:
         def _kind_menu(self, i):
             """دوسة على حرف النوع: لافته صغيرة جوّه القايمة نفسها فيها T و S و B."""
             try:
-                if getattr(self, "running", False) or not (0 <= i < len(self.files)):
+                if not (0 <= i < len(self.files)):
                     return
                 f = self.files[i]
                 self._log_line("Kind letter clicked: %s   (row %d)" % (os.path.basename(f), i + 1))
@@ -12184,7 +12191,7 @@ if tk is not None:
         def _set_kind(self, i, kind, prev=None):
             """النوع اللي اختاره من اللافته: يتحدد على طول، وشاشته تفتح على طول من غير أي استنى."""
             try:
-                if not (0 <= i < len(self.files)) or getattr(self, "running", False):
+                if not (0 <= i < len(self.files)):
                     return
                 f = self.files[i]
                 prev = prev or self._kind_quick(f) or "doc"
