@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "231"
+VERSION = "232"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -1636,6 +1636,34 @@ class _SheetPrep(object):
 #  لو أكتر من مكنة بتطبع نفس الملف بنفس الإعدادات، الورقة تترسم مرة واحدة
 #  والباقي يستناها وياخد نفس الصورة بالظبط. مفيش أي فرق في اللي بيتبعت.
 # ====================================================================
+# كام دفعة شغالة على كل مكنة دلوقتي: العدّاد بتاع المكنة واحد، فلو أكتر من دفعة
+# بتبعت لنفس المكنة في نفس الوقت، الأرقام الحية بترجع لأرقام الدرايفر (لكل أمر لوحده).
+_PRN_ACTIVE = {}
+_PRN_ACTIVE_LOCK = threading.Lock()
+
+
+def _prn_active_add(printer):
+    with _PRN_ACTIVE_LOCK:
+        n = _PRN_ACTIVE.get(printer, 0) + 1
+        _PRN_ACTIVE[printer] = n
+        return n
+
+
+def _prn_active_count(printer):
+    with _PRN_ACTIVE_LOCK:
+        return _PRN_ACTIVE.get(printer, 0)
+
+
+def _prn_active_done(printer):
+    with _PRN_ACTIVE_LOCK:
+        n = max(0, _PRN_ACTIVE.get(printer, 1) - 1)
+        if n:
+            _PRN_ACTIVE[printer] = n
+        else:
+            _PRN_ACTIVE.pop(printer, None)
+        return n
+
+
 _SHEET_LOCK = threading.Lock()
 _SHEET_CACHE = {}          # مفتاح -> {"ev", "img", "stats", "err", "users"}
 _SHEET_MAX = 8             # سقف أمان: أقصى عدد أوراق محجوزة في الرام في نفس اللحظة
@@ -6545,6 +6573,7 @@ class Runner:
         self.print_fn = print_fn or print_job
         self.count_pages = count_pages or self._count_pages
         self.lock = threading.Lock()
+        self.ctxs = []                     # حالة كل مكنة: الخطط، المراقب، والأوامر اللي اتبعتت
         self.st = {"pending": 0, "alive": len(printers), "ok": 0, "fail": 0}
         self.rescue, self.shared = queue.Queue(), queue.Queue()
         self.done_by = {}
@@ -6643,12 +6672,32 @@ class Runner:
         return own
 
     def run(self):
+        """الإرسال بس: كل ملف بيتسلّم لطابور ويندوز، والمكنة ما تستناش حد يخلص طباعة."""
         own = self.build()
         self.emit(("rep", "plan", None, {"files": self.st["pending"]}))
         if self.st["pending"] == 0:
             return self.st
-        threads = [threading.Thread(target=self.worker, args=(p, own[p]), daemon=True,
-                                    name="print:%s" % p) for p in self.printers]
+        self.ctxs = []
+        threads = []
+        for p in self.printers:
+            ctx = dict(printer=p, plans=[], sent_all=threading.Event(), watcher=None, sent=[],
+                       solo=(_prn_active_add(p) == 1))
+            self.ctxs.append(ctx)
+            threads.append(threading.Thread(target=self.worker, args=(p, own[p], ctx), daemon=True,
+                                            name="print:%s" % p))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return self.st
+
+    def finish(self):
+        """بعد ما الأوراق كلها اتبعتت: نستنى المكنة تخلص طباعة فعلًا ونعلّم كل ملف في اللوج.
+        بيتنادى بعد ما قفل المكنة بيتفكّ، عشان أمر تاني يبقى اتبعت على طول."""
+        if not self.ctxs:
+            return self.st
+        threads = [threading.Thread(target=self._finish_one, args=(ctx,), daemon=True,
+                                    name="wait:%s" % ctx["printer"]) for ctx in self.ctxs]
         for t in threads:
             t.start()
         for t in threads:
@@ -6656,22 +6705,47 @@ class Runner:
         self.emit("Summary: %d printed, %d failed" % (self.st["ok"], self.st["fail"]))
         return self.st
 
+    def _finish_one(self, ctx):
+        """مكنة واحدة: لكل أمر اتبعت، نستنى دوره في الطابور يخلص وبعدها نكتب OK ونعلّم الملف."""
+        printer = ctx["printer"]
+        try:
+            for label, jid, info in ctx["sent"]:
+                if jid is not None and not self.stop.is_set():
+                    try:
+                        wait_job(printer, jid, self.stop, False)
+                    except Exception:
+                        pass
+                with self.lock:
+                    self.st["ok"] += 1
+                    self.st["pending"] -= 1
+                self.done_by[printer] = self.done_by.get(printer, 0) + 1
+                self.emit("OK   %s -> %s%s" % (label, printer, (" (" + info + ")") if info else ""))
+                self.emit(("rep", "cut" if self.stop.is_set() else "ok", printer, {"file": label}))
+                self.emit(("tile", printer, "%d done" % self.done_by[printer]))
+        finally:
+            if ctx["watcher"] is not None:
+                ctx["watcher"].join()
+            _prn_active_done(printer)
+            self.emit(("rep", "end", printer, {"done": self.done_by.get(printer, 0),
+                                               "stopped": self.stop.is_set()}))
+
     def _fail(self, n=1):
         with self.lock:
             self.st["fail"] += n
             self.st["pending"] -= n
 
-    def worker(self, printer, own):
-        ctx = dict(plans=[], sent_all=threading.Event(), watcher=None)
+    def worker(self, printer, own, ctx):
+        # القفل على المكنة دي لوحدها: دفعة تانية بتبعت لمكنة تانية ما تستناش،
+        # والترتيب على نفس المكنة بيفضل زي ما هو (اللي ياخد القفل الأول يبعت الأول).
+        lk = _printer_lock(printer)
+        lk.acquire()
         try:
             self._work(printer, own, ctx)
         finally:
-            ctx["sent_all"].set()
-            if ctx["watcher"] is not None:          # نستنى الماكينة تخلص طباعة فعلًا (مش بس الإرسال)
-                ctx["watcher"].join()
-            self.emit(("rep", "end", printer, {"done": self.done_by.get(printer, 0), "stopped": self.stop.is_set()}))
+            lk.release()
+            ctx["sent_all"].set()                   # مفيش أوامر جديدة جاية على المكنة دي
 
-    def _watch(self, printer, plans, sent_all, n_files):
+    def _watch(self, printer, plans, sent_all, n_files, solo=True):
         """يراقب طابور الطابعة: كام ورقة اتطبعت فعلًا، ونحن في أنهي نسخة وصفحة، وفي مشكلة (ورق/أوفلاين)؟
         كل اللي هنا من win32print وSNMP بس: مفيش أي PowerShell في الطريق ده."""
         t0 = time.time()
@@ -6679,7 +6753,7 @@ class Runner:
         seen = set()
         host, c0 = None, None
         try:                              # عنوان المكنة وعدّادها: مرة واحدة في أول الشغل وبعد كده محفوظين
-            host = printer_host(printer)
+            host = printer_host(printer) if solo else None
             if host:
                 c0 = SNMP_BASE.get(printer)
                 if c0 is None:
@@ -6830,6 +6904,15 @@ class Runner:
                 last_count = p_all
             counter_done = (stable_since is not None and now - stable_since >= 5)
             queue_done = (idle_since is not None and now - idle_since >= 5)
+            if solo and _prn_active_count(printer) > 1:
+                # دفعة تانية على نفس المكنة: العدّاد واحد للاتنين، فمينفعش نحسب منه
+                # ورق مين. نرجع لأرقام الدرايفر لكل أمر، زي الدفعة التانية بالظبط،
+                # وبنقولها في اللوج عشان الرقم ما يتغيّرش من غير ما يبان.
+                solo = False
+                host, c0 = None, None
+                p_all, src_name = None, ""
+                self.emit("Live numbers for %s: driver job pages (another order is on the "
+                          "same printer, so the counter can't say whose pages they are)" % printer)
             if (sent_all.is_set() and left == 0 and queue_done
                     and (p_all is None or counter_done)):
                 return
@@ -6843,7 +6926,9 @@ class Runner:
         n_files = len(items)
         rep = lambda kind, **kw: self.emit(("rep", kind, printer, kw))
         rep("queue", files=n_files)
-        wait = S["smart"] or S["failover"]
+        # الانتظار جوه الطباعة للـ failover بس (لازم يعرف الأمر وقف قبل ما ينقله).
+        # في الحالة العادية الاستنى بيحصل بعد الإرسال كله، عشان الأمر اللي بعده يتبعت على طول.
+        wait = bool(S["failover"])
         done = 0
         tile = lambda txt: self.emit(("tile", printer, txt))
 
@@ -6859,7 +6944,7 @@ class Runner:
 
         tile("waiting")
         try:                              # نقرا عدّاد المكنة قبل ما نبدأ، عشان الفرق يبقى صح
-            _h = printer_host(printer)
+            _h = printer_host(printer) if ctx.get("solo", True) else None
             if _h:
                 _v = snmp_shared([_h]).get(_h)
                 if _v is not None:
@@ -6912,7 +6997,8 @@ class Runner:
                             pass
                     if ctx["watcher"] is None and S.get("watch_spool", True) and HAS_WIN:
                         ctx["watcher"] = threading.Thread(
-                            target=self._watch, args=(printer, ctx["plans"], ctx["sent_all"], n_files), daemon=True)
+                            target=self._watch, args=(printer, ctx["plans"], ctx["sent_all"], n_files,
+                                                      ctx.get("solo", True)), daemon=True)
                         ctx["watcher"].start()
                     return
                 rep("prog", **d)
@@ -6927,13 +7013,13 @@ class Runner:
                                          pages=job["pages"], wait=wait, stop=self.stop,
                                          check=S["failover"], **kw)
                 done += 1
-                self.done_by[printer] = done
-                with self.lock:
-                    st["ok"] += 1
-                    st["pending"] -= 1
-                self.emit("OK   %s -> %s%s" % (label, printer, (" (" + info + ")") if info else ""))
-                rep("cut" if self.stop.is_set() else "ok", file=label)
-                tile("%d done" % done)
+                _jid = None
+                try:                      # آخر أمر اتبعت للملف ده: هو اللي بنستنى دوره
+                    if ctx["plans"]:
+                        _jid = ctx["plans"][-1].get("jid")
+                except Exception:
+                    _jid = None
+                ctx["sent"].append((label, _jid, info))
             except PrinterError as e:
                 self.emit("PRINTER PROBLEM (%s): %s" % (printer, e))
                 if not S["failover"]:
@@ -6968,7 +7054,8 @@ class Runner:
                 rep("fail", file=label, err=str(e))
                 self._fail()
                 self.emit("FAIL %s -> %s: %s" % (label, printer, e))
-        tile("%d done" % done if done else "idle")
+        if not done:
+            tile("idle")
 
 
 CHOICES = {
@@ -14797,7 +14884,7 @@ if tk is not None:
             doc = None
             res = None
             try:
-                if fitz is None or gen != self._pv_view_gen or self.running:
+                if fitz is None or gen != self._pv_view_gen:
                     return
                 if not path or file_stamp(path) != stamp:
                     return
@@ -14829,7 +14916,7 @@ if tk is not None:
             doc = None
             res = None
             try:
-                if fitz is None or gen != self._pv_view_gen or self.running:
+                if fitz is None or gen != self._pv_view_gen:
                     return
                 if not path or file_stamp(path) != stamp:
                     return
@@ -15956,19 +16043,14 @@ if tk is not None:
                 if items and not stop.is_set():
                     S = dict(S)
                     S["enhance_files"] = enh_print
-                    locks = [_printer_lock(p) for p in sorted(set(printers))]
-                    for lk in locks:
-                        lk.acquire()
-                    try:
-                        Runner(S, items, printers, cur, stop, self.q.put, self.dm_store,
-                               copies_by_path=self._copies_for(items, files),
-                               mode_for=self._mode_for, printed_mode=self.printed_mode,
-                               price_mode=self.price_mode, orig_by_path=orig_of,
-                               tracker=self._tracker,
-                               recover_enabled=lambda: self._transfer_on).run()
-                    finally:
-                        for lk in reversed(locks):
-                            lk.release()
+                    runner = Runner(S, items, printers, cur, stop, self.q.put, self.dm_store,
+                                    copies_by_path=self._copies_for(items, files),
+                                    mode_for=self._mode_for, printed_mode=self.printed_mode,
+                                    price_mode=self.price_mode, orig_by_path=orig_of,
+                                    tracker=self._tracker,
+                                    recover_enabled=lambda: self._transfer_on)
+                    runner.run()      # الإرسال: كل مكنة بقفلها لوحدها، ومافيش انتظار للطباعة
+                    runner.finish()   # وبعدين نستنى الطباعة والتقرير، من غير أي قفل
             except Exception as e:
                 self.q.put("ERROR: %r" % (e,))
             finally:
@@ -16835,6 +16917,10 @@ if tk is not None:
                                 self.running = False
                                 for ev in self.report.finalize(bool(self.stop is not None and self.stop.is_set())):
                                     self._report_event(ev)
+                                try:      # المعاينة اللي اتأجلت وانت بتطبع تترسم دلوقتي لوحدها
+                                    self.schedule_preview(0)
+                                except Exception:
+                                    pass
                     else:
                         self.log.insert("end", m)
                         self.log.yview_moveto(1)
