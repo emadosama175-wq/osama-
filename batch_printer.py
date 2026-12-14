@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "240"
+VERSION = "242"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -2002,6 +2002,76 @@ def get_devmode(printer):
         return win32print.GetPrinter(hp, 2)["pDevMode"]
     finally:
         win32print.ClosePrinter(hp)
+
+
+# ====================================================================
+#  Properties: اللي اتغيّر بس هو اللي يتطبق على الباقي، وكل مكنة بتفضل على إعداداتها وقيمها هي
+# ====================================================================
+_DM_FIELDS = (("Orientation", 0x1), ("PaperSize", 0x2), ("PaperLength", 0x4), ("PaperWidth", 0x8),
+              ("Scale", 0x10), ("Copies", 0x100), ("DefaultSource", 0x200), ("PrintQuality", 0x400),
+              ("Color", 0x800), ("Duplex", 0x1000), ("YResolution", 0x2000), ("TTOption", 0x4000),
+              ("Collate", 0x8000), ("MediaType", 0x1000000))
+
+
+def dm_clone(dm):
+    """نسخة مستقلة من إعدادات الدرايفر (كل مكنة ليها نسختها: مفيش مكنتين بيعدّلوا نفس الكائن)."""
+    try:
+        return dm.Clone()
+    except Exception:
+        import copy
+        return copy.deepcopy(dm)
+
+
+def dm_diff(before, after):
+    """الحاجات اللي المستخدم غيّرها في نافذة Properties بس."""
+    out = {}
+    for name, _bit in _DM_FIELDS:
+        try:
+            a, b = getattr(after, name), getattr(before, name)
+        except Exception:
+            continue
+        if a != b:
+            out[name] = a
+    try:
+        if getattr(after, "FormName") != getattr(before, "FormName"):
+            out["FormName"] = after.FormName
+    except Exception:
+        pass
+    return out
+
+
+def dm_apply(dm, changes, src_printer, dst_printer):
+    """يطبّق التغييرات على إعدادات مكنة تانية. الدرج بيتطابق بالاسم (أرقام الأدراج بتختلف بين الموديلات).
+    بيرجّع ملاحظات لو حاجة ماتطبقتش."""
+    notes = []
+    ch = dict(changes)
+    if "DefaultSource" in ch:
+        src_num = ch.pop("DefaultSource")
+        src_name = next((n for num, n in printer_bins(src_printer) if num == src_num), "")
+        dst = printer_bins(dst_printer)
+        tgt = next((num for num, n in dst
+                    if src_name and n.strip().lower() == src_name.strip().lower()), None)
+        if tgt is None and 0 < int(src_num) < 256 and any(num == src_num for num, _n in dst):
+            tgt = src_num                                  # درج قياسي موجود بنفس الرقم
+        if tgt is not None:
+            dm.DefaultSource = int(tgt)
+            dm.Fields |= 0x200
+        else:
+            notes.append("tray '%s' not found on %s: left as is" % (src_name or src_num, dst_printer))
+    for name, bit in _DM_FIELDS:
+        if name in ch:
+            try:
+                setattr(dm, name, ch[name])
+                dm.Fields |= bit
+            except Exception:
+                pass
+    if "FormName" in ch:
+        try:
+            dm.FormName = ch["FormName"]
+            dm.Fields |= 0x10000
+        except Exception:
+            pass
+    return notes
 
 
 # ====================================================================
@@ -16229,7 +16299,8 @@ if tk is not None:
             self.save_now()
 
         def group_props(self):
-            """إعدادات الطابعة: يسأل مرة واحدة إعدادات أي مكنة، وبعد كده بيفتح نفسها، والتعديل بيتطبق على الكل."""
+            """إعدادات الطابعة: يسأل مرة واحدة إعدادات أي مكنة، وبعد كده بيفتح نفسها.
+            اللي اتغيّر بس بيتطبق على كل المكن. ولو ما غيّرتش حاجة: كل مكنة تفضل على إعداداتها هي."""
             name = getattr(self, "prop_printer", "") or ""
             if name not in self.printers:
                 name = self._ask_prop_printer()
@@ -16237,15 +16308,38 @@ if tk is not None:
                     return
                 self.prop_printer = name
                 self.save_now()
+            try:
+                before = dm_clone(self.dm_store.get(name) or get_devmode(name))
+            except Exception:
+                before = None
             self.open_props(name)
             dm = self.dm_store.get(name)
-            if dm is None:
+            if dm is None or before is None:
                 return
+            changes = dm_diff(before, dm)
+            if not changes:
+                try:
+                    self.log.insert("end", "Printer settings: no change, every printer keeps its own settings.\n")
+                except Exception:
+                    pass
+                return
+            notes = []
             for p in self.printers:
-                self.dm_store[p] = dm
+                if p == name:
+                    continue
+                try:
+                    own = dm_clone(self.dm_store.get(p) or get_devmode(p))   # إعدادات المكنة نفسها
+                    notes += dm_apply(own, changes, name, p)
+                    self.dm_store[p] = own                                    # نسخة مستقلة لكل مكنة
+                except Exception as e:
+                    notes.append("%s: %r" % (p, e))
             try:
-                self.log.insert("end", "Printer settings from '%s' applied to %d printer(s)\n"
-                                % (self.aliases.get(name) or name, len(self.printers)))
+                self.log.insert("end", "Printer settings from '%s' applied to %d printer(s): %s\n"
+                                % (self.aliases.get(name) or name, len(self.printers),
+                                   ", ".join(sorted(changes))))
+                for n in notes:
+                    self.log.insert("end", "  ! %s\n" % n)
+                self.log.yview_moveto(1)
             except Exception:
                 pass
 
