@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "242"
+VERSION = "245"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -11874,11 +11874,11 @@ if tk is not None:
             win.title("Price calculator  (حساب السعر)")
             win.transient(self)
             win.configure(bg=P["BG"])
-            win.minsize(720, 420)
-            win.geometry("860x560")
+            win.minsize(860, 420)
+            win.geometry("1020x570")
             self._bind_esc_close(win)
             win.columnconfigure(0, weight=1)
-            win.rowconfigure(3, weight=1)
+            win.rowconfigure(4, weight=1)
             try:
                 copies0 = max(1, int(self.v["copies"].get()))
             except Exception:
@@ -11886,6 +11886,14 @@ if tk is not None:
             v_copies = tk.StringVar(value=str(copies0))
             v_all = tk.IntVar(value=1)                 # الوضع الافتراضي: وجهين (÷2)
             rowvars, cells, sig, dmode = {}, {}, [None], [1]
+            v_pack = tk.StringVar(value="0")          # سعر التغليف: للعرض بس، مش بيتحفظ
+            _style = ttk.Style(win)
+            for _sn, _sc in (("R0", "#ffffff"), ("R1", "#eef2f6")):
+                try:
+                    _style.configure(_sn + ".TLabel", background=_sc)
+                    _style.configure(_sn + ".TRadiobutton", background=_sc)
+                except Exception:
+                    pass
             kinds_map = {}
             big = tkfont.Font(font=self.f_bold)
             big.configure(size=18)
@@ -11915,11 +11923,21 @@ if tk is not None:
                                "(ثابت للكتيب كله مهما كان عدد صفحاته)",
                       wraplength=520, justify="left").pack(side="left")
 
+            # ---- سطر التغليف: مبلغ بيتضاف مرة لكل ملف في عمود السعر (٠ = مفيش تغيير)
+            pk = ttk.Frame(win)
+            pk.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 6))
+            ttk.Label(pk, text="Finishing  (سعر التغليف):", font=self.f_bold).pack(side="left")
+            e_pack = ttk.Entry(pk, textvariable=v_pack, width=6, justify="center")
+            e_pack.pack(side="left", padx=6)
+            ttk.Label(pk, text="EGP, added once to each file's price  "
+                               "(يتضاف مرة لكل ملف في عمود السعر، و٠ ما بيغيّرش حاجة)",
+                      wraplength=520, justify="left").pack(side="left")
+
             # ---- رأس الجدول: خانات بتختار الطريقة لكل الملفات مرة واحدة
             hdr = ttk.Frame(win)
-            hdr.grid(row=2, column=0, sticky="ew", padx=12)
+            hdr.grid(row=3, column=0, sticky="ew", padx=12)
             body = ttk.Frame(win)
-            body.grid(row=3, column=0, sticky="nsew", padx=12, pady=(2, 4))
+            body.grid(row=4, column=0, sticky="nsew", padx=12, pady=(2, 4))
             body.rowconfigure(0, weight=1)
             body.columnconfigure(0, weight=1)
             cv = tk.Canvas(body, highlightthickness=0, bd=0, bg=P["BG"])
@@ -11932,16 +11950,18 @@ if tk is not None:
             inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
             cv.bind("<Configure>", lambda e: cv.itemconfigure(wid, width=e.width))
             for fr in (hdr, inner):
-                fr.columnconfigure(0, weight=1)
-                fr.columnconfigure(1, minsize=70)
-                for c in (2, 3, 4, 5):
-                    fr.columnconfigure(c, minsize=122)
-                fr.columnconfigure(6, minsize=64)
-                fr.columnconfigure(7, minsize=100)
-            ttk.Label(hdr, text="File", font=self.f_bold).grid(row=0, column=0, sticky="w", padx=4)
-            ttk.Label(hdr, text="Pages", font=self.f_bold).grid(row=0, column=1)
-            ttk.Label(hdr, text="Sheets", font=self.f_bold).grid(row=0, column=6)
-            ttk.Label(hdr, text="Price (EGP)", font=self.f_bold, anchor="e").grid(row=0, column=7, sticky="e", padx=4)
+                fr.columnconfigure(0, minsize=26)      # لافته النوع
+                fr.columnconfigure(1, weight=1)        # اسم الملف
+                fr.columnconfigure(2, minsize=118)     # السعر: جنب الاسم، وبعيد عن أرقام الخيارات
+                for c in (3, 4, 5, 6):
+                    fr.columnconfigure(c, minsize=112)
+                fr.columnconfigure(7, minsize=64)      # الأوراق
+                fr.columnconfigure(8, minsize=70)      # الصفحات: آخر اليمين
+            ttk.Label(hdr, text="").grid(row=0, column=0)
+            ttk.Label(hdr, text="File", font=self.f_bold).grid(row=0, column=1, sticky="w", padx=4)
+            ttk.Label(hdr, text="Price (EGP)", font=self.f_bold, anchor="e").grid(row=0, column=2, sticky="e", padx=(10, 26))
+            ttk.Label(hdr, text="Sheets", font=self.f_bold).grid(row=0, column=7)
+            ttk.Label(hdr, text="Pages", font=self.f_bold).grid(row=0, column=8)
 
             def apply_all():
                 dmode[0] = max(0, v_all.get())
@@ -11951,33 +11971,32 @@ if tk is not None:
 
             for i, (nm, div) in enumerate(PRICE_MODES):
                 ttk.Radiobutton(hdr, text="%s  (\u00f7%d)" % (nm, div), variable=v_all, value=i,
-                                command=apply_all).grid(row=0, column=2 + i, sticky="w")
+                                command=apply_all).grid(row=0, column=3 + i)
 
-            def auto_all():
-                for f, var in rowvars.items():
-                    var.set(2 if kinds_map.get(f) == "slides" else 1)
-                v_all.set(-1)
-                recalc()
-
-            ttk.Button(hdr, text="Auto by file type  (\u0623\u0648\u062a\u0648\u0645\u0627\u062a\u064a\u0643 \u062d\u0633\u0628 \u0627\u0644\u0646\u0648\u0639)",
-                       command=auto_all).grid(row=1, column=0, columnspan=8, sticky="w", pady=(6, 0))
-            ttk.Separator(hdr, orient="horizontal").grid(row=2, column=0, columnspan=8, sticky="ew", pady=(4, 0))
+            ttk.Separator(hdr, orient="horizontal").grid(row=2, column=0, columnspan=9, sticky="ew", pady=(4, 0))
 
             # ---- تحت: الإجمالي
             foot = ttk.Frame(win)
-            foot.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 12))
-            foot.columnconfigure(0, weight=1)
+            foot.grid(row=5, column=0, sticky="ew", padx=12, pady=(0, 12))
+            foot.columnconfigure(0, minsize=26)
+            foot.columnconfigure(1, weight=1)
+            foot.columnconfigure(2, minsize=118)
+            for c in (3, 4, 5, 6):
+                foot.columnconfigure(c, minsize=112)
+            foot.columnconfigure(7, minsize=64)
+            foot.columnconfigure(8, minsize=70)
             lb_info = ttk.Label(foot, text="")
-            lb_info.grid(row=0, column=0, sticky="w")
+            lb_info.grid(row=0, column=0, columnspan=2, sticky="w")
             lb_note = ttk.Label(foot, text="")
-            lb_note.grid(row=1, column=0, sticky="w")
-            ttk.Label(foot, text="TOTAL  (الإجمالي)", font=self.f_bold).grid(row=0, column=1, sticky="e", padx=(0, 10))
+            lb_note.grid(row=1, column=0, columnspan=2, sticky="w")
+            ttk.Label(foot, text="TOTAL  (الإجمالي)", font=self.f_bold).grid(row=2, column=1, sticky="e", padx=(0, 10))
             lb_total = ttk.Label(foot, text="-", font=big, anchor="e")
-            lb_total.grid(row=0, column=2, rowspan=2, sticky="e")
-            ttk.Label(foot, text="EGP").grid(row=0, column=3, rowspan=2, sticky="sw", padx=(4, 0), pady=(0, 6))
+            lb_total.grid(row=2, column=2, sticky="e", padx=(10, 26))
+            ttk.Label(foot, text="EGP").grid(row=2, column=3, sticky="w", padx=(4, 0))
 
             def recalc(*_):
                 price = parse_money(self.sheet_price.get())
+                fee = parse_money(v_pack.get()) or Decimal("0")   # سعر التغليف لكل ملف
                 cps = parse_money(v_copies.get())
                 copies = int(cps) if (cps is not None and cps >= 1) else 1
                 whole = True   # الورق بيتحسب ورق كامل دايماً، مش كسور
@@ -11992,33 +12011,33 @@ if tk is not None:
                         cp_f = copies
                     if kinds_map.get(f) == "booklet":    # بوكلت: مبلغ ثابت للكتيب كله، والنسخ بتتضاعف
                         amt_f = booklet_amount({"booklet_price": self.booklet_price.get()}, cp_f)
-                        for r in w["radios"]:
-                            r.config(text="-")           # الطريقة مش بتغيّر سعر البوكلت
+                        for _p in w["prices"]:
+                            _p.config(text="-")           # الطريقة مش بتغيّر سعر البوكلت
                         self.price_mode[f] = 1              # البوكلت وجهين
                         sh = ((Decimal(int(pages)) / Decimal(2)) * cp_f) if pages else Decimal(0)
                         w["sheets"].config(text=fmt_sheets(sh) if pages else "-")
-                        w["price"].config(text=fmt_money(amt_f))
-                        new_map[f] = amt_f
-                        total += amt_f
+                        w["price"].config(text=fmt_money(amt_f + fee))
+                        new_map[f] = amt_f          # المطبوع على الورقة والسجل: من غير التغليف
+                        total += amt_f + fee
                         n_pages += pages or 0
                         n_sheets += sh
                         n_files += 1
                         continue
                     if not pages or price is None:
                         pending += 0 if pages == 0 else (1 if pages is None else 0)
-                        for r in w["radios"]:
-                            r.config(text="-")
+                        for _p in w["prices"]:
+                            _p.config(text="-")
                         w["price"].config(text="-")
                         w["sheets"].config(text="-")
                         continue
                     for i, (nm, div) in enumerate(PRICE_MODES):
-                        w["radios"][i].config(text=fmt_money(calc_price(pages, div, price, cp_f, whole)[1]))
+                        w["prices"][i].config(text=fmt_money(calc_price(pages, div, price, cp_f, whole)[1]))
                     self.price_mode[f] = rowvars[f].get()
                     sheets, amt = calc_price(pages, PRICE_MODES[rowvars[f].get()][1], price, cp_f, whole)
                     w["sheets"].config(text=fmt_sheets(sheets))
-                    w["price"].config(text=fmt_money(amt))
-                    new_map[f] = amt
-                    total += amt
+                    w["price"].config(text=fmt_money(amt + fee))
+                    new_map[f] = amt            # المطبوع على الورقة والسجل: من غير التغليف
+                    total += amt + fee
                     n_pages += pages
                     n_sheets += sheets
                     n_files += 1
@@ -12078,26 +12097,53 @@ if tk is not None:
                         var.set(live)
                     except Exception:
                         pass
-                    w = {"radios": []}
+                    w = {"radios": [], "prices": []}
+                    _stripe = "#ffffff" if r % 2 == 0 else "#eef2f6"
+                    _sty = "R0" if r % 2 == 0 else "R1"
+                    _rr = 2 * r                       # صف الملف، وتحته صف الخط الفاصل
+                    _band = tk.Frame(inner, bg=_stripe)
+                    _band.grid(row=_rr, column=0, columnspan=9, sticky="nsew")
+                    _k = kinds.get(f, "")
+                    _badge = tk.Canvas(inner, width=20, height=20, bg=_stripe,
+                                       highlightthickness=0, bd=0)
+                    _badge.create_rectangle(1, 1, 19, 19, fill=KIND_COLORS.get(_k, "#9aa3ad"),
+                                            outline=KIND_COLORS.get(_k, "#9aa3ad"))
+                    _badge.create_text(10, 10, text=KIND_LETTERS.get(_k, "?"), fill="#ffffff",
+                                       font=self.f_bold)
+                    _badge.grid(row=_rr, column=0, padx=(4, 2), pady=4)
                     ttk.Label(inner, text="%s   (%s)" % (short_text(os.path.basename(f), 32),
                                                          "بوكلت" if book else ("سلايد" if slide else "مستند")),
-                              anchor="w").grid(row=r, column=0, sticky="ew", padx=4, pady=3)
-                    pg = self.pages.get(f)
-                    ttk.Label(inner, text="..." if pg is None else str(pg), anchor="center").grid(row=r, column=1)
+                              anchor="w", style=_sty + ".TLabel", width=34).grid(
+                        row=_rr, column=1, sticky="ew", padx=4, pady=4)
+                    w["price"] = ttk.Label(inner, text="-", font=self.f_bold, anchor="e",
+                                           style=_sty + ".TLabel")
+                    w["price"].grid(row=_rr, column=2, sticky="e", padx=(10, 26), pady=4)
                     for i in range(len(PRICE_MODES)):
-                        rb = ttk.Radiobutton(inner, text="-", variable=var, value=i, command=recalc)
-                        rb.grid(row=r, column=2 + i, sticky="w")
+                        _cell = tk.Frame(inner, bg=_stripe)
+                        _cell.grid(row=_rr, column=3 + i, pady=(5, 3))
+                        rb = ttk.Radiobutton(_cell, variable=var, value=i, command=recalc,
+                                             style=_sty + ".TRadiobutton")
+                        rb.grid(row=0, column=0)
+                        _pl = ttk.Label(_cell, text="-", font=self.f_bold, anchor="center",
+                                        style=_sty + ".TLabel")
+                        _pl.grid(row=1, column=0, pady=(1, 0))
+                        w["prices"].append(_pl)
                         if book:                 # سعر البوكلت ثابت: الطريقة مش بتغيّره
                             rb.config(state="disabled")
+                        if not book:             # دوسة على الرقم تختار الطريقة زي الأول
+                            _pl.bind("<Button-1>", lambda e, vr=var, vv=i: (vr.set(vv), recalc()))
                         w["radios"].append(rb)
-                    w["sheets"] = ttk.Label(inner, text="-", anchor="center")
-                    w["sheets"].grid(row=r, column=6)
-                    w["price"] = ttk.Label(inner, text="-", font=self.f_bold, anchor="e")
-                    w["price"].grid(row=r, column=7, sticky="e", padx=4)
+                    w["sheets"] = ttk.Label(inner, text="-", anchor="center", style=_sty + ".TLabel")
+                    w["sheets"].grid(row=_rr, column=7, pady=4)
+                    pg = self.pages.get(f)
+                    ttk.Label(inner, text="..." if pg is None else str(pg), anchor="center",
+                              style=_sty + ".TLabel").grid(row=_rr, column=8, pady=4)
+                    tk.Frame(inner, height=1, bg="#d8dee6").grid(row=_rr + 1, column=0, columnspan=9,
+                                                                 sticky="ew")
                     cells[f] = w
                 if not self.files:
                     ttk.Label(inner, text="No files yet - add the files to the main list and they appear here.",
-                              anchor="w").grid(row=0, column=0, columnspan=8, sticky="ew", padx=4, pady=12)
+                              anchor="w").grid(row=0, column=0, columnspan=9, sticky="ew", padx=4, pady=12)
                 recalc()
 
             def poll():
@@ -12123,7 +12169,7 @@ if tk is not None:
                 self._price_win = None
                 win.destroy()
 
-            for e in (e_price, e_cop, e_bk):
+            for e in (e_price, e_cop, e_bk, e_pack):
                 e.bind("<KeyRelease>", recalc)
                 e.bind("<FocusOut>", recalc)
             win.protocol("WM_DELETE_WINDOW", close)
