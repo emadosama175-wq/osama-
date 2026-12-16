@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "248"
+VERSION = "250"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -3890,6 +3890,126 @@ def convert_office(path, outdir):
     return out
 
 
+# ================== محرك «أحمر»: الأسود في الـ PDF يتحوّل للون مختار بنسبة (pdf_red_v2)
+# النص والفيكتور بيتغيّر لونه من جوه، وصفحة السكان بتتصبغ بنفس اللون. نسبة ١٠٠ = اللون
+# الصريح، وأقل = أفتح (باتجاه الأبيض). والأبيض يفضل أبيض في الحالتين.
+_NUM = r"[-+]?(?:\d*\.\d+|\d+)"
+_EPS = 0.02
+
+_RE_RGB = re.compile(r"(?<![\w.])(" + _NUM + r")\s+(" + _NUM + r")\s+(" + _NUM + r")\s+(rg|RG)(?![\w])")
+_RE_CMYK = re.compile(r"(?<![\w.])(" + _NUM + r")\s+(" + _NUM + r")\s+(" + _NUM + r")\s+(" + _NUM + r")\s+(k|K)(?![\w])")
+_RE_GRAY = re.compile(r"(?<![\w.])(" + _NUM + r")\s+(g|G)(?![\w])")
+
+
+def _f(txt):
+    try:
+        return float(txt)
+    except Exception:
+        return 999.0
+
+
+def _ink(rgb, pct):
+    """اللون النهائي: نسبة ١٠٠ = اللون الصريح، وأقل = أفتح (باتجاه الأبيض)."""
+    p = max(0.0, min(1.0, float(pct) / 100.0))
+    out = []
+    for c in rgb:
+        c = max(0, min(255, int(c)))
+        out.append(round(255 - (255 - c) * p, 4))
+    return out
+
+
+def _fix_stream(data, rgb=(255, 0, 0), pct=100):
+    """يبدّل الأسود بلون مختار جوه محتوى الصفحة (ألوان التعبئة والخط)."""
+    r, g, b = _ink(rgb, pct)
+    fill = "%g %g %g rg" % (r / 255.0, g / 255.0, b / 255.0)
+    stroke = "%g %g %g RG" % (r / 255.0, g / 255.0, b / 255.0)
+    s = data.decode("latin-1")
+
+    def rgb_(m):
+        if abs(_f(m.group(1))) <= _EPS and abs(_f(m.group(2))) <= _EPS and abs(_f(m.group(3))) <= _EPS:
+            return fill if m.group(4) == "rg" else stroke
+        return m.group(0)
+
+    def cmyk(m):
+        c, mm, y, k = _f(m.group(1)), _f(m.group(2)), _f(m.group(3)), _f(m.group(4))
+        if abs(c) <= _EPS and abs(mm) <= _EPS and abs(y) <= _EPS and abs(k - 1.0) <= _EPS:
+            return fill if m.group(5) == "k" else stroke
+        return m.group(0)
+
+    def gray(m):
+        if abs(_f(m.group(1))) <= _EPS:
+            return fill if m.group(2) == "g" else stroke
+        return m.group(0)
+
+    s = _RE_RGB.sub(rgb_, s)
+    s = _RE_CMYK.sub(cmyk, s)
+    s = _RE_GRAY.sub(gray, s)
+    return s.encode("latin-1")
+
+
+def _tint_pixmap(pix, rgb=(255, 0, 0), pct=100):
+    """صفحة سكان: الغامق ياخد اللون المختار، والأبيض يفضل أبيض، والبين بينهم درجات."""
+    from PIL import Image
+    img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples).convert("L")
+    tr, tg, tb = _ink(rgb, pct)
+    ramp_r = [round(255 - (255 - tr) * (255 - v) / 255.0) for v in range(256)]
+    ramp_g = [round(255 - (255 - tg) * (255 - v) / 255.0) for v in range(256)]
+    ramp_b = [round(255 - (255 - tb) * (255 - v) / 255.0) for v in range(256)]
+    out = Image.merge("RGB", (img.point(ramp_r), img.point(ramp_g), img.point(ramp_b)))
+    buf = io.BytesIO()
+    out.save(buf, "PNG", optimize=True)
+    return buf.getvalue()
+
+
+def make_red(src, dst, rgb=(255, 0, 0), pct=100):
+    """ياخد مسار PDF ويرجّع مسار نسخة PDF بالأحمر. الأصل ما بيتغيّرش."""
+    fitz = globals().get("fitz")      # نفس PyMuPDF اللي البرنامج شايله، من غير import تاني
+    if fitz is None:
+        import fitz
+    doc = fitz.open(src)
+    try:
+        out = fitz.open()
+        changed_pages = 0
+        for page in doc:
+            txt = (page.get_text() or "").strip()
+            if txt:
+                out.insert_pdf(doc, from_page=page.number, to_page=page.number)
+                newpage = out[-1]
+                for xref in newpage.get_contents():
+                    raw = out.xref_stream(xref)
+                    if not raw:
+                        continue
+                    fixed = _fix_stream(raw, rgb, pct)
+                    if fixed != raw:
+                        out.update_stream(xref, fixed)
+                changed_pages += 1
+            else:
+                dpi = 200
+                try:
+                    imgs = page.get_images(full=True)
+                    if imgs:
+                        best = 0
+                        for im in imgs:
+                            try:
+                                info = doc.extract_image(im[0])
+                            except Exception:
+                                continue
+                            best = max(best, max(int(info.get("width") or 0), int(info.get("height") or 0)))
+                        if best:
+                            dpi = max(150, min(300, int(best / max(1.0, page.rect.width / 72.0))))
+                except Exception:
+                    dpi = 200
+                pix = page.get_pixmap(dpi=dpi, alpha=False)
+                newpage = out.new_page(width=page.rect.width, height=page.rect.height)
+                newpage.insert_image(newpage.rect, stream=_tint_pixmap(pix, rgb, pct))
+                changed_pages += 1
+        out.save(dst, garbage=3, deflate=True)
+        out.close()
+        return dst
+    finally:
+        doc.close()
+
+
 def sheet_pages_label(sheet):
     """رقم (أو أرقام) الصفحات الأصلية اللي على الورقة دي."""
     pages = sorted({pl["page"] + 1 for pl in sheet}) if sheet else []
@@ -3926,7 +4046,7 @@ def short_text(text, n):
 # طرق الطباعة للتسعير: (الاسم، عدد الصفحات على الورقة الواحدة)
 PRICE_MODES = (("Single side", 1), ("Double sides", 2), ("2 slides", 4), ("4 slides", 8))
 DEFAULT_BOOKLET_PRICE = "5"      # سعر البوكلت الافتراضي (جنيه للكتيب كله، مش للورقة)
-TB_DEFAULT = ("number", "tray", "smart", "sizes", "crop", "merge", "price")   # ترتيب زراير شريط الملفات
+TB_DEFAULT = ("number", "tray", "smart", "sizes", "crop", "merge", "price", "red")   # ترتيب زراير شريط الملفات
 
 
 def _zip_name(info):
@@ -10833,6 +10953,7 @@ if tk is not None:
                 "crop": Chip(tbar, text="Crop", pal=self.pal, command=self.open_margins),
                 "merge": Chip(tbar, text="Merge", pal=self.pal, command=self.open_merge),
                 "price": Chip(tbar, text="Price", pal=self.pal, command=self.open_price),
+                "red": Chip(tbar, text="أحمر", pal=self.pal, command=self.red_convert),
                 "tray": Chip(tbar, text="أول ورقة من درج", variable=v["tray_split"], pal=self.pal),
             }
             self._tip(self._tb["number"], "Add page numbers (bottom center) to files that are not numbered yet")
@@ -10843,6 +10964,8 @@ if tk is not None:
             self._tip(self._tb["merge"], "Merge PDF / Word / Excel / PowerPoint / photos into ONE PDF, ordered by file number (1, 2, 3 ...)")
             self._tip(self._tb["price"], "Price calculator: sheet price x pages (single / double sides / 2 slides / 4 slides) "
                                           "/ booklet = flat price per booklet")
+            self._tip(self._tb["red"], "أحمر: يحوّل الأسود في الملفات المختارة (أو كل الملفات) لأحمر صريح، "
+                                       "ويحفظ نسخة <الاسم>_red.pdf جنب كل ملف ويضيفها للقايمة. الأصل ما بيتغيّرش")
             self._tip(self._tb["tray"], "أول ورقة من درج، وباقي الملف من درج تاني، على نفس المكنة. "
                                          "دوس بالزر اليمين عشان تختار الدرجات")
             try:
@@ -10854,8 +10977,24 @@ if tk is not None:
             except Exception:
                 pass
             _order = self.cfg.get("tb_order")
-            if not isinstance(_order, list) or sorted(_order) != sorted(self._tb):
+            if not isinstance(_order, list):
                 _order = list(TB_DEFAULT)
+            else:
+                # الترتيب اللي ظبطه بنفسه بيفضل زي ما هو، وأي زرار جديد (زي «أحمر»)
+                # يتحط في مكانه من ترتيب TB_DEFAULT من غير ما الترتيب المحفوظ يتلغي.
+                _order = [k for k in _order if k in self._tb]
+                _order = list(dict.fromkeys(_order))
+                for _i, _k in enumerate(TB_DEFAULT):
+                    if _k in _order:
+                        continue
+                    _pos = 0
+                    for _j in range(_i - 1, -1, -1):
+                        if TB_DEFAULT[_j] in _order:
+                            _pos = _order.index(TB_DEFAULT[_j]) + 1
+                            break
+                    _order.insert(_pos, _k)
+                if sorted(_order) != sorted(self._tb):
+                    _order = list(TB_DEFAULT)
             self._tb_order = _order
             self.chips = [w for w in self._tb.values()] + [self.btn_groups]
             self._tb_pack()
@@ -15911,6 +16050,248 @@ if tk is not None:
             win.after(200, poll)
 
         # ---------- Page sizes: تغيير مقاس الصفحات وحفظ ملف جديد
+        # ---------- زرار «أحمر»: نافذة «لون التحويل» (لون + نسبة)، وبعدها نفس التحويل
+        def red_convert(self):
+            """بيفتح نافذة «لون التحويل» الأول: تختار اللون والنسبة، وبعدها التحويل بيمشي
+            على الملفات المختارة (أو كل الملفات) بنفس سلوك الزرار الأول بالظبط."""
+            try:
+                if self._red_win is not None and self._red_win.winfo_exists():
+                    self._red_win.lift()
+                    return
+            except tk.TclError:
+                pass
+            except AttributeError:
+                pass
+            P = self.pal
+            win = self._red_win = tk.Toplevel(self)
+            win.title("لون التحويل")
+            win.configure(bg=P["BG"])
+            win.transient(self)
+            win.resizable(False, False)
+            self._bind_esc_close(win)
+            COLORS = (("أحمر", (255, 0, 0)), ("أزرق", (0, 90, 200)), ("أخضر", (0, 150, 0)),
+                      ("برتقالي", (255, 120, 0)), ("بنفسجي", (128, 0, 160)), ("بني", (120, 70, 30)))
+            cur = [0]                                  # اللون المختار (أول واحد = أحمر)
+            v_pct = tk.IntVar(win, value=100)
+
+            def mix(rgb, pct):
+                """نفس حساب المحرك: نسبة ١٠٠ = اللون الصريح، وأقل = أفتح (باتجاه الأبيض)."""
+                p = max(0.0, min(1.0, float(pct) / 100.0))
+                return tuple(int(round(255 - (255 - int(c)) * p)) for c in rgb)
+
+            body = tk.Frame(win, bg=P["BG"])
+            body.pack(fill="both", expand=True, padx=14, pady=12)
+            tk.Label(body, text="اختار اللون:", bg=P["BG"], fg=P["FG"],
+                     font=self.f_bold).pack(anchor="w")
+            grid = tk.Frame(body, bg=P["BG"])
+            grid.pack(anchor="w", pady=(6, 10))
+            sw = []
+            for i, (nm, rgb) in enumerate(COLORS):
+                cell = tk.Frame(grid, bg=P["BG"])
+                cell.grid(row=0, column=i, padx=(0, 8))
+                cv = tk.Canvas(cell, width=46, height=46, bg=P["BG"], highlightthickness=0,
+                               cursor="hand2")
+                cv.pack()
+                tk.Label(cell, text=nm, bg=P["BG"], fg=P["FG2"]).pack()
+                cv.bind("<Button-1>", lambda e, _i=i: pick(_i))
+                sw.append(cv)
+
+            tk.Label(body, text="النسبة:", bg=P["BG"], fg=P["FG"], font=self.f_bold).pack(anchor="w")
+            rowp = tk.Frame(body, bg=P["BG"])
+            rowp.pack(fill="x", pady=(2, 8))
+            lb_pct = tk.Label(rowp, text="100", bg=P["BG"], fg=P["FG"], width=4, anchor="e")
+            lb_pct.pack(side="right")
+            sc = tk.Scale(rowp, from_=0, to=100, orient="horizontal", variable=v_pct, showvalue=0,
+                          command=lambda _v: on_pct(), bg=P["BG"], fg=P["FG"],
+                          troughcolor=P["TROUGH"], highlightthickness=0, bd=0, length=250,
+                          sliderrelief="flat", activebackground=P["SEL"])
+            sc.pack(side="left")
+
+            rowv = tk.Frame(body, bg=P["BG"])
+            rowv.pack(fill="x", pady=(0, 10))
+            tk.Label(rowv, text="المعاينة:", bg=P["BG"], fg=P["FG"]).pack(side="left")
+            pv = tk.Canvas(rowv, width=130, height=34, bg=P["BG"], highlightthickness=0)
+            pv.pack(side="left", padx=(8, 0))
+
+            def draw_sw():
+                for i, cv in enumerate(sw):
+                    cv.delete("all")
+                    on = (i == cur[0])
+                    cv.create_rectangle(4, 4, 42, 42, fill="#%02x%02x%02x" % COLORS[i][1],
+                                        outline=(P["FG"] if on else P["BORDER"]),
+                                        width=(3 if on else 1))
+                    if on:
+                        cv.create_rectangle(1, 1, 45, 45, outline=P["FG"], width=2)
+
+            def pct_now():
+                try:
+                    return max(0, min(100, int(round(float(v_pct.get())))))
+                except Exception:
+                    return 100
+
+            def draw_pv():
+                pv.delete("all")
+                c = "#%02x%02x%02x" % mix(COLORS[cur[0]][1], pct_now())
+                pv.create_rectangle(1, 1, 129, 33, fill=c, outline=P["BORDER"])
+
+            def on_pct():
+                lb_pct.config(text=str(pct_now()))
+                draw_pv()
+
+            def pick(i):
+                cur[0] = i
+                draw_sw()
+                draw_pv()
+
+            def cancel():
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+
+            def go():
+                rgb = COLORS[cur[0]][1]
+                pct = pct_now()
+                cancel()
+                self._red_start(rgb, pct)
+
+            bar = tk.Frame(body, bg=P["BG"])
+            bar.pack(fill="x", pady=(4, 0))
+            ttk.Button(bar, text="إلغاء", width=10, command=cancel).pack(side="left")
+            ttk.Button(bar, text="تحويل", width=12, style="Go.TButton", command=go).pack(side="right")
+
+            draw_sw()
+            on_pct()
+            try:
+                win.update_idletasks()
+                w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+                x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2)
+                y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 3)
+                win.geometry("+%d+%d" % (x, y))
+                win.lift()
+                win.focus_force()
+            except Exception:
+                pass
+
+        def _red_start(self, rgb=(255, 0, 0), pct=100):
+            """الملفات المختارة (أو كل الملفات لو مفيش تحديد): كل PDF يتعمل له نسخة
+            <الاسم>_red.pdf جنب الأصل، والنسخة الجديدة تدخل القايمة. الأصل ما بيتغيّرش."""
+            if getattr(self, "_red_busy", False):
+                messagebox.showinfo("أحمر", "التحويل شغال دلوقتي.\nاستنى لما يخلص الأول.", parent=self)
+                return
+            if fitz is None:
+                messagebox.showerror("أحمر", "التحويل محتاج PyMuPDF (pymupdf).", parent=self)
+                return
+            sel = [self.files[i] for i in self.lb_files.curselection() if 0 <= i < len(self.files)]
+            targets = sel or list(self.files)
+            if not targets:
+                messagebox.showinfo("أحمر", "مفيش ملفات في القايمة.", parent=self)
+                return
+            self._red_busy = True
+            mq = queue.Queue()
+
+            def work():
+                done, skipped, failed, used = [], [], [], set()
+                for f in targets:
+                    name = os.path.basename(f)
+                    dst = ""
+                    try:
+                        if os.path.splitext(f)[1].lower() != ".pdf":
+                            skipped.append((name, "مش PDF"))
+                            continue
+                        if not os.path.isfile(f):
+                            skipped.append((name, "الملف مش موجود"))
+                            continue
+                        mq.put(("prog", name))
+                        folder = os.path.dirname(f)
+                        base = os.path.splitext(os.path.basename(f))[0]
+                        dst = os.path.join(folder, base + "_red.pdf")
+                        k = 2
+                        while dst in used or os.path.exists(dst):
+                            dst = os.path.join(folder, "%s_red%d.pdf" % (base, k))
+                            k += 1
+                        used.add(dst)
+                        make_red(f, dst, rgb, pct)
+                        done.append((name, dst))
+                    except Exception as e:
+                        if dst:
+                            try:                      # ملف ناقص من محاولة فاشلة: نشيله
+                                if os.path.exists(dst):
+                                    os.remove(dst)
+                            except Exception:
+                                pass
+                        failed.append((name, "%s: %s" % (type(e).__name__, e)))
+                mq.put(("done", done, skipped, failed))
+
+            def poll():
+                try:
+                    while True:
+                        m = mq.get_nowait()
+                        if m[0] == "prog":
+                            try:
+                                self.log.insert("end", "أحمر: بحوّل %s\n" % m[1])
+                                self.log.yview_moveto(1)
+                            except Exception:
+                                pass
+                        elif m[0] == "done":
+                            self._red_busy = False
+                            try:
+                                self._red_done(m[1], m[2], m[3])
+                            except Exception:
+                                self._err_log("red", traceback.format_exc())
+                            return
+                except queue.Empty:
+                    pass
+                except Exception:
+                    self._red_busy = False
+                    self._err_log("red", traceback.format_exc())
+                    return
+                try:
+                    self.after(120, poll)
+                except Exception:
+                    pass
+
+            try:
+                threading.Thread(target=work, daemon=True, name="red-pdf").start()
+            except Exception:
+                self._red_busy = False
+                raise
+            self.after(120, poll)
+
+        def _red_done(self, done, skipped, failed):
+            """التحويل خلص: النسخ الجديدة تدخل القايمة، ورسالة واحدة بالنتيجة."""
+            paths = [d for _n, d in done]
+            if paths:
+                self.add_paths(paths)          # نفس دالة الإضافة بتاعة Add Files
+            def _few(items):
+                shown = ["  - %s  (%s)" % (n, why) for n, why in items[:25]]
+                if len(items) > 25:
+                    shown.append("  ... وكمان %d" % (len(items) - 25))
+                return shown
+            lines = ["اتحوّل %d ملف أحمر." % len(done) if done else "مفيش ملفات اتحوّلت."]
+            for name, dst in done[:25]:
+                lines.append("  - %s  ->  %s" % (name, os.path.basename(dst)))
+            if len(done) > 25:
+                lines.append("  ... وكمان %d" % (len(done) - 25))
+            if skipped:
+                lines.append("")
+                lines.append("اتخطى %d ملف:" % len(skipped))
+                lines.extend(_few(skipped))
+            if failed:
+                lines.append("")
+                lines.append("فشل %d ملف:" % len(failed))
+                lines.extend(_few(failed))
+            txt = "\n".join(lines)
+            try:
+                self.log.insert("end", txt + "\n")
+                self.log.yview_moveto(1)
+            except Exception:
+                pass
+            if failed:
+                messagebox.showwarning("أحمر", txt, parent=self)
+            else:
+                messagebox.showinfo("أحمر", txt, parent=self)
+
         def open_sizes(self):
             P = self.pal
             win = tk.Toplevel(self)
