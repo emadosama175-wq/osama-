@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "245"
+VERSION = "248"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -10981,8 +10981,9 @@ if tk is not None:
             except Exception:
                 pass
             self.rb_split_all.pack(side="left", padx=4)
-            self._tip(self.rb_split_all, "كل مكنة تطبع نسخة كاملة من كل ملف. الخيار ده بيتقفل لما يبقى فيه ملف عايز نسختين أو أكتر، "
-                                         "عشان ميتطبعش نفس العدد على كل مكنة.")
+            self._tip(self.rb_split_all, "كل مكنة تطبع نسخة كاملة من كل ملف. الخيار ده بيتقفل بس لما أعداد النسخ تختلف بين الملفات "
+                                         "(واحد عايز ٢ وواحد ٣…)، عشان ميتطبعش عدد غلط على كل مكنة. لو كل الملفات نفس العدد — ١ أو ٢ أو ٣ — "
+                                         "أو فيه ملف واحد بس، الخيار بيشتغل عادي.")
             ttk.Button(h2, text="Show distribution plan", command=self.show_plan).pack(side="right", padx=2)
             self.tile_area = tk.Frame(pr, bg=self.pal["BG"], height=30)
             self.tile_area.grid(row=2, column=0, sticky="ew", padx=2, pady=(1, 2))
@@ -11888,10 +11889,13 @@ if tk is not None:
             rowvars, cells, sig, dmode = {}, {}, [None], [1]
             v_pack = tk.StringVar(value="0")          # سعر التغليف: للعرض بس، مش بيتحفظ
             _style = ttk.Style(win)
+            # صفوف الجدول خلفيتها بيضا في كل الثيمات، فلون الكتابة والدايرة فيها ثابت غامق
+            _row_ink = "#26241f"
             for _sn, _sc in (("R0", "#ffffff"), ("R1", "#eef2f6")):
                 try:
-                    _style.configure(_sn + ".TLabel", background=_sc)
-                    _style.configure(_sn + ".TRadiobutton", background=_sc)
+                    _style.configure(_sn + ".TLabel", background=_sc, foreground=_row_ink)
+                    _style.configure(_sn + ".TRadiobutton", background=_sc, foreground=_row_ink,
+                                     indicatorcolor="#ffffff", indicatorbackground="#ffffff")
                 except Exception:
                     pass
             kinds_map = {}
@@ -13554,6 +13558,7 @@ if tk is not None:
             self.files = []
             self._sort_pending = False
             self.done_files.clear()
+            self.file_copies.clear()
             self._booklet_job_lang = None
             self._batch_cfg = None             # Clear بينهي اختيار ٢/٤ للدفعة
             self._batch_asked = False
@@ -13938,13 +13943,20 @@ if tk is not None:
 
         def _sync_copy_rule(self):
             """قواعد خيارات Split by:
-            - Full copy on every printer: يتقفل لو أي ملف نسخه ٢ أو أكتر.
+            - Full copy on every printer: يتقفل بس لما أعداد النسخ تختلف بين الملفات (واحد ٢ وواحد ٣…).
+              لو كلهم نفس العدد — ١ أو ٢ أو ٣ — أو فيه ملف واحد، يفضل شغال عادي.
             - Pages: يتقفل لو القايمة فيها أكتر من ملف.
             ولو الخيار المقفول كان هو المختار، نرجّع Files (أول اختيار من الشمال)."""
             try:
-                many = any(int(self.file_copies.get(f, 1) or 1) > 1 for f in self.files)
+                nums = set()
+                for f in self.files:
+                    try:
+                        nums.add(max(1, int(self.file_copies.get(f, 1) or 1)))
+                    except Exception:
+                        nums.add(1)
+                mixed = len(nums) > 1
             except Exception:
-                many = False
+                mixed = False
             try:
                 multi = len(self.files) > 1
             except Exception:
@@ -13954,13 +13966,13 @@ if tk is not None:
             if rb_all is None and rb_pages is None:
                 return
             one = bool(getattr(self, "split_one", None))
-            self._set_radio_enabled(rb_all, not many)
+            self._set_radio_enabled(rb_all, not mixed)
             self._set_radio_enabled(rb_pages, (not multi) or one)
             try:
                 cur = self.v["split"].get()
             except Exception:
                 cur = ""
-            if (many and cur == "all") or (multi and cur == "pages" and not one):
+            if (mixed and cur == "all") or (multi and cur == "pages" and not one):
                 try:
                     self._set_auto("split", "files")     # وضع مش ينفع في الحالة دي: يتصحّح
                 except Exception:
