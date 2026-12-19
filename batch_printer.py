@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "250"
+VERSION = "253"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -3522,7 +3522,11 @@ def smart_settings(S, doc, path=""):
     """الطباعة الذكية: كل ملف بيتطبع بإعداداته بالظبط، والترتيب العربي/الإنجليزي بيتحدد من الملف نفسه.
     اللي هو ظابطه بإيده (S["manual"]) ما بيتلمسش هنا خالص — ده اختياره وهو اللي يمشي.
     السمارت بيكمّل بس الحاجات اللي هو مسابهاش على الافتراضي."""
-    if not S.get("smart"):
+    # البوكلت اللي بيتكتب لوحده من البادج B مش إعداد للطباعة كلها: كل ملف بيتقرر لوحده
+    # حسب نوعه، حتى لو Smart مقفول. أما البوكلت اللي هو اختاره بإيده في اللوحة فيمشي على الدفعة كلها.
+    _auto_booklet = (str(S.get("handling") or "") == "booklet"
+                     and "handling" not in set(S.get("manual") or ()))
+    if not S.get("smart") and not _auto_booklet:
         return S
     out = dict(S)
     man = set(S.get("manual") or ())
@@ -3890,15 +3894,29 @@ def convert_office(path, outdir):
     return out
 
 
-# ================== محرك «أحمر»: الأسود في الـ PDF يتحوّل للون مختار بنسبة (pdf_red_v2)
-# النص والفيكتور بيتغيّر لونه من جوه، وصفحة السكان بتتصبغ بنفس اللون. نسبة ١٠٠ = اللون
-# الصريح، وأقل = أفتح (باتجاه الأبيض). والأبيض يفضل أبيض في الحالتين.
+# ================== محرك «أحمر»: أي لون غامق في الـ PDF يتحوّل للون مختار بنسبة (pdf_red_v3)
+# «غامق» = max(r,g,b) <= _DARK (تحت). النص والفيكتور بيتغيّر لونه من جوه، وصفحة السكان
+# بتتصبغ بنفس اللون. نسبة ١٠٠ = اللون الصريح، وأقل = أفتح (باتجاه الأبيض)، والأبيض يفضل أبيض.
 _NUM = r"[-+]?(?:\d*\.\d+|\d+)"
 _EPS = 0.02
+_DARK = 0.40      # أي لون إضاءته أقل من كده بيتحول (مش الأسود الصريح بس)
 
 _RE_RGB = re.compile(r"(?<![\w.])(" + _NUM + r")\s+(" + _NUM + r")\s+(" + _NUM + r")\s+(rg|RG)(?![\w])")
 _RE_CMYK = re.compile(r"(?<![\w.])(" + _NUM + r")\s+(" + _NUM + r")\s+(" + _NUM + r")\s+(" + _NUM + r")\s+(k|K)(?![\w])")
 _RE_GRAY = re.compile(r"(?<![\w.])(" + _NUM + r")\s+(g|G)(?![\w])")
+
+
+def _lum_rgb(r, g, b):
+    """غامق = أغمق قناة فيه أقل من الحد. بيمسك الأسود والرمادي الغامق والأزرق الغامق،
+    وبيسيب الألوان المتوسطة والفاتحة (أخضر، أحمر، رمادي فاتح) زي ما هي."""
+    return max(r, g, b)
+
+
+def _lum_cmyk(c, m, y, k):
+    r = (1.0 - c) * (1.0 - k)
+    g = (1.0 - m) * (1.0 - k)
+    b = (1.0 - y) * (1.0 - k)
+    return _lum_rgb(r, g, b)
 
 
 def _f(txt):
@@ -3926,18 +3944,18 @@ def _fix_stream(data, rgb=(255, 0, 0), pct=100):
     s = data.decode("latin-1")
 
     def rgb_(m):
-        if abs(_f(m.group(1))) <= _EPS and abs(_f(m.group(2))) <= _EPS and abs(_f(m.group(3))) <= _EPS:
+        if _lum_rgb(_f(m.group(1)), _f(m.group(2)), _f(m.group(3))) <= _DARK:
             return fill if m.group(4) == "rg" else stroke
         return m.group(0)
 
     def cmyk(m):
         c, mm, y, k = _f(m.group(1)), _f(m.group(2)), _f(m.group(3)), _f(m.group(4))
-        if abs(c) <= _EPS and abs(mm) <= _EPS and abs(y) <= _EPS and abs(k - 1.0) <= _EPS:
+        if _lum_cmyk(c, mm, y, k) <= _DARK:
             return fill if m.group(5) == "k" else stroke
         return m.group(0)
 
     def gray(m):
-        if abs(_f(m.group(1))) <= _EPS:
+        if _f(m.group(1)) <= _DARK:
             return fill if m.group(2) == "g" else stroke
         return m.group(0)
 
@@ -15703,7 +15721,6 @@ if tk is not None:
                 for n in list(self.tiles):
                     self.set_tile_status(n, "")
                 self.report.reset(printers)
-                self.after(1200, lambda ps=list(printers): self._ask_missing_ips(ps))
                 self._stops = []
             self.nb.select(self.report)
             stop = threading.Event()
@@ -16562,101 +16579,6 @@ if tk is not None:
                 ent.select_range(0, "end")
             except Exception:
                 pass
-
-        def _ask_missing_ips(self, printers):
-            """لو البرنامج مش عارف يوصل لعدّاد ماكينة، يسأل عن الـ IP مرة واحدة ويحفظه."""
-            holder = {}
-
-            def work():
-                out = []
-                for p in printers:
-                    try:
-                        if (PRINTER_IP.get(p) or "").strip():
-                            continue            # هو كتبه بنفسه قبل كده
-                        h = printer_host(p)
-                        if h and snmp_pages_any(h) is not None:
-                            continue            # العدّاد شغال، مش محتاجين نسأل
-                        out.append(p)
-                    except Exception:
-                        pass
-                holder["out"] = out
-
-            threading.Thread(target=work, daemon=True).start()
-
-            def poll():                     # نسأل من الترابط الرئيسي بس
-                if "out" not in holder:
-                    self.after(250, poll)
-                    return
-                if holder["out"]:
-                    self._ip_dialog(holder["out"])
-
-            self.after(250, poll)
-
-        def _ip_dialog(self, printers):
-            w = tk.Toplevel(self)
-            w.title("Printer IP")
-            w.transient(self)
-            self._bind_esc_close(w)
-            w.resizable(False, False)
-            ttk.Label(w, text="البرنامج مش قادر يقرا عدّاد الورق من المكنة دي.\n"
-                              "اكتب IP المكنة (زي 192.168.1.50) مرة واحدة وهيفضل محفوظ.",
-                      justify="right").grid(row=0, column=0, columnspan=3, sticky="e", padx=10, pady=(10, 6))
-            vars_, res = {}, {}
-            for i, p in enumerate(printers, start=1):
-                ttk.Label(w, text=short_text(self.aliases.get(p) or p, 26)).grid(
-                    row=i, column=0, sticky="w", padx=(10, 8), pady=2)
-                try:
-                    _cur = (PRINTER_IP.get(p) or printer_host(p) or "")
-                except Exception:
-                    _cur = ""
-                var = tk.StringVar(value=_cur)
-                ttk.Entry(w, textvariable=var, width=16).grid(row=i, column=1, sticky="w", padx=(0, 8), pady=2)
-                lb = ttk.Label(w, text="", width=16)
-                lb.grid(row=i, column=2, sticky="w", padx=(0, 10), pady=2)
-                vars_[p], res[p] = var, lb
-            bar = ttk.Frame(w)
-            bar.grid(row=len(printers) + 1, column=0, columnspan=3, sticky="e", padx=10, pady=(8, 10))
-
-            def test():
-                vals = {p: (v.get() or "").strip() for p, v in vars_.items()}
-                got = {}
-
-                def work():
-                    for p, ip in vals.items():
-                        if not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", ip):
-                            got[p] = "IP غلط"
-                            continue
-                        v = snmp_pages_any(ip, timeout=0.6, force=True)
-                        got[p] = ("العدّاد: %d" % v) if v is not None else "مفيش رد"
-                    got["_done"] = True
-
-                threading.Thread(target=work, daemon=True).start()
-
-                def poll():
-                    if not got.get("_done"):
-                        w.after(250, poll)
-                        return
-                    for p in vars_:
-                        res[p].config(text=got.get(p, ""))
-
-                w.after(250, poll)
-
-            def save():
-                for p, var in vars_.items():
-                    val = (var.get() or "").strip()
-                    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", val):
-                        PRINTER_IP[p] = val
-                        _SNMP_BAD.pop(val, None)
-                try:
-                    self.save_now()
-                except Exception:
-                    pass
-                w.destroy()
-
-            ttk.Button(bar, text="جرّب", command=test).pack(side="left", padx=(0, 6))
-            ttk.Button(bar, text="Save", command=save).pack(side="left", padx=(0, 6))
-            ttk.Button(bar, text="Later", command=w.destroy).pack(side="left")
-            w.grab_set()
 
         def _run(self, S, files, printers, cur, stop):
             com = False
