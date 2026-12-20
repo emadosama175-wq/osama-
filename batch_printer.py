@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "253"
+VERSION = "257"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -722,39 +722,49 @@ _GAIN = [min(255, int(21675 / max(i, 85))) for i in range(256)]   # 85*255 / ل�
 _X3 = [min(255, i * 3) for i in range(256)]
 
 
+# إعدادات التحسين الافتراضية: صفحة سكان عادية تطلع منها ورقة بيضا والكلام غامق وواضح.
+# كل قيمة ليها شريط في نافذة التحسين، فتقدر ترجّع أي واحدة للشكل القديم بإيدك.
+ENH_DEFAULT = dict(sharp=85, paper=246, gamma=135, despeckle=50, ink=30, crop=100, mode="color")
+
+
 def _enh_p(p):
-    """إعدادات التحسين: حدة، وأقصى بياض للورقة، وقوة التباين، وإزالة النقط، والنمط."""
+    """إعدادات التحسين: حدة، وأقصى بياض للورقة، وقوة التباين، وإزالة النقط، والحبر، والنمط."""
     p = p or {}
     try:
-        sharp = max(0.0, min(2.0, float(p.get("sharp", 70)) / 100.0 * 1.2))
+        sharp = max(0.0, min(2.0, float(p.get("sharp", ENH_DEFAULT["sharp"])) / 100.0 * 1.2))
     except Exception:
-        sharp = 0.84
+        sharp = ENH_DEFAULT["sharp"] / 100.0 * 1.2
     try:
-        paper = max(180.0, min(255.0, float(p.get("paper", 236))))
+        paper = max(180.0, min(255.0, float(p.get("paper", ENH_DEFAULT["paper"]))))
     except Exception:
-        paper = 236.0
+        paper = float(ENH_DEFAULT["paper"])
     try:
-        gamma = max(0.6, min(2.6, float(p.get("gamma", 1.35))))
+        gamma = max(0.6, min(2.6, float(p.get("gamma", ENH_DEFAULT["gamma"] / 100.0))))
     except Exception:
-        gamma = 1.35
-    dv = p.get("despeckle", 100)
+        gamma = ENH_DEFAULT["gamma"] / 100.0
+    dv = p.get("despeckle", ENH_DEFAULT["despeckle"])
     if isinstance(dv, bool):
         dv = 100.0 if dv else 0.0
     try:
         spec = float(dv)
     except Exception:
-        spec = 100.0
+        spec = float(ENH_DEFAULT["despeckle"])
     spec = max(0.0, min(100.0, spec))
+    try:
+        ink = max(0.0, min(100.0, float(p.get("ink", ENH_DEFAULT["ink"]))))
+    except Exception:
+        ink = float(ENH_DEFAULT["ink"])
+    ink /= 100.0
     mode = str(p.get("mode") or "color").strip().lower()
     if mode not in ("color", "gray"):      # الأبيض والأسود اتشال: أي إعداد محفوظ قديم يبقى رمادي
         mode = ("gray" if mode in ("bw", "b&w", "b/w", "black", "black & white", "black&white", "mono")
                 else "color")
-    return sharp, paper, gamma, spec, mode
+    return sharp, paper, gamma, spec, ink, mode
 
 
 def _enhance_pil(img, p=None):
     """النسخة الاحتياطية (من غير OpenCV): خلفية بيضاء + إزالة الظلال واللون الأصفر."""
-    sharp, paper, gamma, despeckle, mode = _enh_p(p)
+    sharp, paper, gamma, despeckle, ink, mode = _enh_p(p)
     img = img.convert("RGB")
     w, h = img.size
     sw, sh = max(8, w // 8), max(8, h // 8)
@@ -788,8 +798,15 @@ def _enhance_pil(img, p=None):
     if despeckle > 0:
         out = out.filter(ImageFilter.MedianFilter(5 if despeckle > 55 else 3))
         cpu_yield()                  # إزالة النقط أبطأ خطوة
+    if ink > 0.02:                   # حبر أكتر: الحروف تتخن شوية (أغمق حوالين الحرف)
+        thick = out.filter(ImageFilter.MinFilter(3))
+        out = Image.blend(out, thick, min(0.55, ink * 0.55))
+        cpu_yield()
     if sharp > 0.02:
         out = out.filter(ImageFilter.UnsharpMask(radius=1.5, percent=int(60 + sharp * 55), threshold=2))
+    # الورقة بيضا صريحة: أي درجة قريبة من بياض الورقة تبقى أبيض (الأرضية الرمادي/المصفر تختفي)
+    hi = int(max(200, min(253, round(paper * 0.985))))
+    out = out.point([255 if i >= hi else i for i in range(256)] * 3)
     return out
 
 
@@ -798,7 +815,7 @@ def _enhance_cv(img, dpi=None, p=None):
     1) نقدّر إضاءة الورقة في كل نقطة (من نسخة مصغرة) ونشيل الظلال والإضاءة المش متساوية،
     2) نوازن لون الورقة (المصفر) مرة واحدة على الصفحة كلها من غير ما نبوّظ ألوان الصور والمربعات الغامقة،
     3) نضبط المستويات: الورقة أبيض صريح والحبر أغمق، 4) نوضّح حواف الحروف حسب دقة الصورة."""
-    sharp, paper_w, gamma, despeckle, mode = _enh_p(p)
+    sharp, paper_w, gamma, despeckle, ink, mode = _enh_p(p)
     rgb = np.array(img.convert("RGB"))
     h, w = rgb.shape[:2]
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -824,18 +841,30 @@ def _enhance_cv(img, dpi=None, p=None):
     for i in range(1, cnt):
         if stats[i, cv2.CC_STAT_AREA] >= tiny:
             keep[lab == i] = 1
+    hole = None
     if keep.any():       # الإضاءة جوه المربع الغامق نقدّرها من الورق حواليه، فيطلع بلونه الحقيقي والكلام فيه أبيض
         hole = cv2.dilate(keep, se) * 255
         if int(np.count_nonzero(hole)) < hole.size * 0.9:
             bgl = cv2.GaussianBlur(cv2.inpaint(bgl, hole, 5, cv2.INPAINT_TELEA), (0, 0), ks / 2.5)
         else:
             bgl[:] = int(paper)
+            hole = None
     bgl = np.maximum(bgl, int(paper * 0.42))        # حد أدنى للمناطق الغامقة الباقية
     bgl = cv2.resize(bgl, (w, h), interpolation=cv2.INTER_CUBIC)
-    # ---- 2) توازن لون الورقة (مرة واحدة للصفحة كلها)
-    pc = [max(40.0, float(np.percentile(c, 92))) for c in cv2.split(cv2.GaussianBlur(small, (0, 0), 3))]
-    chans = [cv2.divide(c, bgl, scale=min(400.0, 255.0 * paper / pcv)) for c, pcv in zip(cv2.split(bgr), pc)]
-    del bgr, bgl
+    # ---- 2) خريطة إضاءة الورقة لكل قناة على حدة (RGB)، بنفس خطوات الرمادي بالظبط.
+    # الإضاءة والميل والصفرة كلهم جوه الخريطة دي، فالقسمة عليها بترجّع كل قناة لبياضها
+    # في كل نقطة: الأرضية تطلع مستوية بيضا صريحة، ومفيش كريمي ولا رمادي فاضل، والحبر يفضل غامق.
+    ch_maps = []
+    for _ch in cv2.split(small):
+        _cm = cv2.medianBlur(cv2.morphologyEx(_ch, cv2.MORPH_CLOSE, se), ks | 1)
+        _cg = cv2.GaussianBlur(_cm, (0, 0), ks / 2.5)
+        if hole is not None:
+            _cg = cv2.GaussianBlur(cv2.inpaint(_cg, hole, 5, cv2.INPAINT_TELEA), (0, 0), ks / 2.5)
+        _cg = np.maximum(_cg, float(np.percentile(_cg, 92)) * 0.42)
+        ch_maps.append(cv2.resize(_cg, (w, h), interpolation=cv2.INTER_CUBIC))
+    chans = [cv2.divide(c, cm, scale=float(paper_w), dtype=cv2.CV_8U)
+             for c, cm in zip(cv2.split(bgr), ch_maps)]
+    del bgr, bgl, ch_maps
     out = cv2.merge(chans)
     del chans
     # ---- 3) مستويات: الورقة أبيض والحبر أغمق (gamma خفيف يغمّق أنصاف الدرجات فيبان الكلام)
@@ -848,15 +877,41 @@ def _enhance_cv(img, dpi=None, p=None):
     x = np.arange(256, dtype=np.float32)
     lut = (255.0 * np.clip((x - black) / (white - black), 0, 1) ** gamma).astype(np.uint8)
     cv2.LUT(out, lut, dst=out)
+    # ---- 3b) الورقة بيضا صريحة: بعد القسمة الأرضية بقت مستوية على بياض الورقة،
+    #      فأي درجة قريبة من البياض ده بتبقى أبيض صريح (مفيش رمادي فاتح ولا كريمي فاضل).
+    #      الحبر ما بيتأثرش: الأسود × أي حاجة = أسود، والحروف الغامقة تحت الحد بكتير.
+    try:
+        _hi = int(min(252, max(200, round(white * 0.96))))
+        out[out >= _hi] = 255
+    except Exception:
+        pass
     if despeckle > 0:
         out = cv2.medianBlur(out, 5 if despeckle > 55 else 3)
-    # ---- 4) توضيح الحواف بقوة تناسب دقة الصورة
+    # ---- 4) الحبر: الحروف تتخن شوية (المناطق الغامقة تكبر) وتغمق أنصاف درجاتها.
+    #      الورق الأبيض ما بيتأثرش، فالأرضية تفضل بيضا والحبر يبان أتقل.
+    if ink > 0.02:
+        try:
+            _k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+            thick = cv2.erode(out, _k3, iterations=1)
+            cv2.addWeighted(out, 1.0 - min(0.55, ink * 0.55), thick, min(0.55, ink * 0.55), 0, dst=out)
+            del thick
+            if ink > 0.5:      # حبر عالي: غمقة زيادة في أنصاف الدرجات، والأبيض يفضل أبيض
+                xd = np.arange(256, dtype=np.float32)
+                lut2 = np.clip(xd * (1.0 - (ink - 0.5) * 0.5 * (1.0 - xd / 255.0)), 0, 255).astype(np.uint8)
+                cv2.LUT(out, lut2, dst=out)
+        except Exception:
+            pass
+    # ---- 5) توضيح الحواف بقوة تناسب دقة الصورة
     est = float(dpi) if dpi else max(h, w) / 11.7
     sigma = float(np.clip(est / 200.0, 0.8, 3.0))
     if sharp > 0.02:
         soft = cv2.GaussianBlur(out, (0, 0), sigma)
         cv2.addWeighted(out, 1.0 + sharp, soft, -sharp, 0, dst=out)
         del soft
+        if sharp > 0.5:    # حدة زيادة بنصف قطر صغير على الحروف نفسها بعد الحبر
+            soft = cv2.GaussianBlur(out, (0, 0), 0.8)
+            cv2.addWeighted(out, 1.0 + sharp * 0.45, soft, -sharp * 0.45, 0, dst=out)
+            del soft
     if mode == "gray":
         out = cv2.cvtColor(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
     elif mode == "bw":
@@ -1259,6 +1314,48 @@ def _straighten_page(img, max_deg=6.0):
         return img.rotate(best_ang, resample=Image.BICUBIC, expand=False, fillcolor="white")
     except Exception:
         return img
+
+
+def enhanced_page_image(doc, index, sc, crop=100, rect=None, prm=None, after=True):
+    """صفحة واحدة بعد التحسين، بنفس ترتيب مسار الطباعة بالظبط:
+    قص الورقة (warp)، شيل الحواف الغامقة، تعديل الميل، «قص أكتر»، التحديد اليدوي، وبعدين التحسين.
+    نافذة التحسين و«حفظ نسخة» بيستعملوا الدالة دي، فاللي بيتحفظ زي اللي بيتطبع بالظبط."""
+    img = render_page(doc[index], sc, None, False)
+    if crop > 0:
+        try:
+            fx = scan_fix(doc, index)
+            if fx:
+                img = warp_page(img, fx, sc)
+                img = _trim_paper(img)
+                img = _straighten_page(img)
+                if crop > 1:                     # «قص أكتر»: شريط زيادة بسيط
+                    m = min(0.008, 0.00008 * crop)
+                    iw, ih = img.size
+                    dx, dy = int(iw * m), int(ih * m)
+                    if dx or dy:
+                        img = img.crop((dx, dy, iw - dx, ih - dy))
+            elif page_is_scan(doc[index]):
+                img = _trim_paper(img)           # الحواف الغامقة حتى لو القص التلقائي مش لاقي حدود
+        except Exception:
+            pass
+    if rect:
+        img = crop_norm(img, rect)               # التحديد اليدوي للصفحة دي
+    if after:
+        img = enhance_image(img, dpi=sc * 72.0, p=prm)
+    return img
+
+
+def enhanced_target_path(path):
+    """اسم ملف النسخة المحسّنة جنب الأصل: name_enh.pdf، ولو موجود name_enh2.pdf وهكذا.
+    الأصل ما بيتكتبش عليه أبدًا."""
+    folder = os.path.dirname(os.path.abspath(path))
+    stem = os.path.splitext(os.path.basename(path))[0]
+    cand = os.path.join(folder, stem + "_enh.pdf")
+    k = 2
+    while os.path.exists(cand) and k < 1000:
+        cand = os.path.join(folder, "%s_enh%d.pdf" % (stem, k))
+        k += 1
+    return cand
 
 
 def bw_page(img):
@@ -3894,12 +3991,14 @@ def convert_office(path, outdir):
     return out
 
 
-# ================== محرك «أحمر»: أي لون غامق في الـ PDF يتحوّل للون مختار بنسبة (pdf_red_v3)
+# ================== محرك «أحمر»: أي لون غامق في الـ PDF يتحوّل لماجنتا صريح (pdf_red_v4)
 # «غامق» = max(r,g,b) <= _DARK (تحت). النص والفيكتور بيتغيّر لونه من جوه، وصفحة السكان
-# بتتصبغ بنفس اللون. نسبة ١٠٠ = اللون الصريح، وأقل = أفتح (باتجاه الأبيض)، والأبيض يفضل أبيض.
+# بتتصبغ بنفس اللون. اللون ماجنتا صريح، والأبيض يفضل أبيض.
+MAGENTA_RGB = (255, 0, 255)      # ماجنتا صريح ١٠٠٪: R=255 G=0 B=255 (= CMYK 0 100 0 0)
 _NUM = r"[-+]?(?:\d*\.\d+|\d+)"
 _EPS = 0.02
 _DARK = 0.40      # أي لون إضاءته أقل من كده بيتحول (مش الأسود الصريح بس)
+_K_EPS = 0.001    # أي K أكبر من كده = اللون فيه أسود (بنتجنب ضوضاء الأرقام الصغيرة)
 
 _RE_RGB = re.compile(r"(?<![\w.])(" + _NUM + r")\s+(" + _NUM + r")\s+(" + _NUM + r")\s+(rg|RG)(?![\w])")
 _RE_CMYK = re.compile(r"(?<![\w.])(" + _NUM + r")\s+(" + _NUM + r")\s+(" + _NUM + r")\s+(" + _NUM + r")\s+(k|K)(?![\w])")
@@ -3912,13 +4011,6 @@ def _lum_rgb(r, g, b):
     return max(r, g, b)
 
 
-def _lum_cmyk(c, m, y, k):
-    r = (1.0 - c) * (1.0 - k)
-    g = (1.0 - m) * (1.0 - k)
-    b = (1.0 - y) * (1.0 - k)
-    return _lum_rgb(r, g, b)
-
-
 def _f(txt):
     try:
         return float(txt)
@@ -3926,21 +4018,13 @@ def _f(txt):
         return 999.0
 
 
-def _ink(rgb, pct):
-    """اللون النهائي: نسبة ١٠٠ = اللون الصريح، وأقل = أفتح (باتجاه الأبيض)."""
-    p = max(0.0, min(1.0, float(pct) / 100.0))
-    out = []
-    for c in rgb:
-        c = max(0, min(255, int(c)))
-        out.append(round(255 - (255 - c) * p, 4))
-    return out
-
-
-def _fix_stream(data, rgb=(255, 0, 0), pct=100):
-    """يبدّل الأسود بلون مختار جوه محتوى الصفحة (ألوان التعبئة والخط)."""
-    r, g, b = _ink(rgb, pct)
-    fill = "%g %g %g rg" % (r / 255.0, g / 255.0, b / 255.0)
-    stroke = "%g %g %g RG" % (r / 255.0, g / 255.0, b / 255.0)
+def _fix_stream(data):
+    """يبدّل الأسود بماجنتا جوه محتوى الصفحة (ألوان التعبئة والخط).
+    بنكتب اللون RGB دايمًا: البرنامج بيرسم الصفحة بنفسه قبل الطباعة، فاللي بيطلع على
+    الورق هو 255 0 255 بالظبط. (لو كتبنا 0 1 0 0 k جوه ستريم CMYK البرنامج بيرسمها
+    236 0 139 لأن بيتحوّل بـ ICC profile.)"""
+    fill = "%g %g %g rg" % tuple(c / 255.0 for c in MAGENTA_RGB)
+    stroke = "%g %g %g RG" % tuple(c / 255.0 for c in MAGENTA_RGB)
     s = data.decode("latin-1")
 
     def rgb_(m):
@@ -3950,7 +4034,7 @@ def _fix_stream(data, rgb=(255, 0, 0), pct=100):
 
     def cmyk(m):
         c, mm, y, k = _f(m.group(1)), _f(m.group(2)), _f(m.group(3)), _f(m.group(4))
-        if _lum_cmyk(c, mm, y, k) <= _DARK:
+        if k > _K_EPS:                    # أي لون فيه أسود (K) بيتحول ماجنتا صريح
             return fill if m.group(5) == "k" else stroke
         return m.group(0)
 
@@ -3965,11 +4049,11 @@ def _fix_stream(data, rgb=(255, 0, 0), pct=100):
     return s.encode("latin-1")
 
 
-def _tint_pixmap(pix, rgb=(255, 0, 0), pct=100):
-    """صفحة سكان: الغامق ياخد اللون المختار، والأبيض يفضل أبيض، والبين بينهم درجات."""
+def _tint_pixmap(pix):
+    """صفحة سكان: الغامق يبقى ماجنتا، والأبيض يفضل أبيض، والبين بينهم درجات ماجنتا."""
     from PIL import Image
     img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples).convert("L")
-    tr, tg, tb = _ink(rgb, pct)
+    tr, tg, tb = MAGENTA_RGB
     ramp_r = [round(255 - (255 - tr) * (255 - v) / 255.0) for v in range(256)]
     ramp_g = [round(255 - (255 - tg) * (255 - v) / 255.0) for v in range(256)]
     ramp_b = [round(255 - (255 - tb) * (255 - v) / 255.0) for v in range(256)]
@@ -3979,8 +4063,49 @@ def _tint_pixmap(pix, rgb=(255, 0, 0), pct=100):
     return buf.getvalue()
 
 
-def make_red(src, dst, rgb=(255, 0, 0), pct=100):
-    """ياخد مسار PDF ويرجّع مسار نسخة PDF بالأحمر. الأصل ما بيتغيّرش."""
+def _tint_page(out, doc, page):
+    """صفحة سكان (أو صفحة فيها صور ومفيش حاجة اتغيّرت في الفيكتور): بنعيد رسمها
+    وبنصبغها ماجنتا، وبنحطها مكان الصفحة في الملف الجديد."""
+    dpi = 200
+    try:
+        imgs = page.get_images(full=True)
+        if imgs:
+            best = 0
+            for im in imgs:
+                try:
+                    info = doc.extract_image(im[0])
+                except Exception:
+                    continue
+                best = max(best, max(int(info.get("width") or 0), int(info.get("height") or 0)))
+            if best:
+                dpi = max(150, min(300, int(best / max(1.0, page.rect.width / 72.0))))
+    except Exception:
+        dpi = 200
+    pix = page.get_pixmap(dpi=dpi, alpha=False)
+    newpage = out.new_page(width=page.rect.width, height=page.rect.height)
+    newpage.insert_image(newpage.rect, stream=_tint_pixmap(pix))
+
+
+def _default_ink(out, newpage):
+    """صفحة مفيهاش ولا أمر لون خالص: الأسود الافتراضي بيتحول ماجنتا بإضافة اللون
+    في أول الستريم. أي لون متحدد بعد كده بيفضل زي ما هو."""
+    try:
+        conts = newpage.get_contents()
+        if not conts:
+            return False
+        xref = conts[0]
+        raw = out.xref_stream(xref) or b""
+        head = b"1 0 1 rg 1 0 1 RG\n"
+        if raw.startswith(head):
+            return False
+        out.update_stream(xref, head + raw)
+        return True
+    except Exception:
+        return False
+
+
+def make_red(src, dst):
+    """ياخد مسار PDF ويرجّع مسار نسخة PDF بالماجنتا. الأصل ما بيتغيّرش."""
     fitz = globals().get("fitz")      # نفس PyMuPDF اللي البرنامج شايله، من غير import تاني
     if fitz is None:
         import fitz
@@ -3993,33 +4118,24 @@ def make_red(src, dst, rgb=(255, 0, 0), pct=100):
             if txt:
                 out.insert_pdf(doc, from_page=page.number, to_page=page.number)
                 newpage = out[-1]
+                did = False
                 for xref in newpage.get_contents():
                     raw = out.xref_stream(xref)
                     if not raw:
                         continue
-                    fixed = _fix_stream(raw, rgb, pct)
+                    fixed = _fix_stream(raw)
                     if fixed != raw:
                         out.update_stream(xref, fixed)
+                        did = True
+                if not did:                      # مفيش حاجة اتغيّرت: نلحق الصفحة دي لوحدها
+                    if page.get_images(full=True):
+                        out.delete_page(out.page_count - 1)   # فيها صور: نعيد رسمها ونصبغها
+                        _tint_page(out, doc, page)
+                    else:
+                        _default_ink(out, newpage)            # مفيهاش ولا أمر لون: الأسود الافتراضي
                 changed_pages += 1
             else:
-                dpi = 200
-                try:
-                    imgs = page.get_images(full=True)
-                    if imgs:
-                        best = 0
-                        for im in imgs:
-                            try:
-                                info = doc.extract_image(im[0])
-                            except Exception:
-                                continue
-                            best = max(best, max(int(info.get("width") or 0), int(info.get("height") or 0)))
-                        if best:
-                            dpi = max(150, min(300, int(best / max(1.0, page.rect.width / 72.0))))
-                except Exception:
-                    dpi = 200
-                pix = page.get_pixmap(dpi=dpi, alpha=False)
-                newpage = out.new_page(width=page.rect.width, height=page.rect.height)
-                newpage.insert_image(newpage.rect, stream=_tint_pixmap(pix, rgb, pct))
+                _tint_page(out, doc, page)
                 changed_pages += 1
         out.save(dst, garbage=3, deflate=True)
         out.close()
@@ -8785,7 +8901,7 @@ if tk is not None:
             except Exception:
                 self.enh_rects = {}
             ec = self.cfg.get("enh_cfg") if isinstance(self.cfg.get("enh_cfg"), dict) else {}
-            self.enh_cfg = dict(sharp=70, paper=236, gamma=135, despeckle=100, crop=100, mode="color")
+            self.enh_cfg = dict(ENH_DEFAULT)
             for k in list(self.enh_cfg):
                 if k in ec:
                     try:
@@ -10502,8 +10618,11 @@ if tk is not None:
                 gm = float(c.get("gamma", 135)) / 100.0
             except Exception:
                 gm = 1.35
-            return dict(sharp=float(c.get("sharp", 70)), paper=float(c.get("paper", 236)), gamma=gm,
-                        despeckle=float(c.get("despeckle", 100) or 0), mode=str(c.get("mode", "color")))
+            return dict(sharp=float(c.get("sharp", ENH_DEFAULT["sharp"])),
+                        paper=float(c.get("paper", ENH_DEFAULT["paper"])), gamma=gm,
+                        despeckle=float(c.get("despeckle", ENH_DEFAULT["despeckle"]) or 0),
+                        ink=float(c.get("ink", ENH_DEFAULT["ink"]) or 0),
+                        mode=str(c.get("mode", "color")))
 
         def _sync_enh(self):
             """الشيك بوكس الداخلي بيتبع الملف المختار: محسّن ولا لأ."""
@@ -10982,7 +11101,7 @@ if tk is not None:
             self._tip(self._tb["merge"], "Merge PDF / Word / Excel / PowerPoint / photos into ONE PDF, ordered by file number (1, 2, 3 ...)")
             self._tip(self._tb["price"], "Price calculator: sheet price x pages (single / double sides / 2 slides / 4 slides) "
                                           "/ booklet = flat price per booklet")
-            self._tip(self._tb["red"], "أحمر: يحوّل الأسود في الملفات المختارة (أو كل الملفات) لأحمر صريح، "
+            self._tip(self._tb["red"], "أحمر: يحوّل الأسود في الملفات المختارة (أو كل الملفات) لماجنتا صريح، "
                                        "ويحفظ نسخة <الاسم>_red.pdf جنب كل ملف ويضيفها للقايمة. الأصل ما بيتغيّرش")
             self._tip(self._tb["tray"], "أول ورقة من درج، وباقي الملف من درج تاني، على نفس المكنة. "
                                          "دوس بالزر اليمين عشان تختار الدرجات")
@@ -14241,10 +14360,9 @@ if tk is not None:
                 pass
 
         def _inherit_copies(self, files):
-            """الملفات الجديدة بتاخد عدد النسخ اللي في اللوحة وقت ما اتضافت."""
+            """الملفات الجديدة بتاخد عدد النسخ اللي في اللوحة وقت ما اتضافت — حتى لو ١.
+            كده ملف اترجع للقايمة مايفضلش شايل رقم نسخ قديم من طبعة قديمة."""
             n = self._panel_copies()
-            if n <= 1:
-                return 0
             k = 0
             for f in files or ():
                 if int(self.file_copies.get(f, 1) or 1) != n:
@@ -14319,6 +14437,77 @@ if tk is not None:
             return self.files[sel[0]] if sel else (self.files[0] if self.files else None)
 
         # ---------- المعاينة
+        def save_enhanced_pdf(self, path, prm=None, rects=None, crop=None, dpi=None,
+                              progress=None, stop=None):
+            """يحفظ نسخة محسّنة من الملف جنبه: <الاسم>_enh.pdf (وبعدها _enh2 و_enh3...).
+            كل صفحة بتترسم بنفس خطوات الطباعة (قص الورقة، الميل، التحديد اليدوي، التحسين)،
+            والأصل ما بيتلمسش خالص. بيرجّع dict(path=..., pages=..., err=...)."""
+            res = dict(path="", pages=0, err="")
+            src = out = None
+            try:
+                src = open_doc(path)
+            except Exception as e:
+                res["err"] = str(e)
+                return res
+            try:
+                if prm is None:
+                    prm = self._enh_params()
+                if crop is None:
+                    try:
+                        crop = float(self.enh_cfg.get("crop", ENH_DEFAULT["crop"]) or 0)
+                    except Exception:
+                        crop = 100.0
+                rects = rects or {}
+                if dpi is None:
+                    dpi = DPIS.get(self.v["dpi"].get(), 200)
+                dpi = max(72, min(600, int(dpi)))
+                n = int(src.page_count)
+                if n <= 0:
+                    res["err"] = "الملف مفيهوش صفحات"
+                    return res
+                out = fitz.open()
+                for i in range(n):
+                    if stop is not None and stop.is_set():
+                        break
+                    img = enhanced_page_image(src, i, dpi / 72.0, crop=crop,
+                                              rect=(rects.get(i) if rects else None), prm=prm)
+                    if img.mode not in ("RGB", "L"):
+                        img = img.convert("RGB")
+                    page = out.new_page(width=img.width * 72.0 / dpi, height=img.height * 72.0 / dpi)
+                    buf = io.BytesIO()
+                    img.save(buf, format="JPEG", quality=92, optimize=True)
+                    page.insert_image(page.rect, stream=buf.getvalue())
+                    res["pages"] = i + 1
+                    if progress is not None:
+                        try:
+                            progress(i + 1, n)
+                        except Exception:
+                            pass
+                if stop is not None and stop.is_set():
+                    res["err"] = "اتلغى (النافذة اتقفلت)"
+                    res["pages"] = 0
+                    return res
+                if res["pages"] <= 0:
+                    res["err"] = "ما اتحفظش ولا صفحة"
+                    return res
+                dst = enhanced_target_path(path)
+                if os.path.normcase(os.path.abspath(dst)) == os.path.normcase(os.path.abspath(path)):
+                    res["err"] = "اسم النسخة زي الأصل"       # مستحيل، بس ما نكتبش على الأصل أبدًا
+                    return res
+                out.save(dst, garbage=3, deflate=True)
+                res["path"] = dst
+                return res
+            except Exception as e:
+                res["err"] = "%s: %s" % (type(e).__name__, e)
+                return res
+            finally:
+                for d in (out, src):
+                    try:
+                        if d is not None:
+                            d.close()
+                    except Exception:
+                        pass
+
         def open_enhance(self):
             """نافذة تحسين الصور: معاينة + شريط صفحات + تحديد يدوي بالمربع + إعدادات، وOK يطبّق على الملف."""
             f = self.selected_file()
@@ -14364,11 +14553,12 @@ if tk is not None:
             strip = tk.Canvas(strip_box, height=66, bg="#eceff3", highlightthickness=0)
             strip.pack(fill="x")
 
-            v_sharp = tk.IntVar(value=int(cfg.get("sharp", 70)))
-            v_paper = tk.IntVar(value=int(cfg.get("paper", 236)))
-            v_gamma = tk.IntVar(value=int(cfg.get("gamma", 135)))
+            v_sharp = tk.IntVar(value=int(cfg.get("sharp", ENH_DEFAULT["sharp"])))
+            v_paper = tk.IntVar(value=int(cfg.get("paper", ENH_DEFAULT["paper"])))
+            v_gamma = tk.IntVar(value=int(cfg.get("gamma", ENH_DEFAULT["gamma"])))
+            v_ink = tk.IntVar(value=int(cfg.get("ink", ENH_DEFAULT["ink"])))
             try:
-                v_spec = tk.IntVar(value=int(round(float(cfg.get("despeckle", 100) or 0))))
+                v_spec = tk.IntVar(value=int(round(float(cfg.get("despeckle", ENH_DEFAULT["despeckle"]) or 0))))
             except Exception:
                 v_spec = tk.IntVar(value=100)
             try:
@@ -14384,7 +14574,7 @@ if tk is not None:
                 except Exception:
                     gm = 1.35
                 return dict(sharp=float(v_sharp.get()), paper=float(v_paper.get()), gamma=gm,
-                            despeckle=float(v_spec.get()), mode=v_mode.get())
+                            despeckle=float(v_spec.get()), ink=float(v_ink.get()), mode=v_mode.get())
 
             def current_rect():
                 return state["rects"].get(state["page"])
@@ -14406,30 +14596,11 @@ if tk is not None:
                         sc = 1.7
                 if crop is None:
                     crop = v_crop.get()
-                img = render_page(d[idx], sc, None, False)
-                if crop > 0:
-                    try:
-                        fx = scan_fix(d, idx)
-                        if fx:
-                            img = warp_page(img, fx, sc)
-                            img = _trim_paper(img)
-                            img = _straighten_page(img)
-                            if crop > 1:
-                                m = min(0.008, 0.00008 * crop)
-                                iw, ih = img.size
-                                dx, dy = int(iw * m), int(ih * m)
-                                if dx or dy:
-                                    img = img.crop((dx, dy, iw - dx, ih - dy))
-                        elif page_is_scan(d[idx]):
-                            img = _trim_paper(img)
-                    except Exception:
-                        pass
                 rc = current_rect() if rect is _unset else rect
-                if rc:
-                    img = crop_norm(img, rc)
-                if (after if after is not None else state["after"]):
-                    img = enhance_image(img, dpi=sc * 72.0, p=(prm if prm is not None else params()))
-                return img
+                # نفس دالة مسار الطباعة و«حفظ نسخة»: مسار واحد بس للتحسين في البرنامج كله
+                return enhanced_page_image(d, idx, sc, crop=crop, rect=rc,
+                                           prm=(prm if prm is not None else params()),
+                                           after=(after if after is not None else state["after"]))
 
             def paint(idx, img):
                 """يحط الصورة على الكانفس (خيط الواجهة بس)."""
@@ -14713,6 +14884,7 @@ if tk is not None:
                 return sc_
 
             srow("تفتيح الأرضية", v_paper, 200, 255, "أغمق", "أفتح")
+            srow("الحبر", v_ink, 0, 100, "أخف", "أغمق")
             srow("توضيح الكلام", v_sharp, 0, 150, "أهدى", "أوضح")
             srow("التباين", v_gamma, 80, 220, "أضعف", "أقوى")
             srow("إزالة النقط", v_spec, 0, 100, "من غير", "أنضف")
@@ -14735,6 +14907,7 @@ if tk is not None:
             def keep_cfg():
                 self.enh_cfg.update(sharp=int(v_sharp.get()), paper=int(v_paper.get()),
                                     gamma=int(v_gamma.get()), despeckle=int(v_spec.get()),
+                                    ink=int(v_ink.get()),
                                     crop=int(v_crop.get()), mode=v_mode.get())
                 if state["rects"]:
                     self.enh_rects[f] = dict(state["rects"])
@@ -14782,6 +14955,84 @@ if tk is not None:
 
             ttk.Button(bar, text="شيل التحديد", command=rect_clear).pack(side="left", padx=(0, 6))
             ttk.Button(bar, text="طبّق التحديد على كل الصفحات", command=rect_all_pages).pack(side="left")
+
+            # ---- حفظ نسخة محسّنة جنب الملف: كل الصفحات بنفس تحسين الطباعة، والأصل ما يتلمسش
+            b_save = ttk.Button(bar, text="حفظ نسخة")
+            b_save.pack(side="left", padx=(14, 0))
+
+            def save_copy():
+                """يشغّل الحفظ في الخيط ويقفل الزرار لحد ما يخلص، وبعدها رسالة واحدة بالنتيجة."""
+                if state.get("saving"):
+                    return
+                try:
+                    keep_cfg()
+                except Exception:
+                    pass
+                prm, rcs, crp = params(), dict(state["rects"]), v_crop.get()
+                state["saving"] = True
+                stop_ev = threading.Event()
+                state["save_stop"] = stop_ev
+                sq = state.setdefault("sq", queue.Queue())
+                try:
+                    b_save.config(state="disabled", text="جاري الحفظ...")
+                except Exception:
+                    pass
+
+                def work():
+                    def prog(i, n):
+                        sq.put(("p", i, n))
+                    try:
+                        r = self.save_enhanced_pdf(f, prm=prm, rects=rcs, crop=crp,
+                                                   progress=prog, stop=stop_ev)
+                    except Exception as e:
+                        r = dict(path="", pages=0, err="%s: %s" % (type(e).__name__, e))
+                    sq.put(("d", r))
+
+                try:
+                    threading.Thread(target=work, daemon=True, name="enh-save").start()
+                except Exception as e:
+                    state["saving"] = False
+                    b_save.config(state="normal", text="حفظ نسخة")
+                    messagebox.showerror("حفظ نسخة", str(e), parent=win)
+                    return
+
+                def poll_save():
+                    try:
+                        while True:
+                            m = sq.get_nowait()
+                            if m[0] == "p":
+                                try:
+                                    b_save.config(text="حفظ %d/%d" % (m[1], m[2]))
+                                except Exception:
+                                    pass
+                            elif m[0] == "d":
+                                state["saving"] = False
+                                try:
+                                    b_save.config(state="normal", text="حفظ نسخة")
+                                except Exception:
+                                    pass
+                                r = m[1] or {}
+                                if r.get("err"):
+                                    messagebox.showerror("حفظ نسخة", "مقدرتش أحفظ: %s" % r["err"],
+                                                         parent=win)
+                                else:
+                                    messagebox.showinfo("حفظ نسخة", "اتحفظت %d صفحة في:\n%s" % (
+                                        r.get("pages") or 0, r.get("path") or ""), parent=win)
+                                return
+                    except queue.Empty:
+                        pass
+                    except Exception:
+                        pass
+                    try:
+                        win.after(120, poll_save)
+                    except Exception:
+                        pass
+                try:
+                    win.after(120, poll_save)
+                except Exception:
+                    pass
+
+            b_save.config(command=save_copy)
             ttk.Button(bar, text="تمام للملف ده", command=apply_one).pack(side="right", padx=(6, 0))
             ttk.Button(bar, text="طبّق على كل الملفات", command=apply_all).pack(side="right", padx=(6, 0))
             if f in self.enh_files:
@@ -14800,6 +15051,11 @@ if tk is not None:
             def _on_destroy(e):
                 if e.widget is win:
                     state["stop"] = True
+                    try:
+                        if state.get("save_stop") is not None:
+                            state["save_stop"].set()
+                    except Exception:
+                        pass
                     try:
                         state["wq"].put_nowait(None)
                     except Exception:
@@ -16067,130 +16323,13 @@ if tk is not None:
             win.after(200, poll)
 
         # ---------- Page sizes: تغيير مقاس الصفحات وحفظ ملف جديد
-        # ---------- زرار «أحمر»: نافذة «لون التحويل» (لون + نسبة)، وبعدها نفس التحويل
+        # ---------- زرار «أحمر»: ضغطة واحدة = تحويل لماجنتا صريح (من غير نافذة لون)
         def red_convert(self):
-            """بيفتح نافذة «لون التحويل» الأول: تختار اللون والنسبة، وبعدها التحويل بيمشي
-            على الملفات المختارة (أو كل الملفات) بنفس سلوك الزرار الأول بالظبط."""
-            try:
-                if self._red_win is not None and self._red_win.winfo_exists():
-                    self._red_win.lift()
-                    return
-            except tk.TclError:
-                pass
-            except AttributeError:
-                pass
-            P = self.pal
-            win = self._red_win = tk.Toplevel(self)
-            win.title("لون التحويل")
-            win.configure(bg=P["BG"])
-            win.transient(self)
-            win.resizable(False, False)
-            self._bind_esc_close(win)
-            COLORS = (("أحمر", (255, 0, 0)), ("أزرق", (0, 90, 200)), ("أخضر", (0, 150, 0)),
-                      ("برتقالي", (255, 120, 0)), ("بنفسجي", (128, 0, 160)), ("بني", (120, 70, 30)))
-            cur = [0]                                  # اللون المختار (أول واحد = أحمر)
-            v_pct = tk.IntVar(win, value=100)
+            """ضغطة واحدة: بتحوّل الأسود في الملفات المختارة (أو كل الملفات) لماجنتا صريح،
+            بنفس سلوك الزرار: <الاسم>_red.pdf جنب الأصل، والنسخة الجديدة تدخل القايمة."""
+            self._red_start()
 
-            def mix(rgb, pct):
-                """نفس حساب المحرك: نسبة ١٠٠ = اللون الصريح، وأقل = أفتح (باتجاه الأبيض)."""
-                p = max(0.0, min(1.0, float(pct) / 100.0))
-                return tuple(int(round(255 - (255 - int(c)) * p)) for c in rgb)
-
-            body = tk.Frame(win, bg=P["BG"])
-            body.pack(fill="both", expand=True, padx=14, pady=12)
-            tk.Label(body, text="اختار اللون:", bg=P["BG"], fg=P["FG"],
-                     font=self.f_bold).pack(anchor="w")
-            grid = tk.Frame(body, bg=P["BG"])
-            grid.pack(anchor="w", pady=(6, 10))
-            sw = []
-            for i, (nm, rgb) in enumerate(COLORS):
-                cell = tk.Frame(grid, bg=P["BG"])
-                cell.grid(row=0, column=i, padx=(0, 8))
-                cv = tk.Canvas(cell, width=46, height=46, bg=P["BG"], highlightthickness=0,
-                               cursor="hand2")
-                cv.pack()
-                tk.Label(cell, text=nm, bg=P["BG"], fg=P["FG2"]).pack()
-                cv.bind("<Button-1>", lambda e, _i=i: pick(_i))
-                sw.append(cv)
-
-            tk.Label(body, text="النسبة:", bg=P["BG"], fg=P["FG"], font=self.f_bold).pack(anchor="w")
-            rowp = tk.Frame(body, bg=P["BG"])
-            rowp.pack(fill="x", pady=(2, 8))
-            lb_pct = tk.Label(rowp, text="100", bg=P["BG"], fg=P["FG"], width=4, anchor="e")
-            lb_pct.pack(side="right")
-            sc = tk.Scale(rowp, from_=0, to=100, orient="horizontal", variable=v_pct, showvalue=0,
-                          command=lambda _v: on_pct(), bg=P["BG"], fg=P["FG"],
-                          troughcolor=P["TROUGH"], highlightthickness=0, bd=0, length=250,
-                          sliderrelief="flat", activebackground=P["SEL"])
-            sc.pack(side="left")
-
-            rowv = tk.Frame(body, bg=P["BG"])
-            rowv.pack(fill="x", pady=(0, 10))
-            tk.Label(rowv, text="المعاينة:", bg=P["BG"], fg=P["FG"]).pack(side="left")
-            pv = tk.Canvas(rowv, width=130, height=34, bg=P["BG"], highlightthickness=0)
-            pv.pack(side="left", padx=(8, 0))
-
-            def draw_sw():
-                for i, cv in enumerate(sw):
-                    cv.delete("all")
-                    on = (i == cur[0])
-                    cv.create_rectangle(4, 4, 42, 42, fill="#%02x%02x%02x" % COLORS[i][1],
-                                        outline=(P["FG"] if on else P["BORDER"]),
-                                        width=(3 if on else 1))
-                    if on:
-                        cv.create_rectangle(1, 1, 45, 45, outline=P["FG"], width=2)
-
-            def pct_now():
-                try:
-                    return max(0, min(100, int(round(float(v_pct.get())))))
-                except Exception:
-                    return 100
-
-            def draw_pv():
-                pv.delete("all")
-                c = "#%02x%02x%02x" % mix(COLORS[cur[0]][1], pct_now())
-                pv.create_rectangle(1, 1, 129, 33, fill=c, outline=P["BORDER"])
-
-            def on_pct():
-                lb_pct.config(text=str(pct_now()))
-                draw_pv()
-
-            def pick(i):
-                cur[0] = i
-                draw_sw()
-                draw_pv()
-
-            def cancel():
-                try:
-                    win.destroy()
-                except Exception:
-                    pass
-
-            def go():
-                rgb = COLORS[cur[0]][1]
-                pct = pct_now()
-                cancel()
-                self._red_start(rgb, pct)
-
-            bar = tk.Frame(body, bg=P["BG"])
-            bar.pack(fill="x", pady=(4, 0))
-            ttk.Button(bar, text="إلغاء", width=10, command=cancel).pack(side="left")
-            ttk.Button(bar, text="تحويل", width=12, style="Go.TButton", command=go).pack(side="right")
-
-            draw_sw()
-            on_pct()
-            try:
-                win.update_idletasks()
-                w, h = win.winfo_reqwidth(), win.winfo_reqheight()
-                x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2)
-                y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 3)
-                win.geometry("+%d+%d" % (x, y))
-                win.lift()
-                win.focus_force()
-            except Exception:
-                pass
-
-        def _red_start(self, rgb=(255, 0, 0), pct=100):
+        def _red_start(self):
             """الملفات المختارة (أو كل الملفات لو مفيش تحديد): كل PDF يتعمل له نسخة
             <الاسم>_red.pdf جنب الأصل، والنسخة الجديدة تدخل القايمة. الأصل ما بيتغيّرش."""
             if getattr(self, "_red_busy", False):
@@ -16228,7 +16367,7 @@ if tk is not None:
                             dst = os.path.join(folder, "%s_red%d.pdf" % (base, k))
                             k += 1
                         used.add(dst)
-                        make_red(f, dst, rgb, pct)
+                        make_red(f, dst)
                         done.append((name, dst))
                     except Exception as e:
                         if dst:
