@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "258"
+VERSION = "259"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -729,7 +729,7 @@ ENH_CH = ("RGB", "R", "G", "B")
 # إعدادات مستويات جاهزة: (الاسم، أسود، جاما، أبيض) — بتتحط على القناة المختارة
 ENH_PRESETS = (("زي الأصل", 0, 1.0, 255), ("فاتح", 20, 1.15, 235), ("غامق", 55, 0.85, 220),
                ("حبر تقيل", 75, 0.75, 210), ("تباين عالي", 60, 1.30, 200))
-ENH_DEFAULT = dict(sharp=0, paper=0, gamma=0, despeckle=0, ink=0, crop=0, mode="gray",
+ENH_DEFAULT = dict(sharp=0, paper=0, gamma=0, despeckle=0, ink=0, crop=0, mode="color",
                    lv=[[0, 1.0, 255], [0, 1.0, 255], [0, 1.0, 255], [0, 1.0, 255]],
                    lv_out=[0, 255], ver=ENH_VER)
 
@@ -800,7 +800,7 @@ def _enh_cfg_load(ec):
     out = dict(ENH_DEFAULT)
     out["lv"] = _lv_norm(None)
     out["lv_out"] = [0, 255]
-    out["mode"] = "gray"
+    out["mode"] = "color"
     out["ver"] = ENH_VER
     if not isinstance(ec, dict):
         return out
@@ -847,7 +847,7 @@ def _enh_p(p):
     con = num("gamma", 0, 100) / 100.0              # قوة التباين
     spec = num("despeckle", 0, 100)                 # إزالة النقط
     ink = num("ink", 0, 100) / 100.0                # تخنين الحبر
-    return sharp, paper, con, spec, ink, "gray", _lv_norm(p.get("lv")), _lv_out_norm(p.get("lv_out"))
+    return sharp, paper, con, spec, ink, "color", _lv_norm(p.get("lv")), _lv_out_norm(p.get("lv_out"))
 
 
 def _enhance_pil(img, p=None):
@@ -857,7 +857,7 @@ def _enhance_pil(img, p=None):
     lut_r, lut_g, lut_b = _lv_luts(lv, lv_out)
     if (sharp < 0.02 and paper <= 0.001 and con <= 0.001 and spec <= 0
             and ink <= 0.02 and lut_r is None):
-        return src.convert("L").convert("RGB")
+        return src                                  # صفر = الصفحة زي ما هي، بألوانها
     w, h = src.size
     out = src
     if paper > 0.001:
@@ -886,9 +886,10 @@ def _enhance_pil(img, p=None):
     if lut_r is not None:
         r, g, b = out.split()
         out = Image.merge("RGB", (r.point(list(lut_r)), g.point(list(lut_g)), b.point(list(lut_b))))
-    if paper > 0.001:
+    if paper > 0.001:      # بياض الورقة بس (الألوان الفاتحة ما تتغيّرش)
         hi = int(255 - round(13 * paper))
-        out = out.point([255 if i >= hi else i for i in range(256)] * 3)
+        lum = out.convert("L").point([255 if i >= hi else 0 for i in range(256)])
+        out = Image.composite(Image.new("RGB", out.size, "white"), out, lum)
     if spec > 0:
         out = out.filter(ImageFilter.MedianFilter(5 if spec > 55 else 3))
         cpu_yield()
@@ -897,7 +898,7 @@ def _enhance_pil(img, p=None):
         cpu_yield()
     if sharp > 0.02:
         out = out.filter(ImageFilter.UnsharpMask(radius=1.5, percent=int(60 + sharp * 55), threshold=2))
-    return out.convert("L").convert("RGB")
+    return out                                     # ألوان زي ما هي
 
 
 def _enhance_cv(img, dpi=None, p=None):
@@ -909,66 +910,66 @@ def _enhance_cv(img, dpi=None, p=None):
     lut_r, lut_g, lut_b = _lv_luts(lv, lv_out)
     if (sharp < 0.02 and paper <= 0.001 and con <= 0.001 and spec <= 0
             and ink <= 0.02 and lut_r is None):
-        _g = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2GRAY)
-        return Image.fromarray(cv2.cvtColor(_g, cv2.COLOR_GRAY2RGB))   # صفر = الصفحة زي ما هي
+        return img.convert("RGB")          # صفر = الصفحة زي ما هي، بألوانها
     rgb = np.array(img.convert("RGB"))
     h, w = rgb.shape[:2]
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     del rgb
     out = bgr
     if paper > 0.001:
-        # ---- 1) إضاءة الورقة: closing (يمسح الحروف الرفيعة) على نسخة صغيرة
+        # ---- 1) إضاءة الورقة: خريطة واحدة من أفتح قناة (الورق) وبتتطبق على التلاتة بنفس
+        #      النسبة، فالألوان ما تتغيّرش (مفيش قسمة لكل قناة لوحدها: دي كانت بتفلطّح الألوان)
         k = min(1.0, 900.0 / max(h, w))
         small = cv2.resize(bgr, (max(16, int(w * k)), max(16, int(h * k))), interpolation=cv2.INTER_AREA)
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         p92 = float(np.percentile(gray, 92))
         if p92 < 100 or float(np.mean(gray > 0.85 * p92)) < 0.15:
-            return img.convert("RGB")                  # مفيش ورقة فاتحة واضحة (صورة فوتوغرافية/غامقة): ما نبوّظهاش
+            return img.convert("RGB")          # مفيش ورقة فاتحة واضحة (صورة غامقة): ما نلمسهاش
         ks = max(9, int(max(small.shape[:2]) * 0.03)) | 1
         se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ks, ks))
-        med = cv2.medianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, se), ks | 1)
+        mx = small.max(axis=2)                 # أفتح قناة = إضاءة الورق (مش لون الحبر)
+        med = cv2.medianBlur(cv2.morphologyEx(mx, cv2.MORPH_CLOSE, se), ks | 1)
         bgl = cv2.GaussianBlur(med, (0, 0), ks / 2.5)
         paper_lvl = max(60.0, float(np.percentile(bgl, 92)))
-        # مربعات/صور غامقة بحواف حادة: مش ظل، فنسيبها زي ما هي (الظل بيتدرج بنعومة، والمربع له حافة حادة)
-        # مربعات/صور غامقة جدًا (أغمق بكتير من أي ظل): نسيبها زي ما هي بدل ما تتحول لأزرق/رمادي فاتح
         cand = (med < paper_lvl * 0.30).astype(np.uint8)
-        cnt, lab, stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
+        _cn, lab, stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
         keep = np.zeros_like(cand)
         tiny = max(30, int(0.002 * cand.size))
-        for i in range(1, cnt):
+        for i in range(1, _cn):
             if stats[i, cv2.CC_STAT_AREA] >= tiny:
                 keep[lab == i] = 1
         hole = None
-        if keep.any():       # الإضاءة جوه المربع الغامق نقدّرها من الورق حواليه، فيطلع بلونه الحقيقي والكلام فيه أبيض
+        if keep.any():       # الكتل الغامقة (صور/مربعات): إضاءتها من الورق حوالينها
             hole = cv2.dilate(keep, se) * 255
             if int(np.count_nonzero(hole)) < hole.size * 0.9:
                 bgl = cv2.GaussianBlur(cv2.inpaint(bgl, hole, 5, cv2.INPAINT_TELEA), (0, 0), ks / 2.5)
             else:
                 bgl[:] = int(paper_lvl)
                 hole = None
-        bgl = np.maximum(bgl, int(paper_lvl * 0.42))        # حد أدنى للمناطق الغامقة الباقية
+        bgl = np.maximum(bgl, int(paper_lvl * 0.42))
         bgl = cv2.resize(bgl, (w, h), interpolation=cv2.INTER_CUBIC)
-        # ---- 2) خريطة إضاءة الورقة لكل قناة على حدة (RGB)، بنفس خطوات الرمادي بالظبط.
-        # الإضاءة والميل والصفرة كلهم جوه الخريطة دي، فالقسمة عليها بترجّع كل قناة لبياضها
-        # في كل نقطة: الأرضية تطلع مستوية بيضا صريحة، ومفيش كريمي ولا رمادي فاضل، والحبر يفضل غامق.
-        ch_maps = []
-        for _ch in cv2.split(small):
-            _cm = cv2.medianBlur(cv2.morphologyEx(_ch, cv2.MORPH_CLOSE, se), ks | 1)
-            _cg = cv2.GaussianBlur(_cm, (0, 0), ks / 2.5)
-            if hole is not None:
-                _cg = cv2.GaussianBlur(cv2.inpaint(_cg, hole, 5, cv2.INPAINT_TELEA), (0, 0), ks / 2.5)
-            _cg = np.maximum(_cg, float(np.percentile(_cg, 92)) * 0.42)
-            ch_maps.append(cv2.resize(_cg, (w, h), interpolation=cv2.INTER_CUBIC))
-        chans = [cv2.divide(c, cm, scale=252.0, dtype=cv2.CV_8U)
-                 for c, cm in zip(cv2.split(bgr), ch_maps)]
-        del bgl, ch_maps
-        full = cv2.merge(chans)
-        del chans
+        gain = float(paper_lvl) / np.maximum(bgl.astype(np.float32), 1.0)
+        # ---- 2) توازن أبيض عام: رقم واحد لكل قناة على الصفحة كلها (صفرة الورق تروح)،
+        #      مش خريطة لكل قناة، عشان الألوان ما تتلخبطش
+        wb = np.ones(3, dtype=np.float32)
+        try:
+            pm = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) >= paper_lvl * 0.88
+            if int(np.count_nonzero(pm)) > 0.05 * pm.size:
+                for c in range(3):
+                    v = float(np.percentile(small[:, :, c][pm], 90))
+                    wb[c] = float(paper_lvl) / max(v, 1.0)
+            wb = np.clip(wb, 0.70, 1.60)
+        except Exception:
+            wb[:] = 1.0
+        corr = np.empty_like(bgr)
+        for c in range(3):
+            corr[:, :, c] = np.clip(bgr[:, :, c].astype(np.float32) * gain * wb[c], 0, 255).astype(np.uint8)
         if paper >= 0.999:
-            out = full
+            out = corr
         else:      # الشريط بيحدد قد إيه نشيل الظل: 0 = الصفحة زي ما هي، 100 = تشيله كله
-            out = cv2.addWeighted(bgr, 1.0 - paper, full, paper, 0)
-        del full, bgr
+            out = np.clip(bgr.astype(np.float32) * (1.0 - paper)
+                          + corr.astype(np.float32) * paper, 0, 255).astype(np.uint8)
+        del corr, gain, bgl, small, gray, med, mx, bgr
     # ---- 3) التباين: نقطة سودة ونقطة بيضا حسب الشريط (0 = من غير أي تغيير)
     if con > 0.001:
         black = 45.0 * con
@@ -989,10 +990,12 @@ def _enhance_cv(img, dpi=None, p=None):
     # ---- 3b) الورقة بيضا صريحة: بعد القسمة الأرضية بقت مستوية على بياض الورقة،
     #      فأي درجة قريبة من البياض ده بتبقى أبيض صريح (مفيش رمادي فاتح ولا كريمي فاضل).
     #      الحبر ما بيتأثرش: الأسود × أي حاجة = أسود، والحروف الغامقة تحت الحد بكتير.
-    if paper > 0.001:      # بياض الورقة نفسه بس، ومفيش أي حبر بيتقص
+    if paper > 0.001:      # بياض الورقة نفسه بس: البكسل اللي كل قنواته فاتحة، مش الألوان
         try:
             _hi = int(255 - round(13 * paper))
-            out[out >= _hi] = 255
+            _wm = np.min(out, axis=2) >= _hi
+            out[_wm] = 255
+            del _wm
         except Exception:
             pass
     if spec > 0:
@@ -1022,9 +1025,7 @@ def _enhance_cv(img, dpi=None, p=None):
             soft = cv2.GaussianBlur(out, (0, 0), 0.8)
             cv2.addWeighted(out, 1.0 + sharp * 0.45, soft, -sharp * 0.45, 0, dst=out)
             del soft
-    if mode == "gray":
-        out = cv2.cvtColor(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
-    elif mode == "bw":
+    if mode == "bw":
         g = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
         _, b = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         out = cv2.cvtColor(b, cv2.COLOR_GRAY2BGR)
@@ -1923,8 +1924,6 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=Non
                            outline="black", width=max(1, int(geo.dpi / 150)))
         if S["bleed"]:
             draw_marks(draw, pl["x"], pl["y"], pl["w"], pl["h"], geo.dpi)
-    if S["gray"]:      # رمادي: كل صفحة بتتحول رمادي (درجات) قبل ما تتبعت للطابعة
-        img = img.convert("L")
     return img
 
 
@@ -4004,9 +4003,6 @@ def print_job(printer, path, S, dm_store, cur_page, pages=None, wait=False, stop
         dm.Fields |= 0x1000
         dm.Copies = 1
         dm.Fields |= 0x100
-        if S["gray"]:
-            dm.Color = 1
-            dm.Fields |= 0x800
         if S["paper_by_pdf"]:
             try:
                 a, b = sorted(sizes[pages[0]])
@@ -10298,21 +10294,19 @@ if tk is not None:
                     if k in self.cfg:
                         _v = self.cfg.pop(k)
                         bw = bw or _truthy(_v)
-                if bw:
-                    vs["gray"] = True
+                if bw:                     # الأبيض والأسود القديم: بقى ألوان زي الأصل
+                    vs["gray"] = False
                     try:
-                        self.v["gray"].set(True)
+                        self.v["gray"].set(False)
                     except Exception:
                         pass
                 self.cfg["vars"] = vs
                 ec = self.cfg.get("enh_cfg")
                 if isinstance(ec, dict):
-                    m0 = str(ec.get("mode") or "color").strip().lower()
-                    if m0 not in ("color", "gray"):
-                        ec["mode"] = "gray"          # النمط المحفوظ "bw" يبقى رمادي
-                        self.cfg["enh_cfg"] = ec
-                        if isinstance(self.enh_cfg, dict):
-                            self.enh_cfg["mode"] = "gray"
+                    ec["mode"] = "color"             # مفيش رمادي خالص: النمط المحفوظ يبقى ألوان
+                    self.cfg["enh_cfg"] = ec
+                    if isinstance(self.enh_cfg, dict):
+                        self.enh_cfg["mode"] = "color"
             except Exception:
                 pass
 
@@ -10863,7 +10857,7 @@ if tk is not None:
                 except Exception:
                     return float(ENH_DEFAULT[k])
             return dict(sharp=n("sharp"), paper=n("paper"), gamma=n("gamma"),
-                        despeckle=n("despeckle"), ink=n("ink"), mode="gray",
+                        despeckle=n("despeckle"), ink=n("ink"), mode="color",
                         lv=_lv_norm(c.get("lv")), lv_out=_lv_out_norm(c.get("lv_out")))
 
         def _sync_enh(self):
@@ -10933,7 +10927,7 @@ if tk is not None:
             except Exception:
                 copies = 1
             return range_guard(dict(
-                copies=copies, collate=g("collate"), gray=g("gray"), bw=False, number=g("number"), enhance=g("enhance"),   # bw دايماً False: الأبيض والأسود مابقاش موجود
+                copies=copies, collate=g("collate"), gray=False, bw=False, number=g("number"), enhance=g("enhance"),   # bw دايماً False: الأبيض والأسود مابقاش موجود
                 enhance_files=set(self.enh_files), enh_params=self._enh_params(),
                 enh_rect_map=dict(self.enh_rects),
                 enhance_crop=(100.0 if self.enh_cfg.get("crop") is True else
@@ -11132,9 +11126,10 @@ if tk is not None:
             ttk.Button(top, text="Properties", command=self.open_props).grid(row=0, column=2, padx=6)
             self.btn_refresh = ttk.Button(top, text="Refresh", command=self._refresh_all)
             self.btn_refresh.grid(row=0, column=3)
-            cb_gray = ttk.Checkbutton(top, text="Print as grayscale", variable=v["gray"])
-            cb_gray.grid(row=0, column=4, padx=10)
-            self._tip(cb_gray, "Prints in shades of gray instead of color: lighter on ink and faster to send.")
+            try:                       # مفيش رمادي خالص: الصفحة بتطلع بألوانها
+                v["gray"].set(False)
+            except Exception:
+                pass
             ce = ttk.Button(top, text="Enhance quality (تحسين جودة)", command=self.open_enhance)
             ce.grid(row=0, column=5, padx=6)
             self._tip(ce, "Scanner-style cleanup for photographed / scanned pages: auto-crop to the paper, "
@@ -14813,7 +14808,7 @@ if tk is not None:
             def params():
                 return dict(sharp=float(v_sharp.get()), paper=float(v_paper.get()),
                             gamma=float(v_gamma.get()), despeckle=float(v_spec.get()),
-                            ink=float(v_ink.get()), mode="gray",
+                            ink=float(v_ink.get()), mode="color",
                             lv=[list(t) for t in state["lv"]], lv_out=list(state["lvout"]))
 
             def current_rect():
@@ -14960,13 +14955,8 @@ if tk is not None:
                 state["job"] = win.after(280, render)
 
             def touch(*_a):
-                """أول ما يلمس أي إعداد: التحسين يشتغل على المعاينة. قبل كده الصفحة زي ما هي."""
-                if not state.get("after"):
-                    state["after"] = True
-                    try:
-                        b_prev.config(text="الأصل")
-                    except Exception:
-                        pass
+                """أي إعداد بيتغيّر: المعاينة بتترسم من جديد في نفس الوضع اللي هو شايفه.
+                الزرار «الأصل / بعد التحسين» ما بيتغيّرش لوحده أبدًا: بيتغيّر لما يدوس هو بس."""
                 schedule()
 
             # ---- شريط الصفحات
@@ -15446,6 +15436,9 @@ if tk is not None:
             for _sp in (sp_b, sp_g, sp_w, sp_ob, sp_ow):
                 try:
                     _sp.config(command=lv_spin)
+                    _sp.bind("<Return>", lambda e: lv_spin())     # الكتابة بالإيد برضه بتحدّث المعاينة
+                    _sp.bind("<FocusOut>", lambda e: lv_spin())
+                    _sp.bind("<KeyRelease>", lambda e: lv_spin())
                 except Exception:
                     pass
             sync_lv_vars()
@@ -15465,7 +15458,7 @@ if tk is not None:
             def keep_cfg():
                 self.enh_cfg.update(sharp=int(v_sharp.get()), paper=int(v_paper.get()),
                                     gamma=int(v_gamma.get()), despeckle=int(v_spec.get()),
-                                    ink=int(v_ink.get()), crop=int(v_crop.get()), mode="gray",
+                                    ink=int(v_ink.get()), crop=int(v_crop.get()), mode="color",
                                     lv=[list(t) for t in state["lv"]],
                                     lv_out=[float(x) for x in state["lvout"]], ver=ENH_VER)
                 if state["rects"]:
