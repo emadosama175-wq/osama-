@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "257"
+VERSION = "258"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -724,90 +724,180 @@ _X3 = [min(255, i * 3) for i in range(256)]
 
 # إعدادات التحسين الافتراضية: صفحة سكان عادية تطلع منها ورقة بيضا والكلام غامق وواضح.
 # كل قيمة ليها شريط في نافذة التحسين، فتقدر ترجّع أي واحدة للشكل القديم بإيدك.
-ENH_DEFAULT = dict(sharp=85, paper=246, gamma=135, despeckle=50, ink=30, crop=100, mode="color")
+ENH_VER = 2
+ENH_CH = ("RGB", "R", "G", "B")
+# إعدادات مستويات جاهزة: (الاسم، أسود، جاما، أبيض) — بتتحط على القناة المختارة
+ENH_PRESETS = (("زي الأصل", 0, 1.0, 255), ("فاتح", 20, 1.15, 235), ("غامق", 55, 0.85, 220),
+               ("حبر تقيل", 75, 0.75, 210), ("تباين عالي", 60, 1.30, 200))
+ENH_DEFAULT = dict(sharp=0, paper=0, gamma=0, despeckle=0, ink=0, crop=0, mode="gray",
+                   lv=[[0, 1.0, 255], [0, 1.0, 255], [0, 1.0, 255], [0, 1.0, 255]],
+                   lv_out=[0, 255], ver=ENH_VER)
+
+
+def _lv_norm(lv):
+    """مستويات (أسود، جاما، أبيض) لأربع قنوات: RGB و R و G و B، بقيم مضمونة."""
+    out = []
+    src = lv if isinstance(lv, (list, tuple)) else []
+    for i in range(4):
+        t = src[i] if i < len(src) and isinstance(src[i], (list, tuple)) and len(src[i]) >= 3 else (0, 1.0, 255)
+        try:
+            b, g, w = float(t[0]), float(t[1]), float(t[2])
+        except Exception:
+            b, g, w = 0.0, 1.0, 255.0
+        b = max(0.0, min(254.0, b))
+        w = max(b + 1.0, min(255.0, w))
+        g = max(0.10, min(9.99, g))
+        out.append([round(b, 1), round(g, 3), round(w, 1)])
+    return out
+
+
+def _lv_out_norm(o):
+    try:
+        a, b = float(o[0]), float(o[1])
+    except Exception:
+        a, b = 0.0, 255.0
+    return [max(0.0, min(255.0, a)), max(0.0, min(255.0, b))]
+
+
+def _lv_is_id(b, g, w):
+    return abs(b) < 0.01 and abs(g - 1.0) < 0.002 and abs(w - 255.0) < 0.01
+
+
+def _lv_identity(lv, out):
+    if _lv_out_norm(out) != [0.0, 255.0]:
+        return False
+    return all(_lv_is_id(*t) for t in _lv_norm(lv))
+
+
+def _lv_lut(b, g, w, ob=0, ow=255):
+    """جدول 256 زي فوتوشوب: أسود/جاما/أبيض، والجاما أقل من 1 بتغمّق النص وأكبر من 1 بتفتّحه."""
+    x = np.arange(256, dtype=np.float32)
+    b = max(0.0, min(254.0, float(b)))
+    w = max(b + 1.0, min(255.0, float(w)))
+    g = max(0.10, min(9.99, float(g)))
+    y = np.clip((x - b) / (w - b), 0.0, 1.0) ** (1.0 / g)
+    y = float(ob) + (float(ow) - float(ob)) * y
+    return np.clip(y, 0, 255).astype(np.uint8)
+
+
+def _lv_luts(lv, out):
+    """3 جداول (R, G, B) أو (None, None, None) لو المستويات زي الأصل."""
+    if not HAS_NP or _lv_identity(lv, out):
+        return None, None, None
+    lv, out = _lv_norm(lv), _lv_out_norm(out)
+    ob, ow = out[0], out[1]
+    base = _lv_lut(lv[0][0], lv[0][1], lv[0][2], ob, ow)
+    luts = []
+    for i in (1, 2, 3):
+        b, g, w = lv[i]
+        luts.append(base if _lv_is_id(b, g, w) else _lv_lut(b, g, w)[base])
+    return luts[0], luts[1], luts[2]
+
+
+def _enh_cfg_load(ec):
+    """إعدادات التحسين المحفوظة. إعداد قديم (v257 وأقدم) بيتحوّل مرة واحدة للمعنى الجديد:
+    كل شريط من 0 (من غير أي تغيير) لـ100، وبنفس التأثير اللي كان تقريبًا."""
+    out = dict(ENH_DEFAULT)
+    out["lv"] = _lv_norm(None)
+    out["lv_out"] = [0, 255]
+    out["mode"] = "gray"
+    out["ver"] = ENH_VER
+    if not isinstance(ec, dict):
+        return out
+
+    def g(k, d=0.0):
+        try:
+            v = ec.get(k, d)
+            return float(100.0 if v is True else (0.0 if v is False else v))
+        except Exception:
+            return float(d)
+
+    def cl(v):
+        return int(round(max(0.0, min(100.0, v))))
+    if ec.get("ver") == ENH_VER:
+        for k in ("sharp", "paper", "gamma", "despeckle", "ink", "crop"):
+            out[k] = cl(g(k, ENH_DEFAULT[k]))
+        out["lv"] = _lv_norm(ec.get("lv"))
+        out["lv_out"] = _lv_out_norm(ec.get("lv_out"))
+    else:      # v257: sharp 0..150، تفتيح الأرضية 200..255، التباين 80..220 (100 = محايد)
+        out["sharp"] = cl(g("sharp", 85) * 1.2 / 1.8)
+        out["paper"] = cl((g("paper", 246) - 200.0) / 55.0 * 100.0)
+        out["gamma"] = cl((g("gamma", 135) - 100.0) / 120.0 * 100.0)
+        out["despeckle"] = cl(g("despeckle", 50))
+        out["ink"] = cl(g("ink", 30))
+        out["crop"] = cl(g("crop", 100))
+    return out
 
 
 def _enh_p(p):
-    """إعدادات التحسين: حدة، وأقصى بياض للورقة، وقوة التباين، وإزالة النقط، والحبر، والنمط."""
+    """إعدادات التحسين. كل شريط من 0 (من غير أي تغيير في الصفحة) لأعلى قيمة مفيدة،
+    والمستويات (أسود/جاما/أبيض + مخرج) بتيجي زي ما هي. بيرجّع 8 قيم."""
     p = p or {}
-    try:
-        sharp = max(0.0, min(2.0, float(p.get("sharp", ENH_DEFAULT["sharp"])) / 100.0 * 1.2))
-    except Exception:
-        sharp = ENH_DEFAULT["sharp"] / 100.0 * 1.2
-    try:
-        paper = max(180.0, min(255.0, float(p.get("paper", ENH_DEFAULT["paper"]))))
-    except Exception:
-        paper = float(ENH_DEFAULT["paper"])
-    try:
-        gamma = max(0.6, min(2.6, float(p.get("gamma", ENH_DEFAULT["gamma"] / 100.0))))
-    except Exception:
-        gamma = ENH_DEFAULT["gamma"] / 100.0
-    dv = p.get("despeckle", ENH_DEFAULT["despeckle"])
-    if isinstance(dv, bool):
-        dv = 100.0 if dv else 0.0
-    try:
-        spec = float(dv)
-    except Exception:
-        spec = float(ENH_DEFAULT["despeckle"])
-    spec = max(0.0, min(100.0, spec))
-    try:
-        ink = max(0.0, min(100.0, float(p.get("ink", ENH_DEFAULT["ink"]))))
-    except Exception:
-        ink = float(ENH_DEFAULT["ink"])
-    ink /= 100.0
-    mode = str(p.get("mode") or "color").strip().lower()
-    if mode not in ("color", "gray"):      # الأبيض والأسود اتشال: أي إعداد محفوظ قديم يبقى رمادي
-        mode = ("gray" if mode in ("bw", "b&w", "b/w", "black", "black & white", "black&white", "mono")
-                else "color")
-    return sharp, paper, gamma, spec, ink, mode
+
+    def num(k, lo, hi):
+        try:
+            v = p.get(k, 0)
+            if isinstance(v, bool):
+                v = 100.0 if v else 0.0
+            return max(lo, min(hi, float(v)))
+        except Exception:
+            return 0.0
+    sharp = num("sharp", 0, 100) / 100.0 * 1.8      # قوة توضيح الحواف
+    paper = num("paper", 0, 100) / 100.0            # قد إيه نشيل الظل ونبيّض الأرضية
+    con = num("gamma", 0, 100) / 100.0              # قوة التباين
+    spec = num("despeckle", 0, 100)                 # إزالة النقط
+    ink = num("ink", 0, 100) / 100.0                # تخنين الحبر
+    return sharp, paper, con, spec, ink, "gray", _lv_norm(p.get("lv")), _lv_out_norm(p.get("lv_out"))
 
 
 def _enhance_pil(img, p=None):
-    """النسخة الاحتياطية (من غير OpenCV): خلفية بيضاء + إزالة الظلال واللون الأصفر."""
-    sharp, paper, gamma, despeckle, ink, mode = _enh_p(p)
-    img = img.convert("RGB")
-    w, h = img.size
-    sw, sh = max(8, w // 8), max(8, h // 8)
-    # 1) لون الورقة المحيطة بكل نقطة (من السطوع) -> نشيل الظل
-    small = img.convert("L").resize((sw, sh), Image.BILINEAR).filter(ImageFilter.MaxFilter(9))
-    gain = small.filter(ImageFilter.GaussianBlur(3)).resize((w, h), Image.BICUBIC).point(_GAIN)
-    cpu_yield()                      # خطوة تقيلة خلصت: الواجهة تاخد دورها
-    chans = []
-    for ch in img.split():
-        c = ImageChops.multiply(ch, gain).point(_X3)
-        # 2) توازن الأبيض: لون الورقة نفسه (غالب الصفحة) يتحول لأبيض في كل قناة
-        hist, acc, p = c.histogram(), 0, 255
-        for v in range(256):
-            acc += hist[v]
-            if acc >= w * h * 0.85:
-                p = max(v, 100)
-                break
-        k = 255.0 / p
-        chans.append(c.point([min(255, int(i * k)) for i in range(256)]))
-        cpu_yield()                  # قناة خلصت (٣ قنوات): نفسح للواجهة
-    out = Image.merge("RGB", chans)
-    # 3) منحنى تباين: الورقة أبيض صريح والحروف أغمق
-    wh = int(max(180, min(254, paper)))
-    lut = [255 if i >= wh else int(255 * (i / float(wh)) ** (gamma * 1.2)) for i in range(256)]
-    out = out.point(lut * 3)
-    cpu_yield()
-    if mode == "gray":
-        out = out.convert("L").convert("RGB")
-    elif mode == "bw":
-        out = out.convert("L").point(lambda v: 255 if v > 140 else 0).convert("RGB")
-    if despeckle > 0:
-        out = out.filter(ImageFilter.MedianFilter(5 if despeckle > 55 else 3))
-        cpu_yield()                  # إزالة النقط أبطأ خطوة
-    if ink > 0.02:                   # حبر أكتر: الحروف تتخن شوية (أغمق حوالين الحرف)
-        thick = out.filter(ImageFilter.MinFilter(3))
-        out = Image.blend(out, thick, min(0.55, ink * 0.55))
+    """نسخة احتياطية (من غير OpenCV): نفس معنى الشرايين، وصفر = الصفحة زي ما هي."""
+    sharp, paper, con, spec, ink, mode, lv, lv_out = _enh_p(p)
+    src = img.convert("RGB")
+    lut_r, lut_g, lut_b = _lv_luts(lv, lv_out)
+    if (sharp < 0.02 and paper <= 0.001 and con <= 0.001 and spec <= 0
+            and ink <= 0.02 and lut_r is None):
+        return src.convert("L").convert("RGB")
+    w, h = src.size
+    out = src
+    if paper > 0.001:
+        sw, sh = max(8, w // 8), max(8, h // 8)
+        small = out.convert("L").resize((sw, sh), Image.BILINEAR).filter(ImageFilter.MaxFilter(9))
+        gain = small.filter(ImageFilter.GaussianBlur(3)).resize((w, h), Image.BICUBIC).point(_GAIN)
+        cpu_yield()
+        chans = []
+        for ch in out.split():
+            c = ImageChops.multiply(ch, gain).point(_X3)
+            hist, acc, pv = c.histogram(), 0, 255
+            for v in range(256):
+                acc += hist[v]
+                if acc >= w * h * 0.85:
+                    pv = max(v, 100)
+                    break
+            kk = 255.0 / pv
+            chans.append(c.point([min(255, int(i * kk)) for i in range(256)]))
+            cpu_yield()
+        out = Image.blend(out, Image.merge("RGB", chans), paper)
+    if con > 0.001:
+        black, white = 45.0 * con, 255.0 - 40.0 * con
+        lut = [min(255, max(0, int(round(255.0 * min(1.0, max(0.0, (i - black) / (white - black)))
+                                         ** (1.0 + 1.2 * con))))) for i in range(256)]
+        out = out.point(lut * 3)
+    if lut_r is not None:
+        r, g, b = out.split()
+        out = Image.merge("RGB", (r.point(list(lut_r)), g.point(list(lut_g)), b.point(list(lut_b))))
+    if paper > 0.001:
+        hi = int(255 - round(13 * paper))
+        out = out.point([255 if i >= hi else i for i in range(256)] * 3)
+    if spec > 0:
+        out = out.filter(ImageFilter.MedianFilter(5 if spec > 55 else 3))
+        cpu_yield()
+    if ink > 0.02:
+        out = Image.blend(out, out.filter(ImageFilter.MinFilter(3)), min(0.55, ink * 0.55))
         cpu_yield()
     if sharp > 0.02:
         out = out.filter(ImageFilter.UnsharpMask(radius=1.5, percent=int(60 + sharp * 55), threshold=2))
-    # الورقة بيضا صريحة: أي درجة قريبة من بياض الورقة تبقى أبيض (الأرضية الرمادي/المصفر تختفي)
-    hi = int(max(200, min(253, round(paper * 0.985))))
-    out = out.point([255 if i >= hi else i for i in range(256)] * 3)
-    return out
+    return out.convert("L").convert("RGB")
 
 
 def _enhance_cv(img, dpi=None, p=None):
@@ -815,78 +905,98 @@ def _enhance_cv(img, dpi=None, p=None):
     1) نقدّر إضاءة الورقة في كل نقطة (من نسخة مصغرة) ونشيل الظلال والإضاءة المش متساوية،
     2) نوازن لون الورقة (المصفر) مرة واحدة على الصفحة كلها من غير ما نبوّظ ألوان الصور والمربعات الغامقة،
     3) نضبط المستويات: الورقة أبيض صريح والحبر أغمق، 4) نوضّح حواف الحروف حسب دقة الصورة."""
-    sharp, paper_w, gamma, despeckle, ink, mode = _enh_p(p)
+    sharp, paper, con, spec, ink, mode, lv, lv_out = _enh_p(p)
+    lut_r, lut_g, lut_b = _lv_luts(lv, lv_out)
+    if (sharp < 0.02 and paper <= 0.001 and con <= 0.001 and spec <= 0
+            and ink <= 0.02 and lut_r is None):
+        _g = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2GRAY)
+        return Image.fromarray(cv2.cvtColor(_g, cv2.COLOR_GRAY2RGB))   # صفر = الصفحة زي ما هي
     rgb = np.array(img.convert("RGB"))
     h, w = rgb.shape[:2]
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     del rgb
-    # ---- 1) إضاءة الورقة: closing (يمسح الحروف الرفيعة) على نسخة صغيرة
-    k = min(1.0, 900.0 / max(h, w))
-    small = cv2.resize(bgr, (max(16, int(w * k)), max(16, int(h * k))), interpolation=cv2.INTER_AREA)
-    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    p92 = float(np.percentile(gray, 92))
-    if p92 < 100 or float(np.mean(gray > 0.85 * p92)) < 0.15:
-        return img.convert("RGB")                  # مفيش ورقة فاتحة واضحة (صورة فوتوغرافية/غامقة): ما نبوّظهاش
-    ks = max(9, int(max(small.shape[:2]) * 0.03)) | 1
-    se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ks, ks))
-    med = cv2.medianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, se), ks | 1)
-    bgl = cv2.GaussianBlur(med, (0, 0), ks / 2.5)
-    paper = max(60.0, float(np.percentile(bgl, 92)))
-    # مربعات/صور غامقة بحواف حادة: مش ظل، فنسيبها زي ما هي (الظل بيتدرج بنعومة، والمربع له حافة حادة)
-    # مربعات/صور غامقة جدًا (أغمق بكتير من أي ظل): نسيبها زي ما هي بدل ما تتحول لأزرق/رمادي فاتح
-    cand = (med < paper * 0.30).astype(np.uint8)
-    cnt, lab, stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
-    keep = np.zeros_like(cand)
-    tiny = max(30, int(0.002 * cand.size))
-    for i in range(1, cnt):
-        if stats[i, cv2.CC_STAT_AREA] >= tiny:
-            keep[lab == i] = 1
-    hole = None
-    if keep.any():       # الإضاءة جوه المربع الغامق نقدّرها من الورق حواليه، فيطلع بلونه الحقيقي والكلام فيه أبيض
-        hole = cv2.dilate(keep, se) * 255
-        if int(np.count_nonzero(hole)) < hole.size * 0.9:
-            bgl = cv2.GaussianBlur(cv2.inpaint(bgl, hole, 5, cv2.INPAINT_TELEA), (0, 0), ks / 2.5)
-        else:
-            bgl[:] = int(paper)
-            hole = None
-    bgl = np.maximum(bgl, int(paper * 0.42))        # حد أدنى للمناطق الغامقة الباقية
-    bgl = cv2.resize(bgl, (w, h), interpolation=cv2.INTER_CUBIC)
-    # ---- 2) خريطة إضاءة الورقة لكل قناة على حدة (RGB)، بنفس خطوات الرمادي بالظبط.
-    # الإضاءة والميل والصفرة كلهم جوه الخريطة دي، فالقسمة عليها بترجّع كل قناة لبياضها
-    # في كل نقطة: الأرضية تطلع مستوية بيضا صريحة، ومفيش كريمي ولا رمادي فاضل، والحبر يفضل غامق.
-    ch_maps = []
-    for _ch in cv2.split(small):
-        _cm = cv2.medianBlur(cv2.morphologyEx(_ch, cv2.MORPH_CLOSE, se), ks | 1)
-        _cg = cv2.GaussianBlur(_cm, (0, 0), ks / 2.5)
-        if hole is not None:
-            _cg = cv2.GaussianBlur(cv2.inpaint(_cg, hole, 5, cv2.INPAINT_TELEA), (0, 0), ks / 2.5)
-        _cg = np.maximum(_cg, float(np.percentile(_cg, 92)) * 0.42)
-        ch_maps.append(cv2.resize(_cg, (w, h), interpolation=cv2.INTER_CUBIC))
-    chans = [cv2.divide(c, cm, scale=float(paper_w), dtype=cv2.CV_8U)
-             for c, cm in zip(cv2.split(bgr), ch_maps)]
-    del bgr, bgl, ch_maps
-    out = cv2.merge(chans)
-    del chans
-    # ---- 3) مستويات: الورقة أبيض والحبر أغمق (gamma خفيف يغمّق أنصاف الدرجات فيبان الكلام)
-    g2 = cv2.cvtColor(cv2.resize(out, (max(16, int(w * k)), max(16, int(h * k))), interpolation=cv2.INTER_AREA),
-                      cv2.COLOR_BGR2GRAY)
-    black = float(np.clip(np.percentile(g2, 0.4), 0, 110))
-    white = paper_w
-    if white - black < 25:
-        white = black + 25
-    x = np.arange(256, dtype=np.float32)
-    lut = (255.0 * np.clip((x - black) / (white - black), 0, 1) ** gamma).astype(np.uint8)
-    cv2.LUT(out, lut, dst=out)
+    out = bgr
+    if paper > 0.001:
+        # ---- 1) إضاءة الورقة: closing (يمسح الحروف الرفيعة) على نسخة صغيرة
+        k = min(1.0, 900.0 / max(h, w))
+        small = cv2.resize(bgr, (max(16, int(w * k)), max(16, int(h * k))), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        p92 = float(np.percentile(gray, 92))
+        if p92 < 100 or float(np.mean(gray > 0.85 * p92)) < 0.15:
+            return img.convert("RGB")                  # مفيش ورقة فاتحة واضحة (صورة فوتوغرافية/غامقة): ما نبوّظهاش
+        ks = max(9, int(max(small.shape[:2]) * 0.03)) | 1
+        se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ks, ks))
+        med = cv2.medianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, se), ks | 1)
+        bgl = cv2.GaussianBlur(med, (0, 0), ks / 2.5)
+        paper_lvl = max(60.0, float(np.percentile(bgl, 92)))
+        # مربعات/صور غامقة بحواف حادة: مش ظل، فنسيبها زي ما هي (الظل بيتدرج بنعومة، والمربع له حافة حادة)
+        # مربعات/صور غامقة جدًا (أغمق بكتير من أي ظل): نسيبها زي ما هي بدل ما تتحول لأزرق/رمادي فاتح
+        cand = (med < paper_lvl * 0.30).astype(np.uint8)
+        cnt, lab, stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
+        keep = np.zeros_like(cand)
+        tiny = max(30, int(0.002 * cand.size))
+        for i in range(1, cnt):
+            if stats[i, cv2.CC_STAT_AREA] >= tiny:
+                keep[lab == i] = 1
+        hole = None
+        if keep.any():       # الإضاءة جوه المربع الغامق نقدّرها من الورق حواليه، فيطلع بلونه الحقيقي والكلام فيه أبيض
+            hole = cv2.dilate(keep, se) * 255
+            if int(np.count_nonzero(hole)) < hole.size * 0.9:
+                bgl = cv2.GaussianBlur(cv2.inpaint(bgl, hole, 5, cv2.INPAINT_TELEA), (0, 0), ks / 2.5)
+            else:
+                bgl[:] = int(paper_lvl)
+                hole = None
+        bgl = np.maximum(bgl, int(paper_lvl * 0.42))        # حد أدنى للمناطق الغامقة الباقية
+        bgl = cv2.resize(bgl, (w, h), interpolation=cv2.INTER_CUBIC)
+        # ---- 2) خريطة إضاءة الورقة لكل قناة على حدة (RGB)، بنفس خطوات الرمادي بالظبط.
+        # الإضاءة والميل والصفرة كلهم جوه الخريطة دي، فالقسمة عليها بترجّع كل قناة لبياضها
+        # في كل نقطة: الأرضية تطلع مستوية بيضا صريحة، ومفيش كريمي ولا رمادي فاضل، والحبر يفضل غامق.
+        ch_maps = []
+        for _ch in cv2.split(small):
+            _cm = cv2.medianBlur(cv2.morphologyEx(_ch, cv2.MORPH_CLOSE, se), ks | 1)
+            _cg = cv2.GaussianBlur(_cm, (0, 0), ks / 2.5)
+            if hole is not None:
+                _cg = cv2.GaussianBlur(cv2.inpaint(_cg, hole, 5, cv2.INPAINT_TELEA), (0, 0), ks / 2.5)
+            _cg = np.maximum(_cg, float(np.percentile(_cg, 92)) * 0.42)
+            ch_maps.append(cv2.resize(_cg, (w, h), interpolation=cv2.INTER_CUBIC))
+        chans = [cv2.divide(c, cm, scale=252.0, dtype=cv2.CV_8U)
+                 for c, cm in zip(cv2.split(bgr), ch_maps)]
+        del bgl, ch_maps
+        full = cv2.merge(chans)
+        del chans
+        if paper >= 0.999:
+            out = full
+        else:      # الشريط بيحدد قد إيه نشيل الظل: 0 = الصفحة زي ما هي، 100 = تشيله كله
+            out = cv2.addWeighted(bgr, 1.0 - paper, full, paper, 0)
+        del full, bgr
+    # ---- 3) التباين: نقطة سودة ونقطة بيضا حسب الشريط (0 = من غير أي تغيير)
+    if con > 0.001:
+        black = 45.0 * con
+        white = 255.0 - 40.0 * con
+        x = np.arange(256, dtype=np.float32)
+        lut = (255.0 * np.clip((x - black) / (white - black), 0, 1)
+               ** (1.0 + 1.2 * con)).astype(np.uint8)
+        cv2.LUT(out, lut, dst=out)
+        del x, lut
+    # ---- 3a) المستويات: أسود/جاما/أبيض لكل قناة زي فوتوشوب، والمخرج كمان
+    if lut_r is not None:
+        _ch3 = cv2.split(out)
+        cv2.LUT(_ch3[0], lut_b, dst=_ch3[0])
+        cv2.LUT(_ch3[1], lut_g, dst=_ch3[1])
+        cv2.LUT(_ch3[2], lut_r, dst=_ch3[2])
+        out = cv2.merge(_ch3)
+        del _ch3
     # ---- 3b) الورقة بيضا صريحة: بعد القسمة الأرضية بقت مستوية على بياض الورقة،
     #      فأي درجة قريبة من البياض ده بتبقى أبيض صريح (مفيش رمادي فاتح ولا كريمي فاضل).
     #      الحبر ما بيتأثرش: الأسود × أي حاجة = أسود، والحروف الغامقة تحت الحد بكتير.
-    try:
-        _hi = int(min(252, max(200, round(white * 0.96))))
-        out[out >= _hi] = 255
-    except Exception:
-        pass
-    if despeckle > 0:
-        out = cv2.medianBlur(out, 5 if despeckle > 55 else 3)
+    if paper > 0.001:      # بياض الورقة نفسه بس، ومفيش أي حبر بيتقص
+        try:
+            _hi = int(255 - round(13 * paper))
+            out[out >= _hi] = 255
+        except Exception:
+            pass
+    if spec > 0:
+        out = cv2.medianBlur(out, 5 if spec > 55 else 3)
     # ---- 4) الحبر: الحروف تتخن شوية (المناطق الغامقة تكبر) وتغمق أنصاف درجاتها.
     #      الورق الأبيض ما بيتأثرش، فالأرضية تفضل بيضا والحبر يبان أتقل.
     if ink > 0.02:
@@ -964,6 +1074,22 @@ def _ink_mask(gray):
                                  cv2.THRESH_BINARY_INV, 25, 12)
 
 
+def _text_mask(gray):
+    """حبر الكلام بس: نشيل الكتل الكبيرة (أرضية المكتب، خلفية غامقة، كعب الكتاب)
+    عشان «الحبر» اللي بنحميه ونقيسه يبقى الكلام، مش الخلفية."""
+    ink = _ink_mask(gray)
+    try:
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+        big = max(80, int(0.004 * ink.size))
+        out = np.zeros_like(ink)
+        for i in range(1, n):
+            if stats[i, cv2.CC_STAT_AREA] <= big:
+                out[lab == i] = 255
+        return out if np.count_nonzero(out) > 0 else ink
+    except Exception:
+        return ink
+
+
 def _contains_ink(quad, ink):
     """نسبة الكلام الموجود جوه المستطيل (المستطيل الصح لازم يشمل الكتابة كلها تقريباً)."""
     total = int(np.count_nonzero(ink))
@@ -973,6 +1099,92 @@ def _contains_ink(quad, ink):
     c = quad.mean(axis=0)
     cv2.fillConvexPoly(m, (c + (quad - c) * 1.03).astype("int32"), 255)
     return float(np.count_nonzero(cv2.bitwise_and(ink, m))) / total
+
+
+def _ink_box(ink):
+    """أول وآخر بكسل فيه حبر: (x0, y0, x1, y1) أو None لو الصفحة فاضية."""
+    if ink is None:
+        return None
+    ys, xs = np.where(ink > 0)
+    if not len(xs):
+        return None
+    return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+
+
+def _ink_stats(ink):
+    """مكوّنات الحبر مرة واحدة: (label, مساحة كل مكوّن, المكوّنات اللي تتحسب, العدد)."""
+    n, lab, st, _ = cv2.connectedComponentsWithStats((ink > 0).astype(np.uint8), connectivity=8)
+    tot = st[:, cv2.CC_STAT_AREA].astype(np.int64)
+    ok = np.array([i for i in range(1, n) if tot[i] >= 8], dtype=np.int64)
+    return lab, tot, ok, n
+
+
+def _quad_cuts(quad, shape, lab, tot, ok, nlab):
+    """هل المستطيل بيقطع أي سطر/كلمة نصها جوه ونصها بره؟ (ده بالظبط «بيقص الكلام»)"""
+    h, w = shape
+    if not len(ok):
+        return False
+    m = np.zeros((h, w), np.uint8)
+    cv2.fillConvexPoly(m, np.round(quad).astype("int32"), 255)
+    sub = lab[m > 0]
+    if not sub.size:
+        return False
+    ins = np.bincount(sub, minlength=nlab)
+    v = ins[ok]
+    return bool(np.any((v > 0) & (v < tot[ok])))
+
+
+def _grow_quad(quad, shape, lab, tot, ok, nlab, tries=30):
+    """نكبّر المستطيل لحد ما ما يقطعش كلام. لو مش ممكن: None (يعني من غير قص خالص)."""
+    if not _quad_cuts(quad, shape, lab, tot, ok, nlab):
+        return quad
+    h, w = shape
+    c = quad.mean(axis=0)
+    q = quad.astype("float32").copy()
+    for _ in range(tries):
+        q = (c + (q - c) * 1.05).astype("float32")
+        q[:, 0] = np.clip(q[:, 0], 0, w - 1)
+        q[:, 1] = np.clip(q[:, 1], 0, h - 1)
+        if not _quad_cuts(q, shape, lab, tot, ok, nlab):
+            return q
+        if (q[:, 0].min() <= 0.5 and q[:, 0].max() >= w - 1.5
+                and q[:, 1].min() <= 0.5 and q[:, 1].max() >= h - 1.5):
+            break
+    return None
+
+
+def _quad_has_box(quad, box, shape, pad=0):
+    """المستطيل بيشمل صندوق الحبر كله؟ (الضلع نفسه بيتقاس بنفس النقاط اللي بتتقص)"""
+    if box is None:
+        return True
+    h, w = shape
+    m = np.zeros((h, w), np.uint8)
+    cv2.fillConvexPoly(m, np.round(quad).astype("int32"), 255)
+    x0, y0, x1, y1 = box
+    x0 = max(0, x0 - pad); y0 = max(0, y0 - pad)
+    x1 = min(w - 1, x1 + pad); y1 = min(h - 1, y1 + pad)
+    pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    return all(m[min(h - 1, max(0, int(y))), min(w - 1, max(0, int(x)))] for x, y in pts)
+
+
+def _fit_quad_to_ink(quad, ink, shape, pad=3):
+    """القص عمره ما يطلع من جوّه الكلام: لو المستطيل بيقص حبر نكبّره لحد ما يشيله كله.
+    (الافتراض الغلط القديم: مستطيل بيغطي ٦٠٪ من الحبر كان يعتبر صح)"""
+    box = _ink_box(ink)
+    if box is None:
+        return quad
+    if _quad_has_box(quad, box, shape, pad):
+        return quad
+    c = quad.mean(axis=0)
+    q = quad.astype("float32").copy()
+    for _ in range(40):
+        q = (c + (q - c) * 1.04).astype("float32")
+        if _quad_has_box(q, box, shape, pad):
+            break
+    h, w = shape
+    q[:, 0] = np.clip(q[:, 0], 0, w - 1)
+    q[:, 1] = np.clip(q[:, 1], 0, h - 1)
+    return q
 
 
 def _edge_support(quad, edge, shape):
@@ -991,7 +1203,7 @@ def _edge_support(quad, edge, shape):
     return hit / float(max(tot, 1))
 
 
-def _quad_score(quad, shape, cnt_area, ink=None, edge=None):
+def _quad_score(quad, shape, cnt_area, ink=None, edge=None, ist=None):
     h, w = shape
     qa = cv2.contourArea(quad)
     frac = qa / float(w * h)
@@ -1009,11 +1221,9 @@ def _quad_score(quad, shape, cnt_area, ink=None, edge=None):
     score = (frac ** 0.5) * min(1.0, cnt_area / max(qa, 1.0))
     if edge is not None:
         score *= _edge_support(quad, edge, (h, w)) ** 2
-    if ink is not None:
-        keep = _contains_ink(quad, ink)
-        if keep < 0.6:
+    if ist is not None:
+        if _quad_cuts(quad, (h, w), *ist):    # مستطيل بيقطع كلام = مستطيل غلط، مهما كان شكله
             return 0.0
-        score *= keep ** 4
     return score
 
 
@@ -1066,7 +1276,8 @@ def _find_paper_quad(bgr):
         edges = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)), iterations=2)
         cs, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
         cands += sorted(cs, key=cv2.contourArea, reverse=True)[:5]
-    ink = _ink_mask(gray)
+    ink = _text_mask(gray)
+    ist = _ink_stats(ink)
     sob = cv2.GaussianBlur(gray, (5, 5), 0)
     mag = cv2.magnitude(cv2.Sobel(sob, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(sob, cv2.CV_32F, 0, 1, ksize=3))
     edge = cv2.dilate((mag > 14).astype("uint8"), np.ones((7, 7), np.uint8))
@@ -1075,12 +1286,12 @@ def _find_paper_quad(bgr):
         if cv2.contourArea(c) < 0.15 * w * h:
             continue
         q = _quad_from_contour(c)
-        sc = _quad_score(q, (h, w), cv2.contourArea(c), ink, edge)
+        sc = _quad_score(q, (h, w), cv2.contourArea(c), ink, edge, ist)
         if sc > best_s:
             best, best_s = q, sc
     if best_s < 0.3:
         q = _content_quad(ink, (h, w))
-        if q is not None and _quad_score(q, (h, w), cv2.contourArea(q), ink) > 0:
+        if q is not None and _quad_score(q, (h, w), cv2.contourArea(q), ink, None, ist) > 0:
             return q
     return best
 
@@ -1162,7 +1373,11 @@ def _detect_fix(bgr, pw, ph):
     else:
         c = quad.mean(axis=0)
         quad = c + (quad - c) * 0.994                 # نشيل خط ظل حافة الورقة
-        quad = _refine_quad(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), quad.astype("float32"))
+        _g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        quad = _refine_quad(_g, quad.astype("float32"))
+        quad = _grow_quad(quad, (h, w), *_ink_stats(_text_mask(_g)))
+        if quad is None:          # مستحيل نكبّره من غير ما يقطع كلام: من غير قص أحسن
+            return None
     sx, sy = pw / float(w), ph / float(h)
     quad = (quad * np.array([sx, sy], dtype="float32")).astype("float32")
     tl, tr, br, bl = quad
@@ -1176,7 +1391,7 @@ def _detect_fix(bgr, pw, ph):
             lo = hi / r
             cw, ch = (hi, lo) if cw >= ch else (lo, hi)
             break
-    return dict(quad=quad, size=(float(cw), float(ch)), kind=kind)
+    return dict(quad=quad, size=(float(cw), float(ch)), kind=kind, pw=float(pw), ph=float(ph))
 
 
 def scan_fix(doc, index):
@@ -1210,6 +1425,37 @@ def scan_fix(doc, index):
         return None
 
 
+def _crop_amount(fx, crop):
+    """«قص الحواف»: 0 = من غير قص خالص، 100 = قص على حدود الورقة اللي اتلقطت،
+    واللي بينهم بينوّس المستطيل بين الصفحة كلها والمستطيل الصح (عمره ما يزيد عن الصح)."""
+    if not fx:
+        return fx
+    try:
+        k = max(0.0, min(1.0, float(crop) / 100.0))
+    except Exception:
+        k = 1.0
+    if k >= 0.999:
+        return fx
+    try:
+        q = np.asarray(fx["quad"], dtype="float32")
+        pw, ph = float(fx.get("pw") or 0.0), float(fx.get("ph") or 0.0)
+        if pw <= 1 or ph <= 1 or q.shape != (4, 2):
+            return fx
+        page = np.array([[0, 0], [pw, 0], [pw, ph], [0, ph]], dtype="float32")
+        q2 = (page + (q - page) * k).astype("float32")
+        tl, tr, br, bl = q2
+        cw = (np.linalg.norm(tr - tl) + np.linalg.norm(br - bl)) / 2.0
+        ch = (np.linalg.norm(bl - tl) + np.linalg.norm(br - tr)) / 2.0
+        if cw < 20 or ch < 20:
+            return fx
+        out = dict(fx)
+        out["quad"] = q2
+        out["size"] = (float(cw), float(ch))
+        return out
+    except Exception:
+        return fx
+
+
 def effective_sizes(doc, sizes, pages, S):
     """مقاسات الصفحات بعد القص (للصفحات المتصورة فقط ولو التحسين شغال)."""
     if not (S.get("enhance") and HAS_CV):
@@ -1218,7 +1464,7 @@ def effective_sizes(doc, sizes, pages, S):
     for p in pages:
         if p is None:
             continue
-        fx = scan_fix(doc, p)
+        fx = _crop_amount(scan_fix(doc, p), S.get("enhance_crop", 100))
         if fx:
             out[p] = fx["size"]
     return out
@@ -1279,6 +1525,13 @@ def _trim_paper(img, max_frac=0.28):
         right = w - 1
         while right > w - 1 - ml and colf[right] > 0.55:
             right -= 1
+        ib = _ink_box(_text_mask(arr))    # الحواف الغامقة تتشال، بس عمرها ما تدخل في الكلام
+        if ib is not None:
+            mg = max(2, int(min(h, w) * 0.006))
+            top = min(top, max(0, ib[1] - mg))
+            bot = max(bot, min(h - 1, ib[3] + mg))
+            left = min(left, max(0, ib[0] - mg))
+            right = max(right, min(w - 1, ib[2] + mg))
         if right - left < w * 0.55 or bot - top < h * 0.55:
             return img
         if (top, left, bot, right) == (0, 0, h - 1, w - 1):
@@ -1311,38 +1564,43 @@ def _straighten_page(img, max_deg=6.0):
                 best_ang, best_sc = a, s
         if not best_ang:
             return img
-        return img.rotate(best_ang, resample=Image.BICUBIC, expand=False, fillcolor="white")
+        rot = img.rotate(best_ang, resample=Image.BICUBIC, expand=False, fillcolor="white")
+        try:
+            n0 = int(np.count_nonzero(_ink_mask(cv2.cvtColor(np.array(img.convert("RGB")),
+                                                             cv2.COLOR_RGB2GRAY))))
+            n1 = int(np.count_nonzero(_ink_mask(cv2.cvtColor(np.array(rot.convert("RGB")),
+                                                             cv2.COLOR_RGB2GRAY))))
+            if n1 < n0 - max(20, int(0.002 * n0)):    # اللف قص حبر: نلف على لوحة أكبر
+                return img.rotate(best_ang, resample=Image.BICUBIC, expand=True, fillcolor="white")
+        except Exception:
+            pass
+        return rot
     except Exception:
         return img
 
 
-def enhanced_page_image(doc, index, sc, crop=100, rect=None, prm=None, after=True):
+def enhanced_page_image(doc, index, sc, crop=0, rect=None, prm=None, after=True, ret_src=False):
     """صفحة واحدة بعد التحسين، بنفس ترتيب مسار الطباعة بالظبط:
     قص الورقة (warp)، شيل الحواف الغامقة، تعديل الميل، «قص أكتر»، التحديد اليدوي، وبعدين التحسين.
     نافذة التحسين و«حفظ نسخة» بيستعملوا الدالة دي، فاللي بيتحفظ زي اللي بيتطبع بالظبط."""
     img = render_page(doc[index], sc, None, False)
     if crop > 0:
         try:
-            fx = scan_fix(doc, index)
+            fx = _crop_amount(scan_fix(doc, index), crop)
             if fx:
                 img = warp_page(img, fx, sc)
                 img = _trim_paper(img)
                 img = _straighten_page(img)
-                if crop > 1:                     # «قص أكتر»: شريط زيادة بسيط
-                    m = min(0.008, 0.00008 * crop)
-                    iw, ih = img.size
-                    dx, dy = int(iw * m), int(ih * m)
-                    if dx or dy:
-                        img = img.crop((dx, dy, iw - dx, ih - dy))
             elif page_is_scan(doc[index]):
                 img = _trim_paper(img)           # الحواف الغامقة حتى لو القص التلقائي مش لاقي حدود
         except Exception:
             pass
     if rect:
         img = crop_norm(img, rect)               # التحديد اليدوي للصفحة دي
+    src = img                                  # الصفحة قبل التحسين (للهيستوجرام والقطّارات)
     if after:
         img = enhance_image(img, dpi=sc * 72.0, p=prm)
-    return img
+    return (img, src) if ret_src else img
 
 
 def enhanced_target_path(path):
@@ -1628,7 +1886,7 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=Non
         page = doc[pl["page"]]
         _crop = S.get("enhance_crop", 100)
         _crop = (100.0 if _crop is True else (0.0 if _crop is False else float(_crop or 0)))
-        fx = scan_fix(doc, pl["page"]) if (S.get("enhance") and _crop > 0) else None
+        fx = _crop_amount(scan_fix(doc, pl["page"]), _crop) if (S.get("enhance") and _crop > 0) else None
         _ss = (_ss_factor(pl["w"], pl["h"])
                if (ss and S.get("enhance") and (fx or page_is_scan(page))) else 1.0)
         _sc = pl["sc"] * _ss   # المعاينة بترسم أعلى وتنعّم في الآخر، عشان التحسين يبقى زي الطباعة
@@ -1636,12 +1894,6 @@ def render_sheet(doc, sheet, geo, S, page_renderer=None, number=False, stats=Non
             tile = warp_page(page_renderer(page, _sc, None, S["markups"]), fx, _sc)
             tile = _trim_paper(tile)                 # الحواف الغامقة الزايدة
             tile = _straighten_page(tile)            # الميل اللي فاضل
-            if _crop > 1:                            # «قص أكتر»: شريط زيادة بسيط
-                _m = min(0.008, 0.00008 * _crop)
-                _tw, _th = tile.size
-                _dx, _dy = int(_tw * _m), int(_th * _m)
-                if _dx or _dy:
-                    tile = tile.crop((_dx, _dy, _tw - _dx, _th - _dy))
             if pl["clip"]:
                 tile = tile.crop(tuple(int(round(v * _sc)) for v in pl["clip"]))
             if stats is not None:
@@ -8900,18 +9152,7 @@ if tk is not None:
                                                    for _p, _v in _d.items() if len(_v) == 4}
             except Exception:
                 self.enh_rects = {}
-            ec = self.cfg.get("enh_cfg") if isinstance(self.cfg.get("enh_cfg"), dict) else {}
-            self.enh_cfg = dict(ENH_DEFAULT)
-            for k in list(self.enh_cfg):
-                if k in ec:
-                    try:
-                        v = ec[k]
-                        if k in ("despeckle", "crop"):
-                            self.enh_cfg[k] = 100 if v is True else (0 if v is False else int(round(float(v))))
-                        else:
-                            self.enh_cfg[k] = type(self.enh_cfg[k])(v)
-                    except Exception:
-                        pass
+            self.enh_cfg = _enh_cfg_load(self.cfg.get("enh_cfg"))
             self.tile = 100
             self.f_bold = tkfont.Font(weight="bold", size=9)
             self.f_small = tkfont.Font(size=8)
@@ -10614,15 +10855,16 @@ if tk is not None:
 
         def _enh_params(self):
             c = self.enh_cfg
-            try:
-                gm = float(c.get("gamma", 135)) / 100.0
-            except Exception:
-                gm = 1.35
-            return dict(sharp=float(c.get("sharp", ENH_DEFAULT["sharp"])),
-                        paper=float(c.get("paper", ENH_DEFAULT["paper"])), gamma=gm,
-                        despeckle=float(c.get("despeckle", ENH_DEFAULT["despeckle"]) or 0),
-                        ink=float(c.get("ink", ENH_DEFAULT["ink"]) or 0),
-                        mode=str(c.get("mode", "color")))
+
+            def n(k):
+                try:
+                    v = c.get(k, ENH_DEFAULT[k])
+                    return float(100.0 if v is True else (0.0 if v is False else v))
+                except Exception:
+                    return float(ENH_DEFAULT[k])
+            return dict(sharp=n("sharp"), paper=n("paper"), gamma=n("gamma"),
+                        despeckle=n("despeckle"), ink=n("ink"), mode="gray",
+                        lv=_lv_norm(c.get("lv")), lv_out=_lv_out_norm(c.get("lv_out")))
 
         def _sync_enh(self):
             """الشيك بوكس الداخلي بيتبع الملف المختار: محسّن ولا لأ."""
@@ -14522,8 +14764,10 @@ if tk is not None:
                     rects[int(_k)] = [float(x) for x in _v]
             except Exception:
                 rects = {}
-            state = {"page": min(max(0, int(self.cur) - 1), n_pages - 1), "after": True, "job": None,
+            state = {"page": min(max(0, int(self.cur) - 1), n_pages - 1), "after": False, "job": None,
                      "photo": None, "fit": None, "drag": None, "thumbs": {}, "queue": queue.Queue(),
+                     "lv": _lv_norm(cfg.get("lv")), "lvout": _lv_out_norm(cfg.get("lv_out")),
+                     "lvch": 0, "lsrc": None, "drop": None, "hdrag": None,
                      "rects": rects, "rq": queue.Queue(), "rgen": 0,
                      "wq": queue.Queue(maxsize=1), "stop": False, "src": None}
 
@@ -14553,35 +14797,32 @@ if tk is not None:
             strip = tk.Canvas(strip_box, height=66, bg="#eceff3", highlightthickness=0)
             strip.pack(fill="x")
 
-            v_sharp = tk.IntVar(value=int(cfg.get("sharp", ENH_DEFAULT["sharp"])))
-            v_paper = tk.IntVar(value=int(cfg.get("paper", ENH_DEFAULT["paper"])))
-            v_gamma = tk.IntVar(value=int(cfg.get("gamma", ENH_DEFAULT["gamma"])))
-            v_ink = tk.IntVar(value=int(cfg.get("ink", ENH_DEFAULT["ink"])))
-            try:
-                v_spec = tk.IntVar(value=int(round(float(cfg.get("despeckle", ENH_DEFAULT["despeckle"]) or 0))))
-            except Exception:
-                v_spec = tk.IntVar(value=100)
-            try:
-                v_crop = tk.IntVar(value=int(round(float(cfg.get("crop", 100) or 0))))
-            except Exception:
-                v_crop = tk.IntVar(value=100)
-            _m0 = str(cfg.get("mode", "color") or "color").strip().lower()
-            v_mode = tk.StringVar(value=("gray" if _m0 not in ("color", "gray") else _m0))
+            def _iv(k):
+                try:
+                    v = cfg.get(k, ENH_DEFAULT[k])
+                    return int(round(float(100 if v is True else (0 if v is False else v))))
+                except Exception:
+                    return int(ENH_DEFAULT[k])
+            v_sharp = tk.IntVar(value=_iv("sharp"))      # كل شريط من 0 (من غير تغيير) لـ100
+            v_paper = tk.IntVar(value=_iv("paper"))
+            v_gamma = tk.IntVar(value=_iv("gamma"))
+            v_ink = tk.IntVar(value=_iv("ink"))
+            v_spec = tk.IntVar(value=_iv("despeckle"))
+            v_crop = tk.IntVar(value=_iv("crop"))
 
             def params():
-                try:
-                    gm = max(0.6, min(2.6, float(v_gamma.get()) / 100.0))
-                except Exception:
-                    gm = 1.35
-                return dict(sharp=float(v_sharp.get()), paper=float(v_paper.get()), gamma=gm,
-                            despeckle=float(v_spec.get()), ink=float(v_ink.get()), mode=v_mode.get())
+                return dict(sharp=float(v_sharp.get()), paper=float(v_paper.get()),
+                            gamma=float(v_gamma.get()), despeckle=float(v_spec.get()),
+                            ink=float(v_ink.get()), mode="gray",
+                            lv=[list(t) for t in state["lv"]], lv_out=list(state["lvout"]))
 
             def current_rect():
                 return state["rects"].get(state["page"])
 
             _unset = object()
 
-            def page_image(idx, doc=None, sc=None, crop=None, rect=_unset, after=None, prm=None):
+            def page_image(idx, doc=None, sc=None, crop=None, rect=_unset, after=None, prm=None,
+                           ret_src=False):
                 """صورة الصفحة زي ما هتتطبع: قص الورقة + تعديل الميل + التحديد اليدوي.
                 لو جالها doc من بره بتشتغل على خيط لوحدها (مفيش أي لمسة للواجهة جواها)."""
                 d = doc if doc is not None else self.doc
@@ -14600,9 +14841,10 @@ if tk is not None:
                 # نفس دالة مسار الطباعة و«حفظ نسخة»: مسار واحد بس للتحسين في البرنامج كله
                 return enhanced_page_image(d, idx, sc, crop=crop, rect=rc,
                                            prm=(prm if prm is not None else params()),
-                                           after=(after if after is not None else state["after"]))
+                                           after=(after if after is not None else state["after"]),
+                                           ret_src=ret_src)
 
-            def paint(idx, img):
+            def paint(idx, img, src=None):
                 """يحط الصورة على الكانفس (خيط الواجهة بس)."""
                 cw, chh = max(160, cv.winfo_width()), max(160, cv.winfo_height())
                 w, h = img.size
@@ -14616,6 +14858,9 @@ if tk is not None:
                 cv.create_image(x0, y0, image=state["photo"], anchor="nw")
                 if state["drag"]:
                     cv.create_rectangle(*state["drag"], outline="#2563eb", width=2, dash=(4, 3), tags="sel")
+                if src is not None:
+                    state["lsrc"] = src
+                draw_hist()
                 lb_page.config(text="صفحة %d من %d%s" % (
                     idx + 1, n_pages, "   (عليها تحديد)" if state["rects"].get(idx) else ""))
 
@@ -14623,7 +14868,7 @@ if tk is not None:
                 """يستلم الصورة اللي اتجهزت في الخلفية ويعرضها لو لسه هي المطلوبة."""
                 try:
                     while True:
-                        gen, idx, img, err = state["rq"].get_nowait()
+                        gen, idx, img, err, src = state["rq"].get_nowait()
                         if gen != state.get("rgen") or idx != state["page"]:
                             continue              # اتأخرت: المستخدم بقى على صفحة تانية
                         if img is None:
@@ -14631,7 +14876,7 @@ if tk is not None:
                             cv.create_text(16, 16, anchor="nw", text="مش قادر يعرض الصفحة%s" % (
                                 (": %s" % err) if err else ""))
                         else:
-                            paint(idx, img)
+                            paint(idx, img, src)
                 except queue.Empty:
                     pass
                 except Exception:
@@ -14652,11 +14897,16 @@ if tk is not None:
                     if req is None:
                         break
                     gen, idx, sc, crop, rc, aft, prm = req
-                    img, err = None, None
+                    img, err, src = None, None, None
                     try:
                         if d is None:
                             d = open_doc(state["src"])      # نسخة لوحدنا: مش نلمس ملف المعاينة
-                        img = page_image(idx, doc=d, sc=sc, crop=crop, rect=rc, after=aft, prm=prm)
+                        res = page_image(idx, doc=d, sc=sc, crop=crop, rect=rc, after=aft, prm=prm,
+                                         ret_src=True)
+                        if isinstance(res, tuple):
+                            img, src = res
+                        else:
+                            img = res
                     except Exception as e:
                         err = str(e)
                         if d is not None:
@@ -14665,7 +14915,7 @@ if tk is not None:
                             except Exception:
                                 pass
                             d = None
-                    state["rq"].put((gen, idx, img, err))
+                    state["rq"].put((gen, idx, img, err, src))
                 if d is not None:
                     try:
                         d.close()
@@ -14708,6 +14958,16 @@ if tk is not None:
                     except Exception:
                         pass
                 state["job"] = win.after(280, render)
+
+            def touch(*_a):
+                """أول ما يلمس أي إعداد: التحسين يشتغل على المعاينة. قبل كده الصفحة زي ما هي."""
+                if not state.get("after"):
+                    state["after"] = True
+                    try:
+                        b_prev.config(text="الأصل")
+                    except Exception:
+                        pass
+                schedule()
 
             # ---- شريط الصفحات
             TH_W, TH_H, TH_GAP = 46, 60, 6
@@ -14811,6 +15071,13 @@ if tk is not None:
                         max(0.0, min(1.0, (y - fy0) / float(dh))))
 
             def on_press(e):
+                if state.get("drop"):                 # القطّارة شغالة: ناخد لون النقطة دي
+                    _v = pick_point(e.x, e.y)
+                    _k = state["drop"]
+                    state["drop"] = None
+                    if _v is not None:
+                        apply_pick(_v, _k)
+                    return
                 p = to_img(e.x, e.y)
                 if not p:
                     return
@@ -14872,7 +15139,7 @@ if tk is not None:
                 val = ttk.Label(head, text=str(var.get()), foreground=GRY)
                 val.pack(side="left")
                 sc_ = tk.Scale(box, from_=lo, to=hi, orient="horizontal", variable=var,
-                               showvalue=0, command=schedule, bg=BG, highlightthickness=0,
+                               showvalue=0, command=touch, bg=BG, highlightthickness=0,
                                troughcolor="#e3e7ee", activebackground="#2563eb", width=13,
                                bd=0, sliderrelief="flat", length=250)
                 sc_.pack(fill="x", pady=(1, 0))
@@ -14883,19 +15150,305 @@ if tk is not None:
                 var.trace_add("write", lambda *a: val.config(text=str(var.get())))
                 return sc_
 
-            srow("تفتيح الأرضية", v_paper, 200, 255, "أغمق", "أفتح")
-            srow("الحبر", v_ink, 0, 100, "أخف", "أغمق")
-            srow("توضيح الكلام", v_sharp, 0, 150, "أهدى", "أوضح")
-            srow("التباين", v_gamma, 80, 220, "أضعف", "أقوى")
+            srow("تفتيح الأرضية", v_paper, 0, 100, "من غير", "أفتح")
+            srow("الحبر", v_ink, 0, 100, "من غير", "أغمق")
+            srow("توضيح الكلام", v_sharp, 0, 100, "من غير", "أوضح")
+            srow("التباين", v_gamma, 0, 100, "من غير", "أقوى")
             srow("إزالة النقط", v_spec, 0, 100, "من غير", "أنضف")
             srow("قص الحواف", v_crop, 0, 100, "من غير", "قص أكتر")
 
-            ttk.Label(right, text="النتيجة:").pack(anchor="w", pady=(12, 0))
-            mrow = ttk.Frame(right)
-            mrow.pack(anchor="w", fill="x")
-            for txt, val in (("ألوان", "color"), ("رمادي", "gray")):
-                ttk.Radiobutton(mrow, text=txt, value=val, variable=v_mode,
-                                command=schedule).pack(side="right", padx=(0, 10))
+            # ---- المستويات (زي فوتوشوب): قناة + هيستوجرام + ٣ أرقام + مخرج + ٣ قطّارات
+            ttk.Separator(right, orient="horizontal").pack(fill="x", pady=(12, 6))
+            ttk.Label(right, text="المستويات", font=self.f_bold).pack(anchor="e")
+            pre_row = ttk.Frame(right)
+            pre_row.pack(fill="x", pady=(2, 2))
+            ttk.Label(pre_row, text="إعداد جاهز", foreground=GRY).pack(side="right", padx=(0, 6))
+            v_pre = tk.StringVar(value=ENH_PRESETS[0][0])
+            cb_pre = ttk.Combobox(pre_row, textvariable=v_pre, values=[p[0] for p in ENH_PRESETS],
+                                  width=12, state="readonly")
+            cb_pre.pack(side="right")
+            lv_top = ttk.Frame(right)
+            lv_top.pack(fill="x", pady=(4, 2))
+            v_ch = tk.StringVar(value=ENH_CH[0])
+            cb_ch = ttk.Combobox(lv_top, textvariable=v_ch, values=list(ENH_CH), width=5,
+                                 state="readonly")
+            cb_ch.pack(side="right")
+            ttk.Label(lv_top, text="R   G/B", foreground=GRY).pack(side="right", padx=(0, 8))
+
+            def _drop_icon(tone):
+                im = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+                dd = ImageDraw.Draw(im)
+                dd.line([(3, 14), (10, 7)], fill=(45, 45, 45, 255), width=3)
+                dd.ellipse([(9, 2), (15, 8)], fill=tone)
+                return ImageTk.PhotoImage(im)
+
+            _icons = {"b": _drop_icon((0, 0, 0, 255)), "g": _drop_icon((128, 128, 128, 255)),
+                      "w": _drop_icon((255, 255, 255, 255))}
+            _dbox = ttk.Frame(lv_top)
+            _dbox.pack(side="left")
+            for _k in ("b", "g", "w"):
+                tk.Button(_dbox, image=_icons[_k], width=20, height=20, bd=0, relief="flat",
+                          bg=BG, activebackground="#dbe7fb",
+                          command=lambda k=_k: set_drop(k)).pack(side="left", padx=1)
+
+            hcv = tk.Canvas(right, width=300, height=92, bg="#ffffff", highlightthickness=1,
+                            highlightbackground="#cfd5dd")
+            hcv.pack(fill="x", pady=(6, 0))
+            num_row = ttk.Frame(right)
+            num_row.pack(fill="x", pady=(2, 0))
+            sv_b, sv_g, sv_w = tk.StringVar(), tk.StringVar(), tk.StringVar()
+            sp_b = ttk.Spinbox(num_row, from_=0, to=254, width=5, textvariable=sv_b)
+            sp_b.pack(side="right")
+            sp_g = ttk.Spinbox(num_row, from_=0.10, to=9.99, increment=0.01, width=6,
+                               textvariable=sv_g)
+            sp_g.pack(side="right", padx=4)
+            sp_w = ttk.Spinbox(num_row, from_=1, to=255, width=5, textvariable=sv_w)
+            sp_w.pack(side="right")
+            out_row = ttk.Frame(right)
+            out_row.pack(fill="x", pady=(8, 0))
+            v_ob, v_ow = tk.StringVar(), tk.StringVar()
+            ocv = tk.Canvas(out_row, width=140, height=18, bg="#ffffff", highlightthickness=1,
+                            highlightbackground="#cfd5dd")
+            ocv.pack(side="left", fill="x", expand=True)
+            sp_ob = ttk.Spinbox(out_row, from_=0, to=255, width=4, textvariable=v_ob)
+            sp_ob.pack(side="left", padx=(4, 0))
+            sp_ow = ttk.Spinbox(out_row, from_=0, to=255, width=4, textvariable=v_ow)
+            sp_ow.pack(side="left", padx=4)
+
+            def hv_w():
+                try:
+                    return max(120, hcv.winfo_width())
+                except Exception:
+                    return 300
+
+            def hx(val):
+                return 2 + (max(0.0, min(255.0, val)) / 255.0) * (hv_w() - 4)
+
+            def hval(x):
+                return max(0.0, min(255.0, (x - 2) * 255.0 / max(1.0, hv_w() - 4)))
+
+            def hx_mid(b, g, w):
+                return hx(b + (0.5 ** (1.0 / max(0.1, g))) * (w - b))
+
+            def sync_lv_vars():
+                b, g, w = state["lv"][state["lvch"]]
+                sv_b.set("%g" % round(b, 1))
+                sv_g.set("%.2f" % g)
+                sv_w.set("%g" % round(w, 1))
+                v_ob.set("%g" % round(state["lvout"][0]))
+                v_ow.set("%g" % round(state["lvout"][1]))
+
+            def lv_spin(*_a):
+                ch = state["lvch"]
+                b, g, w = state["lv"][ch]
+                try:
+                    b = max(0.0, min(254.0, float(sv_b.get())))
+                except Exception:
+                    pass
+                try:
+                    g = max(0.10, min(9.99, float(sv_g.get())))
+                except Exception:
+                    pass
+                try:
+                    w = max(1.0, min(255.0, float(sv_w.get())))
+                except Exception:
+                    pass
+                if w <= b + 1:
+                    w = min(255.0, b + 2)
+                if b >= w - 1:
+                    b = max(0.0, w - 2)
+                state["lv"][ch] = [round(b, 1), round(g, 3), round(w, 1)]
+                try:
+                    state["lvout"] = [max(0.0, min(255.0, float(v_ob.get()))),
+                                      max(0.0, min(255.0, float(v_ow.get())))]
+                except Exception:
+                    pass
+                sync_lv_vars()
+                draw_hist()
+                touch()
+
+            def hist_arr():
+                im = state.get("lsrc")
+                if im is None:
+                    return None
+                try:
+                    ch = state["lvch"]
+                    a = np.asarray(im.convert("L") if ch == 0 else im.convert("RGB").split()[ch - 1],
+                                   dtype=np.uint8)
+                except Exception:
+                    return None
+                if a.size > 300000:
+                    st = int(math.sqrt(a.size / 300000.0)) + 1
+                    a = a[::st, ::st]
+                try:
+                    return np.bincount(a.ravel(), minlength=256).astype(np.float64)
+                except Exception:
+                    return None
+
+            def draw_hist():
+                try:
+                    hcv.delete("all")
+                except Exception:
+                    return
+                W, H = hv_w(), 70
+                h = hist_arr()
+                if h is not None and h.any():
+                    top = float(np.percentile(h[2:254], 99.0)) or float(h.max()) or 1.0
+                    nb = 128
+                    step = 256.0 / nb
+                    for i in range(nb):
+                        s0 = int(i * step)
+                        s1 = max(s0 + 1, int((i + 1) * step))
+                        bh = int(round(min(1.0, float(h[s0:s1].sum()) / top) * (H - 8)))
+                        if bh <= 0:
+                            continue
+                        x = 2 + i * (W - 4) / float(nb)
+                        hcv.create_rectangle(x, H - bh, x + (W - 4) / float(nb) - 0.5, H,
+                                             fill="#3a3a3a", outline="")
+                b, g, w = state["lv"][state["lvch"]]
+                for xx, col in ((hx(b), "#111111"), (hx_mid(b, g, w), "#8a8a8a"), (hx(w), "#111111")):
+                    hcv.create_polygon(xx - 5, H + 3, xx + 5, H + 3, xx, H - 4, fill=col, outline=col)
+                    hcv.create_line(xx, 1, xx, H - 5, fill="#c3c9d1")
+                hcv.create_line(0, H, W, H, fill="#d5d9e0")
+                try:
+                    ocv.delete("all")
+                    ow = max(40, ocv.winfo_width())
+                    for i in range(64):
+                        v = int(i * 255 / 63)
+                        ocv.create_rectangle(i * ow / 64.0, 0, (i + 1) * ow / 64.0, 15,
+                                             fill="#%02x%02x%02x" % (v, v, v), outline="")
+                    for val in state["lvout"]:
+                        xx = 1 + (max(0.0, min(255.0, val)) / 255.0) * (ow - 2)
+                        ocv.create_polygon(xx - 4, 17, xx + 4, 17, xx, 11, fill="#111111")
+                except Exception:
+                    pass
+
+            def set_drop(k):
+                state["drop"] = None if state.get("drop") == k else k
+                try:
+                    cv.config(cursor="crosshair" if state["drop"] else "")
+                except Exception:
+                    pass
+
+            def pick_point(x, y):
+                """ياخد لون نقطة من الصفحة زي قطّارة فوتوشوب (من الصورة قبل التحسين)."""
+                fit, im = state.get("fit"), state.get("lsrc")
+                if not fit or im is None:
+                    return None
+                fx0, fy0, dw, dh = fit
+                if dw <= 0 or dh <= 0:
+                    return None
+                px = int((x - fx0) * im.width / float(dw))
+                py = int((y - fy0) * im.height / float(dh))
+                if not (0 <= px < im.width and 0 <= py < im.height):
+                    return None
+                try:
+                    ch = state["lvch"]
+                    if ch == 0:
+                        return int(im.convert("L").getpixel((px, py)))
+                    return int(im.convert("RGB").split()[ch - 1].getpixel((px, py)))
+                except Exception:
+                    return None
+
+            def apply_pick(v, k):
+                ch = state["lvch"]
+                b, g, w = state["lv"][ch]
+                v = max(0.0, min(255.0, float(v)))
+                if k == "b":
+                    b = min(v, w - 2)
+                elif k == "w":
+                    w = max(v, b + 2)
+                else:
+                    u = max(0.02, min(0.98, (v - b) / max(1.0, w - b)))
+                    g = max(0.10, min(9.99, round(math.log(0.5) / math.log(u), 2)))
+                state["lv"][ch] = [round(b, 1), round(g, 3), round(w, 1)]
+                sync_lv_vars()
+                draw_hist()
+                touch()
+
+            def on_hist_press(e):
+                b, g, w = state["lv"][state["lvch"]]
+                xs = {"b": hx(b), "g": hx_mid(b, g, w), "w": hx(w)}
+                state["hdrag"] = min(xs, key=lambda k: abs(xs[k] - e.x))
+                on_hist_move(e)
+
+            def on_hist_move(e):
+                k = state.get("hdrag")
+                if not k:
+                    return
+                ch = state["lvch"]
+                b, g, w = state["lv"][ch]
+                v = hval(e.x)
+                if k == "b":
+                    b = min(v, w - 2)
+                elif k == "w":
+                    w = max(v, b + 2)
+                else:
+                    u = max(0.02, min(0.98, (v - b) / max(1.0, w - b)))
+                    g = max(0.10, min(9.99, round(math.log(0.5) / math.log(u), 2)))
+                state["lv"][ch] = [round(b, 1), round(g, 3), round(w, 1)]
+                sync_lv_vars()
+                draw_hist()
+                touch()
+
+            def on_hist_release(e):
+                state["hdrag"] = None
+
+            def on_preset(e=None):
+                nm = v_pre.get()
+                for p in ENH_PRESETS:
+                    if p[0] == nm:
+                        ch = state["lvch"]
+                        state["lv"][ch] = [float(p[1]), float(p[2]), float(p[3])]
+                        sync_lv_vars()
+                        draw_hist()
+                        touch()
+                        return
+
+            def on_ch_sel(e=None):
+                try:
+                    state["lvch"] = list(ENH_CH).index(v_ch.get())
+                except Exception:
+                    state["lvch"] = 0
+                sync_lv_vars()
+                draw_hist()
+
+            def on_out_press(e):
+                ow = max(40, ocv.winfo_width())
+                ob, oo = state["lvout"]
+                xb = 1 + (ob / 255.0) * (ow - 2)
+                xw = 1 + (oo / 255.0) * (ow - 2)
+                state["hdrag"] = "ob" if abs(xb - e.x) <= abs(xw - e.x) else "ow"
+                on_out_move(e)
+
+            def on_out_move(e):
+                k = state.get("hdrag")
+                if k not in ("ob", "ow"):
+                    return
+                ow = max(40, ocv.winfo_width())
+                val = max(0.0, min(255.0, (e.x - 1) * 255.0 / max(1.0, ow - 2)))
+                state["lvout"][0 if k == "ob" else 1] = round(val)
+                sync_lv_vars()
+                draw_hist()
+                touch()
+
+            def on_out_release(e):
+                state["hdrag"] = None
+
+            cb_ch.bind("<<ComboboxSelected>>", on_ch_sel)
+            cb_pre.bind("<<ComboboxSelected>>", on_preset)
+            hcv.bind("<Button-1>", on_hist_press)
+            hcv.bind("<B1-Motion>", on_hist_move)
+            hcv.bind("<ButtonRelease-1>", on_hist_release)
+            ocv.bind("<Button-1>", on_out_press)
+            ocv.bind("<B1-Motion>", on_out_move)
+            ocv.bind("<ButtonRelease-1>", on_out_release)
+            for _sp in (sp_b, sp_g, sp_w, sp_ob, sp_ow):
+                try:
+                    _sp.config(command=lv_spin)
+                except Exception:
+                    pass
+            sync_lv_vars()
 
             def toggle():
                 state["after"] = not state["after"]
@@ -14903,12 +15456,18 @@ if tk is not None:
                 render()
 
             b_prev.config(command=toggle)
+            b_prev.config(text="بعد التحسين" if not state["after"] else "الأصل")
+            try:
+                draw_hist()
+            except Exception:
+                pass
 
             def keep_cfg():
                 self.enh_cfg.update(sharp=int(v_sharp.get()), paper=int(v_paper.get()),
                                     gamma=int(v_gamma.get()), despeckle=int(v_spec.get()),
-                                    ink=int(v_ink.get()),
-                                    crop=int(v_crop.get()), mode=v_mode.get())
+                                    ink=int(v_ink.get()), crop=int(v_crop.get()), mode="gray",
+                                    lv=[list(t) for t in state["lv"]],
+                                    lv_out=[float(x) for x in state["lvout"]], ver=ENH_VER)
                 if state["rects"]:
                     self.enh_rects[f] = dict(state["rects"])
                 else:
