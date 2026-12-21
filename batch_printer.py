@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "259"
+VERSION = "260"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -612,6 +612,174 @@ def doc_text_size(doc, pages=None, limit=3):
     if not weight:
         return None
     return max(weight.items(), key=lambda kv: kv[1])[0]
+
+
+_FONT_FILES = {}
+
+
+def font_files():
+    """خطوط المكنة: اسم العيلة -> مسار الملف (خطوط ويندوز + خطوط المستخدم). بتتقري مرة واحدة."""
+    global _FONT_FILES
+    if _FONT_FILES:
+        return _FONT_FILES
+    out = {}
+    dirs = []
+    try:
+        win = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or r"C:\Windows"
+        _fd = os.path.join(win, "Fonts")
+        dirs.append(_fd if os.path.isdir(_fd) else win)
+    except Exception:
+        pass
+    try:
+        la = os.environ.get("LOCALAPPDATA")
+        if la:
+            dirs.append(os.path.join(la, "Microsoft", "Windows", "Fonts"))
+    except Exception:
+        pass
+    for root in dirs:
+        try:
+            base_depth = root.rstrip(os.sep).count(os.sep)
+            seen = 0
+            for dirpath, _dn, fns in os.walk(root):
+                if dirpath.count(os.sep) - base_depth > 3:
+                    continue
+                for fn in fns:
+                    seen += 1
+                    if seen > 8000:      # حماية: مجلد خطوط ضخم ما يعلّقش أول فتحة
+                        break
+                    if not fn.lower().endswith((".ttf", ".otf", ".ttc")):
+                        continue
+                    p = os.path.join(dirpath, fn)
+                    try:
+                        fam = ImageFont.truetype(p, 12).getname()[0]
+                    except Exception:
+                        continue
+                    if fam and fam not in out:
+                        out[fam] = p
+        except Exception:
+            continue
+    _FONT_FILES = out
+    return out
+
+
+def cert_default_font():
+    """خط البداية لو التصميم ما لوش خط محفوظ: أول عيلة عربية معروفة، وبعدها أول خط في المكنة."""
+    fams = font_files()
+    for nm in ("Traditional Arabic", "Simplified Arabic", "Arial", "Times New Roman",
+               "Segoe UI", "Tahoma", "Noto Naskh Arabic", "Noto Sans Arabic"):
+        if nm in fams:
+            return nm
+    for nm in sorted(fams, key=lambda x: x.lower()):
+        return nm
+    return ""
+
+
+def cert_font(family, size):
+    """خط الشهادة بالحجم المطلوب. لو العيلة مش على المكنة نرجع لخط البرنامج الافتراضي."""
+    size = max(4, int(round(float(size))))
+    p = font_files().get(str(family or ""))
+    if p:
+        try:
+            return ImageFont.truetype(p, size, layout_engine=ImageFont.Layout.RAQM)
+        except Exception:
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                pass
+    return _font(size)
+
+
+def _has_arabic(s):
+    return any(u"\u0600" <= ch <= u"\u06ff" or u"\u0750" <= ch <= u"\u077f"
+               or u"\ufb50" <= ch <= u"\ufdff" for ch in str(s or ""))
+
+
+def cert_draw_text(d, xy, text, font, fill, anchor="mm"):
+    """يكتب الاسم في المكان ده: عربي متشكّل ومن اليمين للشمال، ولاتيني عادي."""
+    if _has_arabic(text):
+        try:
+            d.text(xy, text, font=font, fill=fill, anchor=anchor, direction="rtl", language="ar")
+            return True
+        except Exception:
+            pass          # نسخة PIL من غير Raqm: نكتبها عادي أحسن من ما تطلعش
+    try:
+        d.text(xy, text, font=font, fill=fill, anchor=anchor)
+        return True
+    except Exception:
+        return False
+
+
+def cert_measure(d, text, font):
+    try:
+        l, t, r, b = d.textbbox((0, 0), text, font=font)
+        return max(1, r - l), max(1, b - t)
+    except Exception:
+        return max(1, len(text) * 8), 12
+
+
+def cert_fit(d, text, family, size, box_w, box_h, min_ratio=0.34):
+    """أكبر حجم خط يخلي الاسم جوه المستطيل بالظبط. بيرجّع (الخط, الحجم, اتصغّر؟)."""
+    size = float(size)
+
+    def fits(sz):
+        f = cert_font(family, sz)
+        w, h = cert_measure(d, text, f)
+        return w <= box_w and h <= box_h
+    if fits(size):
+        return cert_font(family, size), size, False
+    lo, hi = max(4.0, size * min_ratio), size
+    if fits(lo):
+        for _ in range(22):
+            mid = (lo + hi) / 2.0
+            if fits(mid):
+                lo = mid
+            else:
+                hi = mid
+    sz = max(4.0, lo)
+    return cert_font(family, sz), sz, True
+
+
+def cert_target_path(path):
+    """ملف الشهادات جنب التصميم: name_cert.pdf وبعدها _cert2 و_cert3... (زي عادة _enh)."""
+    folder = os.path.dirname(os.path.abspath(path))
+    stem = os.path.splitext(os.path.basename(path))[0]
+    cand = os.path.join(folder, stem + "_cert.pdf")
+    k = 2
+    while os.path.exists(cand) and k < 1000:
+        cand = os.path.join(folder, "%s_cert%d.pdf" % (stem, k))
+        k += 1
+    return cand
+
+
+def cert_names(text):
+    """الأسماء: اسم في كل سطر، والسطور الفاضية بتتشال."""
+    out = []
+    for ln in str(text or "").replace("\r", "\n").replace("\u2028", "\n").split("\n"):
+        s = ln.strip()
+        if s:
+            out.append(s)
+    return out
+
+
+def cert_rect_norm(r):
+    """مستطيل الماركر بنسب 0..1، مضمون إنه معقول."""
+    try:
+        x0, y0, x1, y1 = [float(v) for v in r]
+        x0, x1 = sorted((max(0.0, min(1.0, x0)), max(0.0, min(1.0, x1))))
+        y0, y1 = sorted((max(0.0, min(1.0, y0)), max(0.0, min(1.0, y1))))
+        if x1 - x0 < 0.03 or y1 - y0 < 0.015:
+            raise ValueError
+        return [x0, y0, x1, y1]
+    except Exception:
+        return [0.18, 0.30, 0.82, 0.36]
+
+
+def cert_colour(c):
+    try:
+        r, g, b = [int(max(0, min(255, float(v)))) for v in c]
+        return (r, g, b)
+    except Exception:
+        return (31, 42, 68)
 
 
 def draw_page_number(tile, number, sc, pt=None):
@@ -9140,6 +9308,16 @@ if tk is not None:
                 if isinstance(self.cfg.get("aliases"), dict) else {}
             self._renamable = {}
             self.enh_files = set(x for x in (self.cfg.get("enh_files") or []) if isinstance(x, str))
+            self.cert_cfg = {}                    # تصميم الشهادة -> مكان الماركر والخط والحجم واللون
+            try:
+                for _k, _d in (self.cfg.get("cert_cfg") or {}).items():
+                    if isinstance(_d, dict):
+                        self.cert_cfg[str(_k)] = dict(rect=cert_rect_norm(_d.get("rect") or []),
+                                                     font=str(_d.get("font") or ""),
+                                                     size=float(_d.get("size") or 24),
+                                                     color=list(cert_colour(_d.get("color"))))
+            except Exception:
+                self.cert_cfg = {}
             self.enh_rects = {}                   # ملف -> {رقم الصفحة: [x0,y0,x1,y1] بنسب}
             try:
                 for _k, _d in (self.cfg.get("enh_rects") or {}).items():
@@ -10034,6 +10212,7 @@ if tk is not None:
                     "labels": self.labels, "aliases": self.aliases,
                     "file_copies": dict(getattr(self, "file_copies", {})),
                     "enh_files": sorted(self.enh_files), "enh_cfg": dict(self.enh_cfg),
+                    "cert_cfg": {str(k): dict(v) for k, v in self.cert_cfg.items()},
                     "enh_rects": {str(k): {str(p): [round(float(x), 4) for x in v] for p, v in d.items()}
                                   for k, d in self.enh_rects.items()},
                     "printer_ip": dict(PRINTER_IP),
@@ -11130,6 +11309,9 @@ if tk is not None:
                 v["gray"].set(False)
             except Exception:
                 pass
+            cc = ttk.Button(top, text="شهادة", command=self.open_certificate)
+            cc.grid(row=0, column=4, padx=6)
+            self._tip(cc, "شهادة: تصميم PDF + قايمة أسماء — صفحة لكل اسم، جنب التصميم")
             ce = ttk.Button(top, text="Enhance quality (تحسين جودة)", command=self.open_enhance)
             ce.grid(row=0, column=5, padx=6)
             self._tip(ce, "Scanner-style cleanup for photographed / scanned pages: auto-crop to the paper, "
@@ -14744,6 +14926,501 @@ if tk is not None:
                             d.close()
                     except Exception:
                         pass
+
+        # ---------- الشهادة: تصميم PDF + أسماء، صفحة لكل اسم
+        def _cert_cfg_for(self, path):
+            d = self.cert_cfg.get(path) if isinstance(self.cert_cfg.get(path), dict) else {}
+            return dict(rect=cert_rect_norm(d.get("rect") or []),
+                        font=str(d.get("font") or ""),
+                        size=float(d.get("size") or 24),
+                        color=cert_colour(d.get("color")))
+
+        def cert_build(self, path, cfg, names, dpi=300, progress=None, stop=None):
+            """يحفظ PDF فيه صفحة لكل اسم بنفس تصميم الشهادة، جنب التصميم. الأصل ما يتلمسش.
+            بيرجّع dict(path, pages, err, shrunk, size)."""
+            res = dict(path="", pages=0, err="", shrunk=[], size=(0.0, 0.0))
+            src = out = None
+            try:
+                src = open_doc(path)
+            except Exception as e:
+                res["err"] = str(e)
+                return res
+            try:
+                names = list(names or [])
+                if not names:
+                    res["err"] = "مفيش أسماء"
+                    return res
+                page = src[0]
+                pw, ph = float(page.rect.width), float(page.rect.height)
+                sc = max(1.0, float(dpi) / 72.0)
+                base = render_page(page, sc, None, False).convert("RGB")
+                res["size"] = (pw, ph)
+                x0, y0, x1, y1 = cert_rect_norm((cfg or {}).get("rect"))
+                bx0, by0, bx1, by1 = x0 * base.width, y0 * base.height, x1 * base.width, y1 * base.height
+                bw, bh = max(4.0, bx1 - bx0), max(4.0, by1 - by0)
+                fam = str((cfg or {}).get("font") or "")
+                try:
+                    size = float((cfg or {}).get("size") or 24)
+                except Exception:
+                    size = 24.0
+                col = cert_colour((cfg or {}).get("color"))
+                out = fitz.open()
+                for i, nm in enumerate(names):
+                    if stop is not None and stop.is_set():
+                        break
+                    img = base.copy()
+                    d = ImageDraw.Draw(img)
+                    font, used, shrunk = cert_fit(d, nm, fam, size * sc, bw, bh)
+                    cert_draw_text(d, ((bx0 + bx1) / 2.0, (by0 + by1) / 2.0), nm, font, col, anchor="mm")
+                    if shrunk:
+                        res["shrunk"].append((nm, round(used / sc, 1)))
+                    buf = io.BytesIO()
+                    img.save(buf, format="JPEG", quality=95, optimize=True)
+                    pg = out.new_page(width=pw, height=ph)
+                    pg.insert_image(pg.rect, stream=buf.getvalue())
+                    res["pages"] = i + 1
+                    if progress is not None:
+                        try:
+                            progress(i + 1, len(names))
+                        except Exception:
+                            pass
+                if res["pages"] <= 0:
+                    res["err"] = "ما اتحفظش ولا صفحة"
+                    return res
+                dst = cert_target_path(path)
+                out.save(dst, garbage=3, deflate=True)
+                res["path"] = dst
+                return res
+            except Exception as e:
+                res["err"] = "%s: %s" % (type(e).__name__, e)
+                return res
+            finally:
+                for _d in (out, src):
+                    try:
+                        if _d is not None:
+                            _d.close()
+                    except Exception:
+                        pass
+
+        def open_certificate(self):
+            """نافذة الشهادة: ملف تصميم PDF، ماركر على مكان الاسم بيتسحب ويتكبّر بالماوس،
+            خط من خطوط المكنة وحجم ولون، وصندوق أسماء. «ابدأ» بيعمل صفحة لكل اسم جنب التصميم.
+            كل حاجة (مكان الماركر، الخط، الحجم، اللون) بتتحفظ مع ملف التصميم نفسه."""
+            P = self.pal
+            BG, FIELD, GRY, SEL = P["BG"], P["FIELD"], "#6b7280", P["SEL"]
+            st = dict(path=None, doc=None, base=None, sc=1.0, rect=[0.18, 0.30, 0.82, 0.36],
+                      fit=None, drag=None, busy=False, stop=threading.Event(), photo=None,
+                      font="", size=24.0, color=(31, 42, 68))
+
+            win = tk.Toplevel(self)
+            win.title("شهادة")
+            win.configure(bg=BG)
+            win.transient(self)
+            win.geometry("1010x690")
+            try:
+                win.minsize(880, 620)
+            except Exception:
+                pass
+
+            top = ttk.Frame(win)
+            top.pack(side="top", fill="x", padx=10, pady=(8, 4))
+            ttk.Label(top, text="ملف الشهادة:", font=self.f_bold).pack(side="right", padx=(0, 6))
+            v_file = tk.StringVar(value="")
+            e_file = ttk.Entry(top, textvariable=v_file, state="readonly", width=44)
+            e_file.pack(side="right", padx=(0, 6))
+            b_file = ttk.Button(top, text="تغيير الملف...")
+            b_file.pack(side="right", padx=(0, 6))
+
+            body = ttk.Frame(win)
+            body.pack(side="top", fill="both", expand=True, padx=10, pady=(0, 4))
+            left = ttk.Frame(body)
+            left.pack(side="left", fill="both", expand=True)
+            right = ttk.Frame(body)
+            right.pack(side="left", fill="y", padx=(8, 0))
+
+            cv = tk.Canvas(left, width=520, height=480, bg=P["CANVAS"], highlightthickness=0)
+            cv.pack(fill="both", expand=True)
+            lb_hint = ttk.Label(left, text="الصفحة زي ما هي — اسحب المربع على الاسم، والأركان بتكبّره وتصغّره",
+                                foreground=GRY)
+            lb_hint.pack(anchor="e", pady=(3, 0))
+
+            # ---- الخط
+            ttk.Label(right, text="الخط", font=self.f_bold).pack(anchor="e")
+            fbox = ttk.Frame(right)
+            fbox.pack(fill="x")
+            lb_font = tk.Listbox(fbox, height=7, width=30, exportselection=False, activestyle="none",
+                                 bg=FIELD, fg=P["FG"], selectbackground=SEL, selectforeground=P["SELFG"],
+                                 highlightthickness=1, highlightbackground=P["BORDER"], bd=0)
+            sb = ttk.Scrollbar(fbox, orient="vertical", command=lb_font.yview)
+            lb_font.configure(yscrollcommand=sb.set)
+            sb.pack(side="left", fill="y")
+            lb_font.pack(side="right", fill="x", expand=True)
+            lb_sample = tk.Label(right, text="محمد أحمد عبد الله", bg=FIELD, fg=P["FG"], anchor="center",
+                                 height=2, relief="flat", bd=0, font=(self.f_bold.cget("family") or "TkDefaultFont", 14))
+            lb_sample.pack(fill="x", pady=(4, 6))
+
+            # ---- الحجم واللون
+            srow = ttk.Frame(right)
+            srow.pack(fill="x", pady=(0, 4))
+            ttk.Label(srow, text="الحجم", font=self.f_bold).pack(side="right", padx=(0, 4))
+            v_size = tk.StringVar(value="24")
+            sp_size = ttk.Spinbox(srow, from_=6, to=200, width=5, textvariable=v_size)
+            sp_size.pack(side="right", padx=(0, 10))
+            ttk.Label(srow, text="pt", foreground=GRY).pack(side="right", padx=(0, 10))
+            ttk.Label(srow, text="اللون", font=self.f_bold).pack(side="right", padx=(0, 4))
+            sw_box = ttk.Frame(srow)
+            sw_box.pack(side="right")
+            SWATCH = [(31, 42, 68), (0, 0, 0), (122, 31, 31), (31, 74, 47), (138, 106, 31), (31, 63, 122)]
+            sw_btns = []
+
+            # ---- الأسماء
+            ttk.Label(right, text="الأسماء", font=self.f_bold).pack(anchor="e", pady=(8, 0))
+            lb_count = ttk.Label(right, text="0 أسماء", foreground=GRY)
+            lb_count.pack(anchor="w")
+            tbox = ttk.Frame(right)
+            tbox.pack(fill="both", expand=True)
+            names_txt = tk.Text(tbox, height=9, width=30, wrap="word", bg=FIELD, fg=P["FG"], bd=0,
+                                highlightthickness=1, highlightbackground=P["BORDER"], undo=True)
+            nsb = ttk.Scrollbar(tbox, orient="vertical", command=names_txt.yview)
+            names_txt.configure(yscrollcommand=nsb.set)
+            nsb.pack(side="left", fill="y")
+            names_txt.pack(side="right", fill="both", expand=True)
+            ttk.Label(right, text="اسم في كل سطر — الصق الأسماء من ملف", foreground=GRY).pack(anchor="e")
+
+            bar = ttk.Frame(win)
+            bar.pack(side="bottom", fill="x", padx=10, pady=(2, 10))
+            b_start = ttk.Button(bar, text="ابدأ")
+            b_start.pack(side="right")
+            b_close = ttk.Button(bar, text="إغلاق")
+            b_close.pack(side="left")
+
+            def set_sample():
+                fam = st.get("font") or ""
+                try:
+                    lb_sample.config(text="محمد أحمد عبد الله", fg="#%02x%02x%02x" % st["color"],
+                                     font=(fam or "TkDefaultFont", 14))
+                except Exception:
+                    pass
+
+            def pick_font(_e=None):
+                try:
+                    sel = lb_font.curselection()
+                    if sel:
+                        st["font"] = lb_font.get(sel[0])
+                except Exception:
+                    pass
+                set_sample()
+                draw_page()
+
+            def pick_size(*_a):
+                try:
+                    st["size"] = max(4.0, min(400.0, float(str(v_size.get()).replace(",", "."))))
+                except Exception:
+                    pass
+                draw_page()
+
+            def pick_colour(c):
+                st["color"] = c
+                for b, cc in sw_btns:
+                    try:
+                        b.config(relief="sunken" if cc == c else "raised",
+                                 bd=2 if cc == c else 1)
+                    except Exception:
+                        pass
+                set_sample()
+                draw_page()
+
+            for cc in SWATCH:
+                b = tk.Button(sw_box, bg="#%02x%02x%02x" % cc, width=2, height=1, bd=1, relief="raised",
+                              activebackground="#%02x%02x%02x" % cc, command=lambda c=cc: pick_colour(c))
+                b.pack(side="right", padx=1)
+                sw_btns.append((b, cc))
+
+            def fill_fonts():
+                fams = sorted(font_files().keys(), key=lambda s: s.lower())
+                if not fams:      # مش قادرين نقرا خطوط المكنة: نعرض أسماء معروفة
+                    fams = ["Arial", "Times New Roman", "Tahoma", "Traditional Arabic",
+                            "Simplified Arabic", "Segoe UI"]
+                lb_font.delete(0, "end")
+                for x in fams:
+                    lb_font.insert("end", x)
+                return fams
+
+            def choose_font_in_list(name):
+                try:
+                    items = lb_font.get(0, "end")
+                    if name in items:
+                        i = items.index(name)
+                        lb_font.selection_clear(0, "end")
+                        lb_font.selection_set(i)
+                        lb_font.see(i)
+                except Exception:
+                    pass
+
+            def sample_name():
+                ns = cert_names(names_txt.get("1.0", "end"))
+                return ns[0] if ns else "محمد أحمد عبد الله"
+
+            def draw_marker(ox, oy, W, H):
+                x0, y0, x1, y1 = st["rect"]
+                ax0, ay0, ax1, ay1 = ox + x0 * W, oy + y0 * H, ox + x1 * W, oy + y1 * H
+                cv.create_rectangle(ax0, ay0, ax1, ay1, outline=SEL, width=2, dash=(5, 3), tags="mk")
+                for hx, hy in ((ax0, ay0), (ax1, ay0), (ax0, ay1), (ax1, ay1)):
+                    cv.create_rectangle(hx - 4, hy - 4, hx + 4, hy + 4, fill="#ffffff", outline=SEL,
+                                        width=2, tags="mk")
+                cv.create_rectangle(ax1 - 9, ay1 - 9, ax1 - 1, ay1 - 1, fill=SEL, outline=SEL, tags="mk")
+
+            def draw_page():
+                base = st.get("base")
+                try:
+                    cv.delete("all")
+                except Exception:
+                    return
+                if base is None:
+                    return
+                img = base.copy()
+                d = ImageDraw.Draw(img)
+                W, H = img.size
+                x0, y0, x1, y1 = st["rect"]
+                bx0, by0, bx1, by1 = x0 * W, y0 * H, x1 * W, y1 * H
+                nm = sample_name()
+                font, _used, _shr = cert_fit(d, nm, st["font"], st["size"] * st["sc"],
+                                             max(4.0, bx1 - bx0), max(4.0, by1 - by0))
+                cert_draw_text(d, ((bx0 + bx1) / 2.0, (by0 + by1) / 2.0), nm, font, st["color"], anchor="mm")
+                st["photo"] = ImageTk.PhotoImage(img)
+                try:
+                    cw, chh = max(200, cv.winfo_width()), max(200, cv.winfo_height())
+                except Exception:
+                    cw, chh = 520, 480
+                ox, oy = max(0, (cw - W) // 2), max(0, (chh - H) // 2)
+                st["fit"] = (ox, oy, W, H)
+                cv.create_image(ox, oy, image=st["photo"], anchor="nw")
+                draw_marker(ox, oy, W, H)
+
+            def load_design(path):
+                try:
+                    if st.get("doc") is not None:
+                        st["doc"].close()
+                except Exception:
+                    pass
+                st["doc"] = None
+                st["base"] = None
+                st["path"] = path
+                v_file.set(os.path.basename(path) if path else "")
+                if not path:
+                    cv.delete("all")
+                    return
+                try:
+                    st["doc"] = open_doc(path)
+                    page = st["doc"][0]
+                    pw, ph = float(page.rect.width), float(page.rect.height)
+                    try:
+                        cw, chh = max(200, cv.winfo_width()), max(200, cv.winfo_height())
+                    except Exception:
+                        cw, chh = 520, 480
+                    st["sc"] = min((cw - 10) / max(1.0, pw), (chh - 10) / max(1.0, ph))
+                    st["base"] = render_page(page, st["sc"], None, False).convert("RGB")
+                    cfg = self._cert_cfg_for(path)
+                    st["rect"] = list(cfg["rect"])
+                    st["font"] = cfg["font"] or cert_default_font() or (lb_font.get(0) if lb_font.size() else "")
+                    choose_font_in_list(st["font"])
+                    st["size"] = float(cfg["size"])
+                    v_size.set("%g" % st["size"])
+                    pick_colour(cfg["color"])
+                    set_sample()
+                    draw_page()
+                except Exception as e:
+                    cv.delete("all")
+                    cv.create_text(16, 16, anchor="nw", text="مش قادر أفتح التصميم: %s" % e)
+
+            def choose_file():
+                try:
+                    p = filedialog.askopenfilename(parent=win, title="اختار تصميم الشهادة",
+                                                   filetypes=[("PDF", "*.pdf"), ("All files", "*.*")])
+                except Exception:
+                    p = None
+                if p:
+                    load_design(p)
+
+            b_file.config(command=choose_file)
+            lb_font.bind("<<ListboxSelect>>", pick_font)
+            sp_size.config(command=pick_size)
+            for seq in ("<Return>", "<FocusOut>", "<KeyRelease>"):
+                try:
+                    sp_size.bind(seq, lambda e: pick_size())
+                except Exception:
+                    pass
+
+            def count_names(*_a):
+                n = len(cert_names(names_txt.get("1.0", "end")))
+                lb_count.config(text="%d أسماء" % n)
+                return n
+
+            def on_names(*_a):
+                count_names()
+                draw_page()
+            for seq in ("<KeyRelease>", "<<Paste>>", "<FocusOut>"):
+                try:
+                    names_txt.bind(seq, on_names)
+                except Exception:
+                    pass
+            try:
+                names_txt.bind("<<Modified>>", lambda e: (names_txt.edit_modified(False), on_names()))
+            except Exception:
+                pass
+
+            # ---- سحب الماركر وتكبيرُه
+            def on_press(e):
+                if not st.get("fit"):
+                    return
+                ox, oy, W, H = st["fit"]
+                x0, y0, x1, y1 = st["rect"]
+                ax0, ay0, ax1, ay1 = ox + x0 * W, oy + y0 * H, ox + x1 * W, oy + y1 * H
+                if abs(e.x - (ax1 - 5)) <= 8 and abs(e.y - (ay1 - 5)) <= 8:
+                    st["drag"] = ("resize", list(st["rect"]))
+                elif ax0 - 3 <= e.x <= ax1 + 3 and ay0 - 3 <= e.y <= ay1 + 3:
+                    st["drag"] = ("move", e.x, e.y, list(st["rect"]))
+                else:
+                    st["drag"] = None
+
+            def on_move(e):
+                d = st.get("drag")
+                if not d or not st.get("fit"):
+                    return
+                ox, oy, W, H = st["fit"]
+                if d[0] == "move":
+                    r = list(d[3])
+                    dx = (e.x - d[1]) / float(max(1, W))
+                    dy = (e.y - d[2]) / float(max(1, H))
+                    dx = max(-r[0], min(1.0 - r[2], dx))
+                    dy = max(-r[1], min(1.0 - r[3], dy))
+                    st["rect"] = [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]
+                else:
+                    r = list(d[1])
+                    nx = min(1.0, max(r[0] + 0.03, (e.x - ox) / float(max(1, W))))
+                    ny = min(1.0, max(r[1] + 0.015, (e.y - oy) / float(max(1, H))))
+                    st["rect"] = [r[0], r[1], nx, ny]
+                draw_page()
+
+            def on_release(e):
+                st["drag"] = None
+
+            cv.bind("<ButtonPress-1>", on_press)
+            cv.bind("<B1-Motion>", on_move)
+            cv.bind("<ButtonRelease-1>", on_release)
+
+            # ---- ابدأ
+            def save_cfg():
+                p = st.get("path")
+                if not p:
+                    return
+                self.cert_cfg[p] = dict(rect=list(st["rect"]), font=st["font"],
+                                        size=float(st["size"]), color=list(st["color"]))
+                try:
+                    self.save_now()
+                except Exception:
+                    pass
+
+            def start():
+                if st.get("busy"):
+                    return
+                p = st.get("path")
+                if not p:
+                    messagebox.showwarning("شهادة", "اختار ملف التصميم الأول", parent=win)
+                    return
+                names = cert_names(names_txt.get("1.0", "end"))
+                if not names:
+                    messagebox.showwarning("شهادة", "الصق الأسماء الأول — اسم في كل سطر", parent=win)
+                    return
+                save_cfg()
+                cfg = dict(rect=list(st["rect"]), font=st["font"], size=float(st["size"]),
+                           color=list(st["color"]))
+                st["busy"] = True
+                st["stop"] = threading.Event()
+                try:
+                    b_start.config(state="disabled", text="جاري...")
+                except Exception:
+                    pass
+                qq = queue.Queue()
+
+                def work():
+                    try:
+                        r = self.cert_build(p, cfg, names, progress=lambda i, n: qq.put(("p", i, n)),
+                                            stop=st["stop"])
+                    except Exception as e:
+                        r = dict(path="", pages=0, err="%s: %s" % (type(e).__name__, e), shrunk=[])
+                    qq.put(("d", r))
+
+                try:
+                    threading.Thread(target=work, daemon=True, name="cert-build").start()
+                except Exception as e:
+                    st["busy"] = False
+                    b_start.config(state="normal", text="ابدأ")
+                    messagebox.showerror("شهادة", str(e), parent=win)
+                    return
+
+                def poll():
+                    try:
+                        while True:
+                            m = qq.get_nowait()
+                            if m[0] == "p":
+                                try:
+                                    b_start.config(text="جاري %d/%d" % (m[1], m[2]))
+                                except Exception:
+                                    pass
+                                continue
+                            st["busy"] = False
+                            try:
+                                b_start.config(state="normal", text="ابدأ")
+                            except Exception:
+                                pass
+                            r = m[1] or {}
+                            if r.get("err"):
+                                messagebox.showerror("شهادة", "مقدرتش أحفظ: %s" % r["err"], parent=win)
+                            else:
+                                msg = "اتحفظت %d صفحة في:\n%s" % (r.get("pages") or 0, r.get("path") or "")
+                                shr = r.get("shrunk") or []
+                                if shr:
+                                    msg += "\n\n%d اسم كان أطول من المربع فاتصغّر عشان يدخل." % len(shr)
+                                messagebox.showinfo("شهادة", msg, parent=win)
+                            return
+                    except queue.Empty:
+                        pass
+                    except Exception:
+                        pass
+                    try:
+                        win.after(120, poll)
+                    except Exception:
+                        pass
+                try:
+                    win.after(120, poll)
+                except Exception:
+                    pass
+
+            b_start.config(command=start)
+            b_close.config(command=lambda: (save_cfg(), win.destroy()))
+
+            def _on_destroy(e):
+                if e.widget is win:
+                    st["stop"].set()
+                    try:
+                        if st.get("doc") is not None:
+                            st["doc"].close()
+                    except Exception:
+                        pass
+            win.bind("<Destroy>", _on_destroy, add="+")
+            win.bind("<Escape>", lambda e: (save_cfg(), win.destroy()))
+
+            fill_fonts()
+            count_names()
+            pick_colour(st["color"])
+            f0 = self.selected_file()
+            if f0 and os.path.splitext(f0)[1].lower() in (".pdf",):
+                win.after(80, lambda: load_design(f0))
+            try:
+                win.grab_set()
+            except tk.TclError:
+                pass
 
         def open_enhance(self):
             """نافذة تحسين الصور: معاينة + شريط صفحات + تحديد يدوي بالمربع + إعدادات، وOK يطبّق على الملف."""
