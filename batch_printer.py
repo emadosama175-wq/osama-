@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "260"
+VERSION = "262"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -289,6 +289,7 @@ WHATS = {"Document": False, "Document and markups": True}
 ORDERS = {"Horizontal": "h", "Horizontal Reversed": "hr", "Vertical": "v", "Vertical Reversed": "vr"}
 BOOKS = {"Both sides": "both", "Front side only": "front", "Back side only": "back"}
 DPIS = {"Draft (150 dpi)": 150, "Normal (200 dpi)": 200, "High (300 dpi)": 300, "Very high (600 dpi)": 600}
+ENH_SAVE_DPI = 300        # دقة «حفظ نسخة» — أسرع وأخف من 360، والطباعة زي ما هي
 
 
 def _tbl(val, table, default):
@@ -7894,7 +7895,9 @@ def _save_custom_sizes(d):
 
 
 def resize_pdf(src_path, dest, wh_mm):
-    """كل صفحة تتحط في صفحة جديدة بالمقاس المطلوب (نفس الاتجاه، من غير قص ولا تشويه، متوسطة)."""
+    """كل صفحة تتحط في صفحة جديدة بالمقاس المطلوب، والمحتوى يتمطّط على المقاس بالظبط:
+    العرض والطول كل واحد لوحده (من غير نسبة محفوظة)، فمافيش هامش أبيض حوالين المحتوى،
+    ومافيش قص: أي حاجة كانت على حرف الصفحة الأصلية تفضل على حرف الصفحة الجديدة."""
     ext = os.path.splitext(src_path)[1].lower()
     if ext in (".png", ".jpg", ".jpeg"):
         im = fitz.open(src_path)
@@ -7904,13 +7907,32 @@ def resize_pdf(src_path, dest, wh_mm):
         src = open_doc(src_path)
     out = fitz.open()
     try:
+        # لو كل الصفحات أصلاً بالمقاس المطلوب: الناتج يبقى زي الأصل بالظبط (مافيش أي إعادة رسم)
+        _tol = 1.7                       # ١٫٧ بوينت ≈ ٠٫٦ مم، نفس سماحية باقي البرنامج
+        _same = src.page_count > 0
+        for i in range(src.page_count):
+            r = src[i].rect
+            w, h = wh_mm[0] * 72 / 25.4, wh_mm[1] * 72 / 25.4
+            if r.width > r.height:
+                w, h = h, w
+            if abs(float(r.width) - w) > _tol or abs(float(r.height) - h) > _tol:
+                _same = False
+                break
+        if _same:
+            if ext in (".pdf",) or getattr(src, "is_pdf", False):
+                shutil.copyfile(src_path, dest)      # نسخة طبق الأصل (نفس البايتات)
+                return
+            out.insert_pdf(src)
+            out.save(dest, garbage=3, deflate=True)
+            return
         for i in range(src.page_count):
             r = src[i].rect
             w, h = wh_mm[0] * 72 / 25.4, wh_mm[1] * 72 / 25.4
             if r.width > r.height:
                 w, h = h, w
             np_ = out.new_page(width=w, height=h)
-            np_.show_pdf_page(np_.rect, src, i, keep_proportion=True)
+            # keep_proportion=False: مطّ الصفحة على المقاس بالظبط (X و Y لوحدهم)، صفر هامش
+            np_.show_pdf_page(np_.rect, src, i, keep_proportion=False)
         out.save(dest, garbage=3, deflate=True)
     finally:
         out.close()
@@ -14878,7 +14900,7 @@ if tk is not None:
                         crop = 100.0
                 rects = rects or {}
                 if dpi is None:
-                    dpi = DPIS.get(self.v["dpi"].get(), 200)
+                    dpi = ENH_SAVE_DPI        # النسخة المحفوظة 300 dpi (الطباعة على إعداد الطباعة)
                 dpi = max(72, min(600, int(dpi)))
                 n = int(src.page_count)
                 if n <= 0:
@@ -16188,65 +16210,140 @@ if tk is not None:
             # ---- حفظ نسخة محسّنة جنب الملف: كل الصفحات بنفس تحسين الطباعة، والأصل ما يتلمسش
             b_save = ttk.Button(bar, text="حفظ نسخة")
             b_save.pack(side="left", padx=(14, 0))
+            b_saveall = ttk.Button(bar, text="حفظ نسخة لكل الملفات")
+            b_saveall.pack(side="left", padx=(6, 0))
+            lb_save = ttk.Label(bar, text="", foreground=GRY)
+            lb_save.pack(side="left", padx=(10, 0))
 
-            def save_copy():
-                """يشغّل الحفظ في الخيط ويقفل الزرار لحد ما يخلص، وبعدها رسالة واحدة بالنتيجة."""
+            def save_run(files, one=False):
+                """يحفظ نسخة محسّنة لملف واحد أو لكل الملفات في الخيط: النافذة ما تقفش،
+                والتقدّم بيتكتب على الشريط (ملف كام من كام، وصفحة كام من كام)."""
                 if state.get("saving"):
+                    return
+                files = [x for x in (files or []) if x]
+                if not files:
+                    messagebox.showinfo("حفظ نسخة", "مفيش ملفات في اللستة", parent=win)
                     return
                 try:
                     keep_cfg()
                 except Exception:
                     pass
-                prm, rcs, crp = params(), dict(state["rects"]), v_crop.get()
+                prm, crp = params(), v_crop.get()
+                base_rects = dict((k, dict(v)) for k, v in state["rects"].items())
                 state["saving"] = True
                 stop_ev = threading.Event()
                 state["save_stop"] = stop_ev
                 sq = state.setdefault("sq", queue.Queue())
                 try:
-                    b_save.config(state="disabled", text="جاري الحفظ...")
+                    while True:
+                        sq.get_nowait()
+                except queue.Empty:
+                    pass
                 except Exception:
                     pass
+                for _b in (b_save, b_saveall):
+                    try:
+                        _b.config(state="disabled")
+                    except Exception:
+                        pass
+                try:
+                    b_save.config(text="جاري الحفظ...")
+                except Exception:
+                    pass
+                n_files = len(files)
 
                 def work():
-                    def prog(i, n):
-                        sq.put(("p", i, n))
+                    results = []
+                    for i, fp in enumerate(files):
+                        if stop_ev.is_set():
+                            break
+                        try:
+                            sq.put(("f", i + 1, n_files, os.path.basename(fp)))
+                        except Exception:
+                            pass
+                        rcs = base_rects if fp == f else (self.enh_rects.get(fp) or {})
+
+                        def prog(k, nn, _i=i, _fp=fp):
+                            try:
+                                sq.put(("p", _i + 1, n_files, os.path.basename(_fp), k, nn))
+                            except Exception:
+                                pass
+                        try:
+                            r = self.save_enhanced_pdf(fp, prm=prm, rects=dict(rcs), crop=crp,
+                                                       progress=prog, stop=stop_ev)
+                        except Exception as e:
+                            r = dict(path="", pages=0, err="%s: %s" % (type(e).__name__, e))
+                        results.append((fp, r or {}))
                     try:
-                        r = self.save_enhanced_pdf(f, prm=prm, rects=rcs, crop=crp,
-                                                   progress=prog, stop=stop_ev)
-                    except Exception as e:
-                        r = dict(path="", pages=0, err="%s: %s" % (type(e).__name__, e))
-                    sq.put(("d", r))
+                        sq.put(("d", results))
+                    except Exception:
+                        pass
 
                 try:
-                    threading.Thread(target=work, daemon=True, name="enh-save").start()
+                    threading.Thread(target=work, daemon=True, name="enh-save-all").start()
                 except Exception as e:
                     state["saving"] = False
-                    b_save.config(state="normal", text="حفظ نسخة")
+                    for _b in (b_save, b_saveall):
+                        try:
+                            _b.config(state="normal")
+                        except Exception:
+                            pass
+                    try:
+                        b_save.config(text="حفظ نسخة")
+                    except Exception:
+                        pass
                     messagebox.showerror("حفظ نسخة", str(e), parent=win)
                     return
+
+                def finish(results):
+                    state["saving"] = False
+                    for _b in (b_save, b_saveall):
+                        try:
+                            _b.config(state="normal")
+                        except Exception:
+                            pass
+                    try:
+                        b_save.config(text="حفظ نسخة")
+                        lb_save.config(text="")
+                    except Exception:
+                        pass
+                    ok = [(fp, r) for fp, r in results if r.get("path") and not r.get("err")]
+                    bad = [(fp, r) for fp, r in results if r.get("err") or not r.get("path")]
+                    if one:
+                        if bad:
+                            messagebox.showerror("حفظ نسخة", "مقدرتش أحفظ: %s" % (bad[0][1].get("err") or "?"),
+                                                 parent=win)
+                        else:
+                            messagebox.showinfo("حفظ نسخة", "اتحفظت %d صفحة في:\n%s" % (
+                                ok[0][1].get("pages") or 0, ok[0][1].get("path") or ""), parent=win)
+                        return
+                    if not bad:
+                        messagebox.showinfo("حفظ نسخة", "اتحفظت %d نسخة (ملف من %d)." % (len(ok), len(results)),
+                                            parent=win)
+                        return
+                    lines = ["اتحفظت %d من %d ملف." % (len(ok), len(results)), "", "اللي ما اتحفظش:"]
+                    for fp, r in bad:
+                        lines.append("• %s — %s" % (os.path.basename(fp), (r.get("err") or "مش معروف")[:120]))
+                    messagebox.showinfo("حفظ نسخة", "\n".join(lines), parent=win)
 
                 def poll_save():
                     try:
                         while True:
                             m = sq.get_nowait()
-                            if m[0] == "p":
+                            if m[0] == "f":
                                 try:
+                                    lb_save.config(text="ملف %d من %d — %s" % (m[1], m[2], m[3]))
                                     b_save.config(text="حفظ %d/%d" % (m[1], m[2]))
                                 except Exception:
                                     pass
-                            elif m[0] == "d":
-                                state["saving"] = False
+                            elif m[0] == "p":
                                 try:
-                                    b_save.config(state="normal", text="حفظ نسخة")
+                                    lb_save.config(text="ملف %d من %d — صفحة %d من %d" % (
+                                        m[1], m[2], m[4], m[5]))
                                 except Exception:
                                     pass
-                                r = m[1] or {}
-                                if r.get("err"):
-                                    messagebox.showerror("حفظ نسخة", "مقدرتش أحفظ: %s" % r["err"],
-                                                         parent=win)
-                                else:
-                                    messagebox.showinfo("حفظ نسخة", "اتحفظت %d صفحة في:\n%s" % (
-                                        r.get("pages") or 0, r.get("path") or ""), parent=win)
+                            else:
+                                finish(m[1] or [])
                                 return
                     except queue.Empty:
                         pass
@@ -16256,12 +16353,14 @@ if tk is not None:
                         win.after(120, poll_save)
                     except Exception:
                         pass
+
                 try:
                     win.after(120, poll_save)
                 except Exception:
                     pass
 
-            b_save.config(command=save_copy)
+            b_save.config(command=lambda: save_run([f], one=True))
+            b_saveall.config(command=lambda: save_run(list(self.files)))
             ttk.Button(bar, text="تمام للملف ده", command=apply_one).pack(side="right", padx=(6, 0))
             ttk.Button(bar, text="طبّق على كل الملفات", command=apply_all).pack(side="right", padx=(6, 0))
             if f in self.enh_files:
