@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "262"
+VERSION = "267"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -7433,20 +7433,10 @@ class Runner:
                         own[printers[k]].append(self.job(path, name, pg))
         else:
             jobs = [self.job(p, nm) for p, nm in self.items]
-            if n > 1 and S["dist_mode"] == "chunk":
-                # قطع متصلة بنفس ترتيب القايمة، متوازنة بعدد الصفحات. مفيش طابور مشترك (حتى مع Smart):
-                # كل مكنة بتاخد حصتها من الأول، فمفيش حاجة بتستنى جوه البرنامج والأكوام مترتبة.
-                wts = []
-                for j in jobs:
-                    try:
-                        wts.append(len(j["pages"]) if j.get("pages") else
-                                   len(select_pages(S, self.count_pages(j["path"]), self.cur)))
-                    except Exception:
-                        wts.append(1)
-                for j, k in zip(jobs, split_balanced(wts, n)):
-                    own[printers[k]].append(j)
-            else:
-                own = distribute(jobs, printers, S["dist_mode"])
+            # «التقسيم: ملفات»: ملف لكل مكنة بالدور، بترتيب القايمة، قبل ما أي مكنة تاخد ملف تاني.
+            # (قبل كده كان بيقسم بالوزن على عدد الصفحات، فملف كبير ياخد مكنة لوحده ومكنة تفضل
+            #  فاضية ومكنة تاخد ملفين - ٣ ملفات على ٣ مكن كانت تطلع ٢ + ١ + ٠.)
+            own = distribute(jobs, printers, "rr")
         self.st["pending"] = sum(len(v) for v in own.values()) + self.shared.qsize()
         return own
 
@@ -8689,7 +8679,7 @@ def format_plan(S, own, printers, count_of, notes=()):
     else:
         lines = ["Split by: %s     Order: %s     Copies: %d" % (
             "pages of each file" if split else "files",
-            "equal chunks" if S["dist_mode"] == "chunk" else "round-robin", S["copies"])]
+            "equal chunks" if split else "round-robin", S["copies"])]
     lines += list(notes)
     _tc = S.get("tray_cfg") or {}
     if S.get("tray_on") and tray_cfg_ok(_tc):
@@ -9359,6 +9349,9 @@ if tk is not None:
             self.after(400, self._restore_sashes)
             self.after(750, self._fix_v_split)
             self._setup_renaming()
+            self._install_rename_bindings()   # v264: كل كلمة في أي نافذة تتغيّر بكليك يمين
+            self._start_ui_watchdog()         # v265: لو الواجهة علّقت، يتكتب مين علّقها
+            self._ui_tick()
             self._restore_vars()
             self._watch_manual()        # من هنا ورايح: كل تغيير بإيده بيتسجل
             self._sync_transfer_flag()
@@ -11923,6 +11916,69 @@ if tk is not None:
             elif not self.printers:
                 self.log.insert("end", "Your printer list is empty - use 'Add printer...' to bring printers back")
 
+        def _names_snapshot(self):
+            """صورة من كل اسم أو ترتيب ظبطه بإيده (v264)."""
+            def _d(name):
+                try:
+                    return dict(getattr(self, name, None) or {})
+                except Exception:
+                    return None
+            def _l(name):
+                try:
+                    return list(getattr(self, name, None) or [])
+                except Exception:
+                    return None
+            snap = {"aliases": _d("aliases"), "labels": _d("labels"),
+                    "groups": _d("groups"), "file_groups": _d("file_groups"),
+                    "file_copies": _d("file_copies"),
+                    "printers": _l("printers"), "files": _l("files")}
+            try:
+                snap["printer_order"] = dict(self.cfg.get("printer_order") or {})
+            except Exception:
+                snap["printer_order"] = None
+            return snap
+
+        def _names_restore(self, snap):
+            """أي اسم أو ترتيب اتغيّر جوه الرفريش يترجع زي ما كان، ويتكتب سطر في اللوج (v264)."""
+            if not snap:
+                return
+            fixed = []
+            for k in ("aliases", "labels", "groups", "file_groups", "file_copies"):
+                old = snap.get(k)
+                cur = getattr(self, k, None)
+                if old is None or not isinstance(cur, dict) or cur == old:
+                    continue
+                fixed.append(k)
+                try:
+                    cur.clear()
+                    cur.update(old)
+                except Exception:
+                    pass
+            for k in ("printers", "files"):
+                old = snap.get(k)
+                cur = getattr(self, k, None)
+                if old is None or not isinstance(cur, list) or cur == old:
+                    continue
+                fixed.append(k)
+                try:
+                    cur[:] = list(old)
+                except Exception:
+                    pass
+            old = snap.get("printer_order")
+            if old is not None:
+                try:
+                    if dict(self.cfg.get("printer_order") or {}) != old:
+                        fixed.append("printer_order")
+                        self.cfg["printer_order"] = dict(old)
+                except Exception:
+                    pass
+            if fixed:
+                try:
+                    self.log.insert("end", "Refresh kept your names/order: %s\n" % ", ".join(fixed))
+                    self.log.yview_moveto(1)
+                except Exception:
+                    pass
+
         def _refresh_all(self):
             """زرار Refresh: يعيد رسم البرنامج من اللي في الذاكرة. مفيش أي كلام مع ويندوز هنا.
 
@@ -11936,16 +11992,17 @@ if tk is not None:
                 self.update_idletasks()
             except Exception:
                 pass
-            self._booklet_job_lang = None      # رجوع للافتراضي = دفعة جديدة: سؤال البوكلت يتسأل تاني
-            try:
-                self._apply_text_defaults()
-            except Exception:
-                pass
+            # v264: الرفريش مابيلمسش أي اسم ولا ترتيب ولا اختيار بإيده.
+            # في v263 كان بينشئ دفعة جديدة (البوكلت يتسأل تاني) وبيرجّع إعدادات النص
+            # الافتراضية (Handling/Duplex/Split/Range/Orientation) — يعني كان بيمسح
+            # اللي هو ظبطه من غير ما يقول. اتشالوا الاتنين: الرفريش بقى رسم بس.
+            _names0 = self._names_snapshot()
             try:
                 self._clear_tiles()
             except Exception:
                 pass
             self._repaint_all()                # القايمة والمربعات والمعاينة واللافتات، من الذاكرة
+            self._names_restore(_names0)
             try:
                 self.after(140, lambda: self.btn_refresh.state(["!pressed"]))
             except Exception:
@@ -12098,6 +12155,167 @@ if tk is not None:
                 if key in self.labels:
                     self._set_label(path, self.labels[key])
                 w.bind("<Button-3>", lambda e, p=path: self._label_menu(e, p), add="+")
+
+        # ---------- v264: أي كلمة في البرنامج (أي نافذة، حتى اللي بتتفتح بعدين) تتغيّر بكليك يمين
+        def _install_rename_bindings(self):
+            """كليك يمين على أي زر/لافتة/تاب في أي نافذة يفتح إعادة التسمية، والاسم يتحفظ."""
+            self.RENAME_CLASSES = ("TButton", "TCheckbutton", "TRadiobutton", "TLabelframe",
+                                   "TLabel", "Button", "Checkbutton", "Radiobutton",
+                                   "Label", "Labelframe", "TNotebook")
+            for cls in self.RENAME_CLASSES:
+                try:
+                    self.bind_class(cls, "<Button-3>", self._class_rename_menu, "+")
+                    self.bind_class(cls, "<Map>", self._class_apply_label, "+")
+                except Exception:
+                    pass
+            try:      # عناوين أعمدة القايمة (مرسومة على الكانفس مش لافتات)
+                ft = getattr(self, "lb_files", None)
+                if ft is not None and hasattr(ft, "hdr_names"):
+                    ft._on_hdr_rename = self._rename_hdr
+                    self._apply_hdr_names()
+            except Exception:
+                pass
+
+        def _apply_hdr_names(self):
+            """رجّع أسماء أعمدة القايمة اللي هو كتبها (v264)."""
+            try:
+                ft = getattr(self, "lb_files", None)
+                if ft is None or not hasattr(ft, "hdr_names"):
+                    return
+                for k in list(ft.hdr_names.keys()):
+                    v = self.labels.get("HDR:" + k)
+                    if v:
+                        ft.hdr_names[k] = v
+                ft._draw()
+            except Exception:
+                pass
+
+        def _rename_hdr(self, key):
+            """إعادة تسمية عمود من أعمدة القايمة."""
+            try:
+                ft = self.lb_files
+                cur = str(ft.hdr_names.get(key, key))
+            except Exception:
+                return
+            new = simpledialog.askstring("Rename column", "New name for this column:",
+                                         initialvalue=cur, parent=self)
+            if new is None or not new.strip() or new.strip() == cur:
+                return
+            new = new.strip()
+            try:
+                ft.hdr_names[key] = new
+                self.labels["HDR:" + key] = new
+                ft._draw()
+            except Exception:
+                pass
+            try:
+                self.save_now()
+            except Exception:
+                pass
+
+        def _rename_skip(self, w):
+            """خانات القيم اللي البرنامج بيكتب فيها أرقام: مش أسماء."""
+            for nm in ("lb_zoom", "lb_doc", "lb_paper", "lb_page", "lb_num", "lb_total"):
+                if getattr(self, nm, None) is w:
+                    return True
+            return False
+
+        def _class_apply_label(self, e):
+            """لافتة اتفتحت (نافذة جديدة أو مربع اتبنى من جديد): لو ليها اسم محفوظ نكتبه."""
+            w = getattr(e, "widget", None)
+            if w is None:
+                return
+            try:
+                cls = w.winfo_class()
+                if cls not in getattr(self, "RENAME_CLASSES", ()) or cls == "TNotebook":
+                    return
+                if self._rename_skip(w):
+                    return
+                txt = str(w.cget("text"))
+            except Exception:
+                return
+            if not txt.strip():
+                return
+            new = self.labels.get(cls + ":" + txt)
+            if new and new != txt:
+                try:
+                    w.config(text=new)
+                except Exception:
+                    pass
+
+        def _class_rename_menu(self, e):
+            """كليك يمين على أي لافتة/زر/تاب: إعادة تسمية (v264)."""
+            w = getattr(e, "widget", None)
+            if w is None:
+                return
+            try:
+                cls = w.winfo_class()
+            except Exception:
+                return
+            if cls not in getattr(self, "RENAME_CLASSES", ()):
+                return
+            if cls == "TNotebook":          # التابات ليها قايمتها هي
+                if not getattr(w, "_v264_tabs", False):
+                    try:
+                        w._v264_tabs = True
+                    except Exception:
+                        pass
+                    self._setup_tabs(w)
+                return
+            try:
+                if w.bind("<Button-3>"):     # عنده كليك يمين بتاعه (مكنة/ملف/جروب/تاب)
+                    return
+            except Exception:
+                pass
+            if self._rename_skip(w):
+                return
+            try:
+                txt = str(w.cget("text"))
+            except Exception:
+                return
+            if not txt.strip():
+                return
+            key = cls + ":" + txt
+            m = tk.Menu(self, tearoff=0)
+            m.add_command(label="Rename...", command=lambda: self._rename_any(w, key))
+            try:
+                m.tk_popup(e.x_root, e.y_root)
+            finally:
+                try:
+                    m.grab_release()
+                except Exception:
+                    pass
+
+        def _rename_any(self, w, key):
+            """إعادة تسمية أي لافتة/زر: الاسم الجديد بيتحفظ وبيتطبّق على كل اللي بنفس النص."""
+            try:
+                cur = str(w.cget("text"))
+            except Exception:
+                cur = ""
+            new = simpledialog.askstring("Rename", "New name (write it in Arabic or anything you like):",
+                                         initialvalue=cur, parent=self)
+            if new is None or not new.strip() or new.strip() == cur:
+                return
+            new = new.strip()
+            self.labels[key] = new
+            try:
+                w.config(text=new)
+            except Exception:
+                pass
+            self._apply_label_key(key, new)
+            try:
+                self.save_now()
+            except Exception:
+                pass
+
+        def _apply_label_key(self, key, new):
+            """نفس الاسم على كل اللافتات اللي في البرنامج اللي ليها نفس النص الأصلي."""
+            for w in self._walk(self):
+                try:
+                    if w.winfo_class() + ":" + str(w.cget("text")) == key:
+                        w.config(text=new)
+                except Exception:
+                    pass
 
         def _setup_tabs(self, nb):
             try:
@@ -16214,11 +16432,16 @@ if tk is not None:
             b_saveall.pack(side="left", padx=(6, 0))
             lb_save = ttk.Label(bar, text="", foreground=GRY)
             lb_save.pack(side="left", padx=(10, 0))
+            # v266: قفل النافذة بقى ما بيلغيش الحفظ، فبقى للإلغاء زرار لوحده
+            b_stop = ttk.Button(bar, text="إلغاء الحفظ", state="disabled")
+            b_stop.pack(side="left", padx=(6, 0))
 
             def save_run(files, one=False):
                 """يحفظ نسخة محسّنة لملف واحد أو لكل الملفات في الخيط: النافذة ما تقفش،
                 والتقدّم بيتكتب على الشريط (ملف كام من كام، وصفحة كام من كام)."""
-                if state.get("saving"):
+                # v266: علامة التشغيل على البرنامج نفسه مش على النافذة: لو قفل نافذة
+                # التحسين وفتحها تاني وهو بيحفظ، مايبدأش حفظ تاني فوق اللي شغال.
+                if getattr(self, "_enh_save_running", False) or state.get("saving"):
                     return
                 files = [x for x in (files or []) if x]
                 if not files:
@@ -16230,10 +16453,33 @@ if tk is not None:
                     pass
                 prm, crp = params(), v_crop.get()
                 base_rects = dict((k, dict(v)) for k, v in state["rects"].items())
+                try:      # v265: نفس الحكاية في نافذة التحسين
+                    win.grab_release()
+                except Exception:
+                    pass
                 state["saving"] = True
                 stop_ev = threading.Event()
                 state["save_stop"] = stop_ev
-                sq = state.setdefault("sq", queue.Queue())
+                sq = queue.Queue()
+                state["sq"] = sq
+                # v266: الحفظ بيمشي على البرنامج: النافذة تتقفل والدفعة تكمّل وتبلّغ
+                self._enh_save_running = True
+                self._enh_save_q = sq
+                self._enh_save_stop = stop_ev
+                self._enh_save_one = bool(one)
+                self._enh_save_info = {"text": ""}
+                # v267: أي نافذة تحسين مفتوحة بتتسجل هنا، فالتقدّم بيتكتب فيها
+                # (ولو اتقفلت واتفتحت تانية، التقدّم يروح للنافذة الجديدة)
+                self._enh_save_ui = dict(win=win, lb=lb_save, b_save=b_save,
+                                         b_saveall=b_saveall, b_stop=b_stop)
+                # v266: صورة قايمة الملفات وتصحيحاتها وقت الدوسة، فأي تغيير بعد كده
+                # (مسح / إضافة / ترتيب / تعديل تصحيح) مايغيّرش الدفعة اللي في إيده
+                rects_by_file = {}
+                for _fp in files:
+                    try:
+                        rects_by_file[_fp] = dict(base_rects if _fp == f else (self.enh_rects.get(_fp) or {}))
+                    except Exception:
+                        rects_by_file[_fp] = {}
                 try:
                     while True:
                         sq.get_nowait()
@@ -16246,6 +16492,10 @@ if tk is not None:
                         _b.config(state="disabled")
                     except Exception:
                         pass
+                try:
+                    b_stop.config(state="normal", command=stop_ev.set)
+                except Exception:
+                    pass
                 try:
                     b_save.config(text="جاري الحفظ...")
                 except Exception:
@@ -16261,7 +16511,7 @@ if tk is not None:
                             sq.put(("f", i + 1, n_files, os.path.basename(fp)))
                         except Exception:
                             pass
-                        rcs = base_rects if fp == f else (self.enh_rects.get(fp) or {})
+                        rcs = rects_by_file.get(fp) or {}
 
                         def prog(k, nn, _i=i, _fp=fp):
                             try:
@@ -16295,53 +16545,99 @@ if tk is not None:
                     messagebox.showerror("حفظ نسخة", str(e), parent=win)
                     return
 
+                def _win_alive():
+                    try:
+                        return bool(win.winfo_exists())
+                    except Exception:
+                        return False
+
                 def finish(results):
                     state["saving"] = False
-                    for _b in (b_save, b_saveall):
+                    self._enh_save_running = False
+                    ui = getattr(self, "_enh_save_ui", None) or {}
+                    for _b in (ui.get("b_save"), ui.get("b_saveall")):
                         try:
                             _b.config(state="normal")
                         except Exception:
                             pass
                     try:
-                        b_save.config(text="حفظ نسخة")
-                        lb_save.config(text="")
+                        ui.get("b_stop").config(state="disabled")
                     except Exception:
                         pass
+                    try:
+                        ui.get("b_save").config(text="حفظ نسخة")
+                        ui.get("lb").config(text="")
+                    except Exception:
+                        pass
+                    _uiw = ui.get("win")
+                    self._enh_save_ui = None
+                    self._enh_save_info = {"text": ""}
+
+                    def _alive(w):
+                        try:
+                            return w is not None and bool(w.winfo_exists())
+                        except Exception:
+                            return False
+                    _parent = _uiw if _alive(_uiw) else self
                     ok = [(fp, r) for fp, r in results if r.get("path") and not r.get("err")]
                     bad = [(fp, r) for fp, r in results if r.get("err") or not r.get("path")]
+                    try:      # v266: سطر في لوج البرنامج: النتيجة تبان حتى لو النافذة اتقفلت
+                        self.log.insert("end", "Save copies: %d of %d saved%s%s\n" % (
+                            len(ok), n_files, "  (stopped)" if stop_ev.is_set() else "",
+                            ("  - failed: " + ", ".join(os.path.basename(x) for x, _r in bad[:6])) if bad else ""))
+                        self.log.yview_moveto(1)
+                    except Exception:
+                        pass
                     if one:
                         if bad:
                             messagebox.showerror("حفظ نسخة", "مقدرتش أحفظ: %s" % (bad[0][1].get("err") or "?"),
-                                                 parent=win)
+                                                 parent=_parent)
                         else:
                             messagebox.showinfo("حفظ نسخة", "اتحفظت %d صفحة في:\n%s" % (
-                                ok[0][1].get("pages") or 0, ok[0][1].get("path") or ""), parent=win)
+                                ok[0][1].get("pages") or 0, ok[0][1].get("path") or ""), parent=_parent)
                         return
                     if not bad:
                         messagebox.showinfo("حفظ نسخة", "اتحفظت %d نسخة (ملف من %d)." % (len(ok), len(results)),
-                                            parent=win)
+                                            parent=_parent)
                         return
                     lines = ["اتحفظت %d من %d ملف." % (len(ok), len(results)), "", "اللي ما اتحفظش:"]
                     for fp, r in bad:
                         lines.append("• %s — %s" % (os.path.basename(fp), (r.get("err") or "مش معروف")[:120]))
-                    messagebox.showinfo("حفظ نسخة", "\n".join(lines), parent=win)
+                    messagebox.showinfo("حفظ نسخة", "\n".join(lines), parent=_parent)
+
+                def _ui_push(txt, btxt=None):
+                    """التقدّم بيتحفظ على البرنامج، وبيتكتب في أي نافذة تحسين مفتوحة دلوقتي (v267)."""
+                    try:
+                        self._enh_save_info = {"text": txt}
+                    except Exception:
+                        pass
+                    ui = getattr(self, "_enh_save_ui", None) or {}
+                    try:
+                        if ui.get("lb") is not None:
+                            ui["lb"].config(text=txt)
+                    except Exception:
+                        pass
+                    if btxt is not None:
+                        try:
+                            if ui.get("b_save") is not None:
+                                ui["b_save"].config(text=btxt)
+                        except Exception:
+                            pass
 
                 def poll_save():
+                    n_done = 0
                     try:
                         while True:
                             m = sq.get_nowait()
+                            n_done += 1
+                            if n_done >= 200:      # v266: نداء قصير زي باقي الواجهة
+                                break
                             if m[0] == "f":
-                                try:
-                                    lb_save.config(text="ملف %d من %d — %s" % (m[1], m[2], m[3]))
-                                    b_save.config(text="حفظ %d/%d" % (m[1], m[2]))
-                                except Exception:
-                                    pass
+                                _ui_push("ملف %d من %d — %s" % (m[1], m[2], m[3]),
+                                         "حفظ %d/%d" % (m[1], m[2]))
                             elif m[0] == "p":
-                                try:
-                                    lb_save.config(text="ملف %d من %d — صفحة %d من %d" % (
-                                        m[1], m[2], m[4], m[5]))
-                                except Exception:
-                                    pass
+                                _ui_push("ملف %d من %d — صفحة %d من %d" % (
+                                    m[1], m[2], m[4], m[5]))
                             else:
                                 finish(m[1] or [])
                                 return
@@ -16349,18 +16645,42 @@ if tk is not None:
                         pass
                     except Exception:
                         pass
-                    try:
-                        win.after(120, poll_save)
+                    try:      # v266: الجدولة على البرنامج: الحفظ مايبقاش يتيم لو النافذة اتقفلت
+                        self.after(120, poll_save)
                     except Exception:
                         pass
 
                 try:
-                    win.after(120, poll_save)
+                    self.after(120, poll_save)
                 except Exception:
                     pass
 
             b_save.config(command=lambda: save_run([f], one=True))
             b_saveall.config(command=lambda: save_run(list(self.files)))
+            # v267: النافذة اتفتحت والحفظ شغال في الخلفية؟ تبان فيه حالته وتوصّل بيه،
+            # بدل ما تفتح فاضية كأن مفيش حاجة بتحصل.
+            if getattr(self, "_enh_save_running", False):
+                try:
+                    self._enh_save_ui = dict(win=win, lb=lb_save, b_save=b_save,
+                                             b_saveall=b_saveall, b_stop=b_stop)
+                except Exception:
+                    pass
+                try:
+                    lb_save.config(text=(getattr(self, "_enh_save_info", {}) or {}).get("text")
+                                        or "الحفظ شغال في الخلفية...")
+                except Exception:
+                    pass
+                for _b in (b_save, b_saveall):
+                    try:
+                        _b.config(state="disabled")
+                    except Exception:
+                        pass
+                try:
+                    _stop = getattr(self, "_enh_save_stop", None)
+                    if _stop is not None:
+                        b_stop.config(state="normal", command=_stop.set)
+                except Exception:
+                    pass
             ttk.Button(bar, text="تمام للملف ده", command=apply_one).pack(side="right", padx=(6, 0))
             ttk.Button(bar, text="طبّق على كل الملفات", command=apply_all).pack(side="right", padx=(6, 0))
             if f in self.enh_files:
@@ -16378,22 +16698,22 @@ if tk is not None:
 
             def _on_destroy(e):
                 if e.widget is win:
+                    # v266: قفل النافذة بيوقف المعاينة بس. الحفظ اللي في إيده بيكمّل
+                    # على قايمته هو، ويبلّغ في لوج البرنامج لما يخلص.
                     state["stop"] = True
-                    try:
-                        if state.get("save_stop") is not None:
-                            state["save_stop"].set()
-                    except Exception:
-                        pass
                     try:
                         state["wq"].put_nowait(None)
                     except Exception:
                         pass
+                    try:      # v267: النافذة دي اتقفلت: التقدّم يروح للنافذة اللي تفتح بعدها
+                        ui = getattr(self, "_enh_save_ui", None) or {}
+                        if ui.get("win") is win:
+                            self._enh_save_ui = None
+                    except Exception:
+                        pass
             win.bind("<Destroy>", _on_destroy, add="+")
             win.after(60, poll_img)          # يستلم الصور اللي بتترسم في الخلفية
-            try:
-                win.grab_set()
-            except tk.TclError:
-                pass
+            # v266: مفيش grab: نافذة التحسين ما بتحبسش البرنامج — يقدر يشتغل وراها عادي
             win.after(120, lambda: (render(), cv.focus_set()))
 
         def _pv_src(self, path):
@@ -17307,6 +17627,10 @@ if tk is not None:
                 self.report.reset(printers)
                 self._stops = []
             self.nb.select(self.report)
+            try:      # v265: قفل نافذة قديم (grab) بيمنع ويندوز يرجّع البرنامج من التاسك بار
+                self.grab_release()
+            except Exception:
+                pass
             stop = threading.Event()
             self.stop = stop
             self._stops = [e for e in getattr(self, "_stops", []) if not e.is_set()] + [stop]
@@ -18894,9 +19218,71 @@ if tk is not None:
             except Exception:
                 pass
 
+        def _log_append(self, lines, keep=3000):
+            """سطر واحد لكل دفعة رسايل بدل سطر لكل رسالة (v265).
+            في v264 كل رسالة كانت بتعمل insert + yview لوحدها: ١٠٠ عملية رسم في
+            النداء الواحد، والواجهة تقعد مشغولة مئات المللي ثانية أثناء الطباعة."""
+            if not lines:
+                return
+            try:
+                self.log.insert("end", "\n".join(str(x).rstrip("\n") for x in lines) + "\n")
+                self.log.yview_moveto(1)
+            except Exception:
+                return
+            try:      # اللوج ما يكبرش بلا حدود جوه دفعة طويلة
+                n = int(str(self.log.index("end-1c")).split(".")[0])
+                if n > keep + 400:
+                    self.log.delete("1.0", "%d.0" % (n - keep))
+            except Exception:
+                pass
+
+        def _start_ui_watchdog(self):
+            """حارس الواجهة (v265): لو الإيفنت لوب وقف أكتر من ثانيتين، بيكتب
+            ستاك الخيط الرئيسي في ui_stall.log جنب الإعدادات، عشان المرة الجاية
+            يبان بالاسم إيه اللي معلّق الواجهة بدل التخمين."""
+            self._ui_beat = time.time()
+            try:
+                self._ui_stall_log = os.path.join(os.path.dirname(settings_path() or "."), "ui_stall.log")
+            except Exception:
+                self._ui_stall_log = "ui_stall.log"
+            ui_tid = threading.get_ident()
+            path = self._ui_stall_log
+
+            def loop():
+                import sys as _sys
+                last = 0.0
+                while True:
+                    try:
+                        time.sleep(0.5)
+                        lag = time.time() - float(getattr(self, "_ui_beat", 0) or 0)
+                        now = time.time()
+                        if lag >= 2.0 and now - last >= 20.0:
+                            last = now
+                            fr = _sys._current_frames().get(ui_tid)
+                            txt = "".join(traceback.format_stack(fr)) if fr is not None else "(no frame)"
+                            with open(path, "a", encoding="utf-8") as f:
+                                f.write("\n=== UI stalled %.1fs at %s ===\n%s\n"
+                                        % (lag, time.strftime("%Y-%m-%d %H:%M:%S"), txt))
+                    except Exception:
+                        pass
+
+            try:
+                threading.Thread(target=loop, daemon=True, name="ui-watch").start()
+            except Exception:
+                pass
+
+        def _ui_tick(self):
+            """نبضة الواجهة: بتتكتب من الإيفنت لوب نفسه (v265)."""
+            self._ui_beat = time.time()
+            try:
+                self.after(400, self._ui_tick)
+            except Exception:
+                pass
+
         def _drain(self):
             """يقرا رسايل الخلفية. الوقت محدود والرسم مجمّع، فالواجهة ما تقفش أبدًا."""
             more, dirty_rows, dirty_kinds = False, False, False
+            log_lines = []          # v265: كل سطور اللوج بتتكتب مرة واحدة في آخر الدفعة
             dirty_rep = set()
             t0, n_msgs = time.time(), 0
             try:
@@ -18913,13 +19299,11 @@ if tk is not None:
                         elif m[0] == "pv":
                             self._pv_swap(m[1], m[2], m[3], m[4] if len(m) > 4 else "crisp")
                         elif m[0] == "slow":
-                            self.log.insert("end", m[1] + "\n")
-                            self.log.yview_moveto(1)
+                            log_lines.append(m[1])
                         elif m[0] == "voices":
                             line = self._voices_line(m[1]) if m[1] else ""
                             if line:
-                                self.log.insert("end", line + "\n")
-                                self.log.yview_moveto(1)
+                                log_lines.append(line)
                             try:      # الإعدادات مفتوحة: السطر يتحدّث بالأصوات اللي لقاها
                                 lb = getattr(self, "_voice_note_lbl", None)
                                 if lb is not None and lb.winfo_exists():
@@ -18985,8 +19369,7 @@ if tk is not None:
                                 except Exception:
                                     pass
                     else:
-                        self.log.insert("end", m)
-                        self.log.yview_moveto(1)
+                        log_lines.append(m)
             except queue.Empty:
                 pass
             except Exception:            # رسالة وحشة ما توقفش طابور الرسايل كله
@@ -18997,6 +19380,11 @@ if tk is not None:
                     pass
             finally:
                 try:
+                    if log_lines:
+                        self._log_append(log_lines)
+                except Exception:
+                    pass
+                try:
                     if dirty_rep:
                         self.report.flush(dirty_rep)
                     if dirty_kinds:
@@ -19006,7 +19394,9 @@ if tk is not None:
                 except Exception:
                     pass
                 try:
-                    self.after(5 if more else 150, self._drain)
+                    # v265: ٢٠ مللي بدل ٥ لما يبقى في رسايل مستنية: الواجهة تفضل فاضية
+                    # أغلب الوقت، فالويندوز يلاقيها جاهزة يرجّع النافذة من التاسك بار.
+                    self.after(20 if more else 150, self._drain)
                 except Exception:
                     pass
 
@@ -19053,6 +19443,9 @@ class FileTable(tk.Frame):
         self.HDR = 18            # سطر العناوين فوق القايمة
         self._hdrbg = "#f2f4f7"  # خلفية سطر العناوين
         self._hdrfg = "#6b737d"  # لون كلام سطر العناوين
+        # v264: أسماء أعمدة القايمة (بتتحفظ في labels بمفتاح HDR:<الأصل>)
+        self.hdr_names = {"#": "#", "FILE": "FILE", "PAGES": "PAGES", "COPIES": "COPIES"}
+        self._on_hdr_rename = None
         self._drag_i = None
         self._drag_to = None
         self._drag_y = 0
@@ -19068,6 +19461,7 @@ class FileTable(tk.Frame):
         self.cv.pack(side="left", fill="both", expand=True)
         self.cv.bind("<Configure>", lambda e: self._draw())
         self.cv.bind("<Button-1>", self._click)
+        self.cv.bind("<Button-3>", self._hdr_menu)     # v264: كليك يمين على سطر العناوين
         self.cv.bind("<Escape>", self._esc)          # Esc يقفل اللافته من غير أي تغيير
         self.cv.bind("<Motion>", self._hover)        # الخلية اللي تحت الماوس تبان
         self.cv.bind("<Leave>", self._leave)
@@ -19438,6 +19832,44 @@ class FileTable(tk.Frame):
         except Exception:
             return name
 
+    def hdr_text(self, key):
+        """اسم العمود اللي هو كتبه، أو الأصل (v264)."""
+        try:
+            return str(self.hdr_names.get(key) or key)
+        except Exception:
+            return key
+
+    def _hdr_menu(self, e):
+        """كليك يمين على سطر العناوين: إعادة تسمية العمود اللي تحت الماوس (v264)."""
+        try:
+            if int(e.y) > int(self.HDR) + 2:
+                return
+        except Exception:
+            return
+        cb = self._on_hdr_rename
+        if cb is None:
+            return
+        try:
+            hdr, nx1, nx2, cb1, cb2, rx, show_box, tailw, name0 = self._hdr_cols
+        except Exception:
+            return
+        x = int(e.x)
+        pick = None
+        if nx1 - 6 <= x <= nx2 + 6:
+            pick = "#"
+        elif show_box and abs(x - cb2) <= (tailw / 2.0) + 12:
+            pick = "COPIES"
+        elif abs(x - rx) <= (tailw / 2.0) + 12:
+            pick = "PAGES"
+        elif x >= name0 - 6:
+            pick = "FILE"
+        if pick is None:
+            return
+        try:
+            cb(pick)
+        except Exception:
+            pass
+
     def _draw(self):
         cv = self.cv
         try:
@@ -19493,11 +19925,11 @@ class FileTable(tk.Frame):
             self._hdr_cols = (hdr, nx1, nx2, cb1, cb2, rx, show_box, tailw, name0)
             # ---- سطر العناوين: بيتكتب مرة واحدة، وبيتحرك مع الصفوف زي أي صف
             cv.create_rectangle(0, 0, w, hdr, fill=hbg, outline="")
-            cv.create_text((nx1 + nx2) / 2.0, hdr // 2, text="#", font=hf, fill=hfg)
-            cv.create_text(name0, hdr // 2, text="FILE", anchor="w", font=hf, fill=hfg)
-            cv.create_text(rx, hdr // 2, text="PAGES", anchor="e", font=hf, fill=hfg)
+            cv.create_text((nx1 + nx2) / 2.0, hdr // 2, text=self.hdr_text("#"), font=hf, fill=hfg)
+            cv.create_text(name0, hdr // 2, text=self.hdr_text("FILE"), anchor="w", font=hf, fill=hfg)
+            cv.create_text(rx, hdr // 2, text=self.hdr_text("PAGES"), anchor="e", font=hf, fill=hfg)
             if show_box:      # آخر الخانة: ما يتلاقاش مع PAGES على أي عرض
-                cv.create_text(cb2, hdr // 2, text="COPIES", anchor="e", font=hf, fill=hfg)
+                cv.create_text(cb2, hdr // 2, text=self.hdr_text("COPIES"), anchor="e", font=hf, fill=hfg)
             cv.create_line(0, hdr, w, hdr, fill=self._border)
             for k in range(self._vis):
                 i = self._first + k
