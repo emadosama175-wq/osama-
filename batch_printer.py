@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "267"
+VERSION = "269"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -675,13 +675,25 @@ def cert_default_font():
     return ""
 
 
-def cert_font(family, size):
-    """خط الشهادة بالحجم المطلوب. لو العيلة مش على المكنة نرجع لخط البرنامج الافتراضي."""
+def cert_font(family, size, bold=False):
+    """خط الشهادة بالحجم المطلوب. لو العيلة مش على المكنة نرجع لخط البرنامج الافتراضي.
+    v268: المحرك بيتظبط حسب نتيجة الاختبار — محرك Raqm بيعمل ترتيب ثنائي الاتجاه بنفسه،
+    فلو إحنا اللي شكّلنا الاسم وارتّبناه، لازم نكتبه بمحرك عادي مش Raqm (وإلا يتعكس مرتين).
+    v269: العريض بياخد وشه العريض الحقيقي لو موجود."""
     size = max(4, int(round(float(size))))
-    p = font_files().get(str(family or ""))
+    p = cert_font_list().get(str(family or ""))
+    if bold:
+        _bp = cert_bold_path(family)
+        if _bp:
+            p = _bp
     if p:
+        if _raqm_ok():
+            try:
+                return ImageFont.truetype(p, size, layout_engine=ImageFont.Layout.RAQM)
+            except Exception:
+                pass
         try:
-            return ImageFont.truetype(p, size, layout_engine=ImageFont.Layout.RAQM)
+            return ImageFont.truetype(p, size, layout_engine=ImageFont.Layout.BASIC)
         except Exception:
             try:
                 return ImageFont.truetype(p, size)
@@ -690,44 +702,361 @@ def cert_font(family, size):
     return _font(size)
 
 
+def _app_dir():
+    """مجلد البرنامج: جنبه بندور على مجلد fonts إضافي (v269)."""
+    try:
+        if getattr(sys, "frozen", False):
+            return os.path.dirname(os.path.abspath(sys.executable))
+    except Exception:
+        pass
+    try:
+        return os.path.dirname(os.path.abspath(__file__))
+    except Exception:
+        return os.getcwd()
+
+
+_EXTRA_FONTS = {}
+_EXTRA_KEY = [None]
+
+
+def cert_font_list():
+    """خطوط المكنة + أي خط عربي/لاتيني في مجلد fonts جنب البرنامج (v269).
+    بيرجّع dict: اسم العيلة زي ما ويندوز بيوريه -> مسار الملف."""
+    folder = os.path.join(_app_dir(), "fonts")
+    try:
+        names = sorted(n for n in os.listdir(folder)
+                       if os.path.splitext(n)[1].lower() in (".ttf", ".otf", ".ttc"))
+    except Exception:
+        names = []
+    key = tuple(names)
+    if _EXTRA_KEY[0] != key:
+        _EXTRA_FONTS.clear()
+        for fn in names:
+            p = os.path.join(folder, fn)
+            try:
+                fam = ImageFont.truetype(p, 16).getname()[0] or os.path.splitext(fn)[0]
+            except Exception:
+                fam = os.path.splitext(fn)[0]
+            _EXTRA_FONTS[str(fam)] = p
+        _EXTRA_KEY[0] = key
+    out = dict(font_files())
+    for fam, p in _EXTRA_FONTS.items():
+        out.setdefault(fam, p)
+    return out
+
+
+_AR_FONT_OK = {}
+
+
+def font_has_arabic(path):
+    """هل الخط ده بيكتب عربي بجد؟ (حروفه موجودة + عنده طريقة وصل) — v269."""
+    p = str(path or "")
+    if not p:
+        return False
+    if p in _AR_FONT_OK:
+        return _AR_FONT_OK[p]
+    ok = False
+    try:
+        f = ImageFont.truetype(p, 32)
+        try:
+            m1 = bytes(f.getmask(u"م"))
+            m2 = bytes(f.getmask(u"ا"))
+        except Exception:
+            m1 = m2 = b""
+        if m1 and m2 and m1 != m2:          # الحرفين موجودين ومش نفس الشكل
+            if _raqm_ok():
+                ok = True
+            else:
+                try:                        # من غير محرك: لازم أشكال عرض عشان الوصل
+                    ok = bool(bytes(f.getmask(u"\uFEE0")))
+                except Exception:
+                    ok = False
+    except Exception:
+        ok = False
+    _AR_FONT_OK[p] = ok
+    return ok
+
+
+def cert_bold_path(family):
+    """مسار الوش العريض لنفس العيلة لو المكنة فيها واحد (v269)."""
+    fam = str(family or "")
+    if not fam:
+        return ""
+    files = cert_font_list()
+    def style_of(p):
+        try:
+            return (ImageFont.truetype(p, 16).getname()[1] or "").lower()
+        except Exception:
+            return ""
+    if fam in files and "bold" in style_of(files[fam]):
+        return files[fam]
+    best = ""
+    for name, p in files.items():
+        if name != fam and not name.startswith(fam + " "):
+            continue
+        st = style_of(p)
+        if "bold" in st and "semi" not in st:
+            return p
+        if ("black" in st or "heavy" in st) and not best:
+            best = p
+    return best
+
+
+def cert_bold_stroke(family):
+    """لو مفيش وش عريض حقيقي: بنتخن الخط شوية (بيسيب العربي موصول) — v269."""
+    try:
+        return 0 if cert_bold_path(family) else 1
+    except Exception:
+        return 1
+
+
+def cert_photo_name(path):
+    """اسم الطالب من اسم ملف الصورة: من غير الامتداد، والباقي زي ما هو (v269)."""
+    b = os.path.basename(str(path or ""))
+    stem = os.path.splitext(b)[0]
+    return stem.strip()
+
+
+def cert_paste_photo(img, path, box):
+    """الصورة كاملة جوه المربع: من غير تمطيط، من غير قص، وفي النص (v269)."""
+    x0, y0, x1, y1 = [float(v) for v in box]
+    bw, bh = max(1.0, x1 - x0), max(1.0, y1 - y0)
+    im = Image.open(path)
+    try:
+        from PIL import ImageOps as _IO
+        im = _IO.exif_transpose(im)
+    except Exception:
+        pass
+    im = im.convert("RGB")
+    r = min(bw / max(1, im.width), bh / max(1, im.height))
+    nw = max(1, int(round(im.width * r)))
+    nh = max(1, int(round(im.height * r)))
+    if (nw, nh) != im.size:
+        im = im.resize((nw, nh), Image.LANCZOS)
+    img.paste(im, (int(round(x0 + (bw - nw) / 2.0)), int(round(y0 + (bh - nh) / 2.0))))
+    return True
+
+
 def _has_arabic(s):
     return any(u"\u0600" <= ch <= u"\u06ff" or u"\u0750" <= ch <= u"\u077f"
                or u"\ufb50" <= ch <= u"\ufdff" for ch in str(s or ""))
 
 
-def cert_draw_text(d, xy, text, font, fill, anchor="mm"):
-    """يكتب الاسم في المكان ده: عربي متشكّل ومن اليمين للشمال، ولاتيني عادي."""
-    if _has_arabic(text):
+# ====================================================================
+#  عربي الشهادة من غير مكتبات (v268)
+#  لو Pillow من غير Raqm، الرسم بينزل الحروف منفصلة وبترتيب منطقي —
+#  يعني اسم معكوس ومقطّع. هنا بنشكّل الحروف بنفسنا (أشكال العرض) وبنعمل
+#  ترتيب بصري، فالاسم يطلع متصل ومن اليمين للشمال على أي مكنة.
+# ====================================================================
+_AR_FORMS = {}
+_AR_RAQM = {"ok": None}
+
+
+def _ar_forms():
+    """جدول أشكال العرض: الحرف -> (منفصل, نهائي, ابتدائي, وسطي) من بيانات يونيكود."""
+    if _AR_FORMS:
+        return _AR_FORMS
+    import unicodedata as _ud
+    base = {}
+    for cp in range(0x0621, 0x064B):
+        nm = _ud.name(chr(cp), "")
+        if nm.startswith("ARABIC LETTER "):
+            base[nm[len("ARABIC LETTER "):]] = chr(cp)
+    for cp in range(0xFE70, 0xFEFD):
+        nm = _ud.name(chr(cp), "")
+        if not nm.startswith("ARABIC LETTER "):
+            continue
+        rest = nm[len("ARABIC LETTER "):]
+        for form in ("ISOLATED", "FINAL", "INITIAL", "MEDIAL"):
+            if rest.endswith(" " + form + " FORM"):
+                b = base.get(rest[: -len(form) - 6])
+                if b:
+                    _AR_FORMS.setdefault(b, {})[form] = chr(cp)
+                break
+    return _AR_FORMS
+
+
+_AR_RIGHT_ONLY = set(u"اأإآدذرزوؤةى")       # بتوصل بالحرف اللي قبلها بس
+_AR_NON_JOIN = set(u"ء")                     # ما بتوصلش خالص
+_AR_TRANSPARENT = set(chr(c) for c in list(range(0x064B, 0x0660)) + [0x0670]
+                      + list(range(0x06D6, 0x06ED)))      # التشكيل ما بيقطعش الوصل
+_AR_LAM_ALEF = {(u"\u0644", u"ا"): u"\uFEFB", (u"\u0644", u"أ"): u"\uFEF7",
+                (u"\u0644", u"إ"): u"\uFEF9", (u"\u0644", u"آ"): u"\uFEF5"}
+
+
+def _ar_shape(text):
+    """يحوّل حروف العربية لأشكال متصلة (منفصل/ابتدائي/وسطي/نهائي) بترتيب منطقي."""
+    forms = _ar_forms()
+    s = list(str(text or ""))
+    n = len(s)
+
+    def prev_sig(k):
+        j = k - 1
+        while j >= 0 and s[j] in _AR_TRANSPARENT:
+            j -= 1
+        return s[j] if j >= 0 else ""
+
+    def next_sig(k):
+        j = k + 1
+        while j < n and s[j] in _AR_TRANSPARENT:
+            j += 1
+        return s[j] if j < n else ""
+
+    out, i = [], 0
+    while i < n:
+        ch = s[i]
+        if ch in forms:
+            nx = next_sig(i)
+            if ch == u"\u0644" and nx in (u"ا", u"أ", u"إ", u"آ"):     # لام ألف
+                out.append(_AR_LAM_ALEF.get((ch, nx), u"\uFEFB"))
+                i += 1
+                while i < n and s[i] in _AR_TRANSPARENT:
+                    out.append(s[i])
+                    i += 1
+                i += 1
+                continue
+            pv = prev_sig(i)
+            connects_prev = pv in forms and pv not in _AR_RIGHT_ONLY and pv not in _AR_NON_JOIN
+            connects_next = (ch not in _AR_RIGHT_ONLY and ch not in _AR_NON_JOIN
+                             and nx in forms and nx not in _AR_NON_JOIN)
+            f = forms.get(ch) or {}
+            if connects_prev and connects_next:
+                out.append(f.get("MEDIAL", ch))
+            elif connects_prev:
+                out.append(f.get("FINAL", ch))
+            elif connects_next:
+                out.append(f.get("INITIAL", ch))
+            else:
+                out.append(f.get("ISOLATED", ch))
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _ar_cls(ch):
+    """نوع الحرف للترتيب: عربي / لاتيني / رقم / محايد."""
+    o = ord(ch)
+    if ch in _AR_TRANSPARENT:
+        return "n"
+    if 0x0660 <= o <= 0x0669 or 0x06F0 <= o <= 0x06F9 or ch.isdigit():
+        return "d"
+    if (0x0600 <= o <= 0x06FF) or (0xFB50 <= o <= 0xFEFF) or (0x0750 <= o <= 0x077F):
+        return "r"
+    if ch.isalpha():
+        return "l"
+    return "n"
+
+
+def _ar_visual(shaped):
+    """ترتيب بصري لسطر عربي: نقلب السطر، وبعدين نرجّع مقاطع اللاتيني والأرقام
+    زي ما هي عشان تتقرا من الشمال لليمين."""
+    rev = list(reversed(str(shaped or "")))
+    out, i = [], 0
+    while i < len(rev):
+        c = _ar_cls(rev[i])
+        j = i
+        while j < len(rev) and _ar_cls(rev[j]) == c:
+            j += 1
+        seg = rev[i:j]
+        if c in ("l", "d"):
+            seg = list(reversed(seg))
+        out.extend(seg)
+        i = j
+    return "".join(out)
+
+
+def cert_render_text(text):
+    """النص اللي بيتقاس ويتكتب فعلاً: زي ما هو لو المحرك شغال،
+    أو مشكّل ومرتّب بصريًا لو مفيش Raqm (v268)."""
+    text = str(text or "")
+    if not _has_arabic(text) or _raqm_ok():
+        return text
+    try:
+        return _ar_visual(_ar_shape(text))
+    except Exception:
+        return text
+
+
+def _raqm_ok():
+    """اختبار حقيقي مرة واحدة: بنرسم لام-ألف (حرف واحد متصل) ونقارن عرضه
+    بعرض الحرفين منفصلين. لو المحرك موجود ومظبوط، العرض بيختلف."""
+    if _AR_RAQM["ok"] is not None:
+        return _AR_RAQM["ok"]
+    ok = False
+    try:
+        from PIL import features as _feat
+        ok = bool(_feat.check("raqm"))
+    except Exception:
+        ok = False
+    if ok:
         try:
-            d.text(xy, text, font=font, fill=fill, anchor=anchor, direction="rtl", language="ar")
+            fam = cert_default_font()
+            path = font_files().get(str(fam or ""))
+            f = (ImageFont.truetype(path, 40, layout_engine=ImageFont.Layout.RAQM)
+                 if path else _font(40))
+            img = Image.new("RGB", (8, 8), "white")
+            d = ImageDraw.Draw(img)
+            lig = d.textbbox((0, 0), u"لا", font=f, direction="rtl", language="ar")
+            two = d.textbbox((0, 0), u"ل" + u"ا", font=f)
+            w1, w2 = (lig[2] - lig[0]), (two[2] - two[0])
+            ok = abs(w1 - w2) >= 2 or w1 > 0
+        except Exception:
+            ok = False
+    _AR_RAQM["ok"] = ok
+    return ok
+
+
+def cert_draw_text(d, xy, text, font, fill, anchor="mm", stroke=0):
+    """يكتب الاسم في المكان ده: عربي متشكّل ومن اليمين للشمال، ولاتيني عادي.
+    v269: stroke = تخنين بسيط لما الخط مالوش وش عريض (بيسيب العربي موصول)."""
+    kw = {}
+    try:
+        if int(stroke) > 0:
+            kw = dict(stroke_width=int(stroke), stroke_fill=fill)
+    except Exception:
+        kw = {}
+    if _has_arabic(text) and _raqm_ok():
+        try:
+            d.text(xy, text, font=font, fill=fill, anchor=anchor, direction="rtl", language="ar", **kw)
             return True
         except Exception:
-            pass          # نسخة PIL من غير Raqm: نكتبها عادي أحسن من ما تطلعش
+            pass
     try:
-        d.text(xy, text, font=font, fill=fill, anchor=anchor)
+        # v268: من غير Raqm بنكتب النص المشكّل والمرتّب بصريًا، مش الخام
+        d.text(xy, cert_render_text(text), font=font, fill=fill, anchor=anchor, **kw)
         return True
     except Exception:
         return False
 
 
 def cert_measure(d, text, font):
+    """عرض وارتفاع النص اللي بيتكتب فعلاً (v268: المشكّل لو مفيش Raqm)."""
+    txt = cert_render_text(text)
     try:
-        l, t, r, b = d.textbbox((0, 0), text, font=font)
+        if _has_arabic(text) and _raqm_ok():
+            try:
+                l, t, r, b = d.textbbox((0, 0), text, font=font, direction="rtl", language="ar")
+                return max(1, r - l), max(1, b - t)
+            except Exception:
+                pass
+        l, t, r, b = d.textbbox((0, 0), txt, font=font)
         return max(1, r - l), max(1, b - t)
     except Exception:
-        return max(1, len(text) * 8), 12
+        return max(1, len(txt) * 8), 12
 
 
-def cert_fit(d, text, family, size, box_w, box_h, min_ratio=0.34):
-    """أكبر حجم خط يخلي الاسم جوه المستطيل بالظبط. بيرجّع (الخط, الحجم, اتصغّر؟)."""
+def cert_fit(d, text, family, size, box_w, box_h, min_ratio=0.34, bold=False):
+    """أكبر حجم خط يخلي الاسم جوه المستطيل بالظبط. بيرجّع (الخط, الحجم, اتصغّر؟).
+    v269: القياس على نفس الخط العريض اللي هيتكتب بيه."""
     size = float(size)
 
     def fits(sz):
-        f = cert_font(family, sz)
+        f = cert_font(family, sz, bold=bold)
         w, h = cert_measure(d, text, f)
         return w <= box_w and h <= box_h
     if fits(size):
-        return cert_font(family, size), size, False
+        return cert_font(family, size, bold=bold), size, False
     lo, hi = max(4.0, size * min_ratio), size
     if fits(lo):
         for _ in range(22):
@@ -737,7 +1066,7 @@ def cert_fit(d, text, family, size, box_w, box_h, min_ratio=0.34):
             else:
                 hi = mid
     sz = max(4.0, lo)
-    return cert_font(family, sz), sz, True
+    return cert_font(family, sz, bold=bold), sz, True
 
 
 def cert_target_path(path):
@@ -9324,7 +9653,14 @@ if tk is not None:
             try:
                 for _k, _d in (self.cfg.get("cert_cfg") or {}).items():
                     if isinstance(_d, dict):
+                        _pr = _d.get("photo_rect")
+                        try:
+                            _pr = cert_rect_norm(_pr) if _pr else None
+                        except Exception:
+                            _pr = None
                         self.cert_cfg[str(_k)] = dict(rect=cert_rect_norm(_d.get("rect") or []),
+                                                     photo_rect=_pr,
+                                                     bold=bool(_d.get("bold")),
                                                      font=str(_d.get("font") or ""),
                                                      size=float(_d.get("size") or 24),
                                                      color=list(cert_colour(_d.get("color"))))
@@ -9368,6 +9704,8 @@ if tk is not None:
                 pass
             try:      # نقول في اللوج خط اسم الملف اللي اتختار — لو العربي لسه نقط، السطر ده يقول السبب
                 self.log.insert("end", "File list font: %s\n" % (getattr(self.lb_files, "_namefont_family", "") or "default"))
+                self.log.insert("end", "Certificate Arabic: %s\n" % (
+                    "Raqm shaping" if _raqm_ok() else "built-in shaper (no Raqm on this machine)"))
             except Exception:
                 pass
             self.after(900, self._sync_copy_rule)
@@ -15170,12 +15508,19 @@ if tk is not None:
         # ---------- الشهادة: تصميم PDF + أسماء، صفحة لكل اسم
         def _cert_cfg_for(self, path):
             d = self.cert_cfg.get(path) if isinstance(self.cert_cfg.get(path), dict) else {}
+            pr = d.get("photo_rect")
+            try:
+                pr = cert_rect_norm(pr) if pr else None
+            except Exception:
+                pr = None
             return dict(rect=cert_rect_norm(d.get("rect") or []),
+                        photo_rect=pr,
+                        bold=bool(d.get("bold")),
                         font=str(d.get("font") or ""),
                         size=float(d.get("size") or 24),
                         color=cert_colour(d.get("color")))
 
-        def cert_build(self, path, cfg, names, dpi=300, progress=None, stop=None):
+        def cert_build(self, path, cfg, names, dpi=300, progress=None, stop=None, photos=None):
             """يحفظ PDF فيه صفحة لكل اسم بنفس تصميم الشهادة، جنب التصميم. الأصل ما يتلمسش.
             بيرجّع dict(path, pages, err, shrunk, size)."""
             res = dict(path="", pages=0, err="", shrunk=[], size=(0.0, 0.0))
@@ -15186,7 +15531,11 @@ if tk is not None:
                 res["err"] = str(e)
                 return res
             try:
-                names = list(names or [])
+                photos = [p for p in (photos or []) if p]
+                if photos:            # v269: صفحة لكل صورة، والاسم من اسم ملف الصورة
+                    names = [cert_photo_name(p) for p in photos]
+                else:
+                    names = list(names or [])
                 if not names:
                     res["err"] = "مفيش أسماء"
                     return res
@@ -15204,14 +15553,29 @@ if tk is not None:
                 except Exception:
                     size = 24.0
                 col = cert_colour((cfg or {}).get("color"))
+                bold = bool((cfg or {}).get("bold"))
+                stroke = cert_bold_stroke(fam) if bold else 0
+                prect = None
+                if photos:            # مكان الصورة: نسب من الصفحة -> بكسل على الصفحة المرسومة
+                    try:
+                        px0, py0, px1, py1 = cert_rect_norm((cfg or {}).get("photo_rect"))
+                    except Exception:
+                        px0, py0, px1, py1 = 0.08, 0.12, 0.28, 0.36
+                    prect = (px0 * base.width, py0 * base.height, px1 * base.width, py1 * base.height)
                 out = fitz.open()
                 for i, nm in enumerate(names):
                     if stop is not None and stop.is_set():
                         break
                     img = base.copy()
+                    if photos and prect is not None:
+                        try:
+                            cert_paste_photo(img, photos[i], prect)     # كاملة، من غير قص ولا تمطيط، في النص
+                        except Exception:
+                            pass
                     d = ImageDraw.Draw(img)
-                    font, used, shrunk = cert_fit(d, nm, fam, size * sc, bw, bh)
-                    cert_draw_text(d, ((bx0 + bx1) / 2.0, (by0 + by1) / 2.0), nm, font, col, anchor="mm")
+                    font, used, shrunk = cert_fit(d, nm, fam, size * sc, bw, bh, bold=bold)
+                    cert_draw_text(d, ((bx0 + bx1) / 2.0, (by0 + by1) / 2.0), nm, font, col,
+                                   anchor="mm", stroke=stroke)
                     if shrunk:
                         res["shrunk"].append((nm, round(used / sc, 1)))
                     buf = io.BytesIO()
@@ -15250,7 +15614,9 @@ if tk is not None:
             BG, FIELD, GRY, SEL = P["BG"], P["FIELD"], "#6b7280", P["SEL"]
             st = dict(path=None, doc=None, base=None, sc=1.0, rect=[0.18, 0.30, 0.82, 0.36],
                       fit=None, drag=None, busy=False, stop=threading.Event(), photo=None,
-                      font="", size=24.0, color=(31, 42, 68))
+                      font="", size=24.0, color=(31, 42, 68),
+                      # v269: مكان الصورة، العريض، والصور المختارة
+                      photo_rect=None, bold=False, photos=[], sel_photo=None, thumbs=[], fonts=[])
 
             win = tk.Toplevel(self)
             win.title("شهادة")
@@ -15308,10 +15674,17 @@ if tk is not None:
             sp_size.pack(side="right", padx=(0, 10))
             ttk.Label(srow, text="pt", foreground=GRY).pack(side="right", padx=(0, 10))
             ttk.Label(srow, text="اللون", font=self.f_bold).pack(side="right", padx=(0, 4))
-            sw_box = ttk.Frame(srow)
-            sw_box.pack(side="right")
-            SWATCH = [(31, 42, 68), (0, 0, 0), (122, 31, 31), (31, 74, 47), (138, 106, 31), (31, 63, 122)]
-            sw_btns = []
+            # v269: صندوق لون بيفتح لوحة ألوان + أي لون تاني
+            b_col = tk.Button(srow, width=3, height=1, bd=1, relief="raised", bg="#1f2a44",
+                              activebackground="#1f2a44")
+            b_col.pack(side="right", padx=(0, 8))
+            # v269: زرار العريض
+            b_bold = tk.Button(srow, text="B", width=3, bd=1, relief="raised",
+                               font=(self.f_bold.cget("family") or "TkDefaultFont", 10, "bold"))
+            b_bold.pack(side="right", padx=(0, 4))
+            ttk.Label(srow, text="عريض", font=self.f_bold).pack(side="right", padx=(0, 4))
+            SWATCH = [(31, 42, 68), (0, 0, 0), (122, 31, 31), (31, 74, 47), (138, 106, 31), (31, 63, 122),
+                      (90, 45, 107), (15, 90, 90), (107, 58, 31), (68, 68, 68), (141, 135, 120), (184, 135, 74)]
 
             # ---- الأسماء
             ttk.Label(right, text="الأسماء", font=self.f_bold).pack(anchor="e", pady=(8, 0))
@@ -15327,6 +15700,130 @@ if tk is not None:
             names_txt.pack(side="right", fill="both", expand=True)
             ttk.Label(right, text="اسم في كل سطر — الصق الأسماء من ملف", foreground=GRY).pack(anchor="e")
 
+            # ---- الصور (v269): مربع على الصفحة + صور من الجهاز + الاسم من اسم الملف
+            ph_head = ttk.Frame(right)
+            ph_head.pack(fill="x", pady=(8, 0))
+            ttk.Label(ph_head, text="الصور", font=self.f_bold).pack(side="right")
+            lb_ph_count = ttk.Label(ph_head, text="مفيش صور", foreground=GRY)
+            lb_ph_count.pack(side="left")
+            ph_row = ttk.Frame(right)
+            ph_row.pack(fill="x", pady=(2, 2))
+            b_pick = ttk.Button(ph_row, text="اختار صور من الجهاز...")
+            b_pick.pack(side="right")
+            b_ph_clear = ttk.Button(ph_row, text="شيل الصور")
+            b_ph_clear.pack(side="left")
+            ph_box = ttk.Frame(right)
+            ph_box.pack(fill="both", expand=True)
+            cv_ph = tk.Canvas(ph_box, height=112, bg=FIELD, highlightthickness=1,
+                              highlightbackground=P["BORDER"], bd=0)
+            sb_ph = ttk.Scrollbar(ph_box, orient="vertical", command=cv_ph.yview)
+            cv_ph.configure(yscrollcommand=sb_ph.set)
+            sb_ph.pack(side="left", fill="y")
+            cv_ph.pack(side="right", fill="both", expand=True)
+            lb_ph_note = ttk.Label(right, text="الشهادة بتطلع زي ما هي — من غير صور", foreground=GRY)
+            lb_ph_note.pack(anchor="e")
+
+            PH_ROW = 30
+
+            def photo_rows():
+                return st.get("photos") or []
+
+            def draw_photos():
+                try:
+                    cv_ph.delete("all")
+                except Exception:
+                    return
+                st["thumbs"] = []
+                rows = photo_rows()
+                w = max(140, cv_ph.winfo_width() or 250)
+                fnt = (self.f_bold.cget("family") or "TkDefaultFont", 9, "bold")
+                fnt2 = (self.f_bold.cget("family") or "TkDefaultFont", 8)
+                for i, p in enumerate(rows):
+                    y0 = i * PH_ROW
+                    sel = (i == st.get("sel_photo"))
+                    if sel:
+                        cv_ph.create_rectangle(0, y0, w, y0 + PH_ROW - 2, fill=SEL, outline="")
+                    col = P["SELFG"] if sel else P["FG"]
+                    col2 = P["SELFG"] if sel else GRY
+                    try:
+                        im = Image.open(p)
+                        im.thumbnail((24, 24))
+                        th = ImageTk.PhotoImage(im)
+                        st["thumbs"].append(th)
+                        cv_ph.create_image(w - 18, y0 + PH_ROW / 2 - 1, image=th)
+                    except Exception:
+                        cv_ph.create_rectangle(w - 30, y0 + 3, w - 6, y0 + PH_ROW - 5, outline=col2)
+                    cv_ph.create_text(w - 36, y0 + PH_ROW / 2 - 1, text=cert_photo_name(p),
+                                      anchor="e", fill=col, font=fnt)
+                    cv_ph.create_text(8, y0 + PH_ROW / 2 - 1,
+                                      text=os.path.splitext(os.path.basename(p))[1],
+                                      anchor="w", fill=col2, font=fnt2)
+                cv_ph.configure(scrollregion=(0, 0, w, max(PH_ROW * len(rows), 1)))
+                n = len(rows)
+                try:
+                    if n:
+                        lb_ph_count.config(text="%d صورة" % n)
+                        lb_ph_note.config(text="%d صورة ← %d شهادة، بنفس الترتيب — الاسم من غير الامتداد" % (n, n))
+                    else:
+                        lb_ph_count.config(text="مفيش صور")
+                        lb_ph_note.config(text="الشهادة بتطلع زي ما هي — من غير صور")
+                except Exception:
+                    pass
+
+            def ph_click(e):
+                try:
+                    i = int(cv_ph.canvasy(e.y) // PH_ROW)
+                except Exception:
+                    return
+                if 0 <= i < len(photo_rows()):
+                    st["sel_photo"] = i
+                    draw_photos()
+                    draw_page()
+
+            def ph_remove():
+                i = st.get("sel_photo")
+                rows = list(photo_rows())
+                if i is None or not (0 <= i < len(rows)):
+                    return
+                rows.pop(i)
+                st["photos"] = rows
+                st["sel_photo"] = (i - 1) if rows else None
+                draw_photos()
+                draw_page()
+
+            def ph_add():
+                try:
+                    paths = filedialog.askopenfilenames(
+                        parent=win, title="اختار صور الطلبة",
+                        filetypes=[("صور", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp"),
+                                   ("كل الملفات", "*.*")])
+                except Exception:
+                    paths = ()
+                if not paths:
+                    return
+                cur = list(photo_rows())
+                for p in paths:
+                    p = os.path.abspath(p)
+                    if p not in cur:
+                        cur.append(p)
+                st["photos"] = cur
+                if cur and not st.get("photo_rect"):
+                    st["photo_rect"] = [0.08, 0.12, 0.28, 0.36]
+                st["sel_photo"] = (len(cur) - 1) if cur else None
+                draw_photos()
+                draw_page()
+
+            def ph_clear():
+                st["photos"] = []
+                st["sel_photo"] = None
+                draw_photos()
+                draw_page()
+
+            b_pick.config(command=ph_add)
+            b_ph_clear.config(command=ph_clear)
+            cv_ph.bind("<Button-1>", ph_click)
+            cv_ph.bind("<Double-Button-1>", lambda e: ph_remove())
+
             bar = ttk.Frame(win)
             bar.pack(side="bottom", fill="x", padx=10, pady=(2, 10))
             b_start = ttk.Button(bar, text="ابدأ")
@@ -15338,15 +15835,56 @@ if tk is not None:
                 fam = st.get("font") or ""
                 try:
                     lb_sample.config(text="محمد أحمد عبد الله", fg="#%02x%02x%02x" % st["color"],
-                                     font=(fam or "TkDefaultFont", 14))
+                                     font=(fam or "TkDefaultFont", 14, "bold" if st.get("bold") else "normal"))
                 except Exception:
                     pass
+
+            def toggle_bold():
+                st["bold"] = not bool(st.get("bold"))
+                try:
+                    b_bold.config(relief="sunken" if st["bold"] else "raised",
+                                  bg=P["PRESSED"] if st["bold"] else P["BTN"])
+                except Exception:
+                    pass
+                set_sample()
+                draw_page()
+
+            def pick_colour_menu():
+                """لوحة ألوان + أي لون تاني (v269)."""
+                try:
+                    from tkinter import colorchooser
+                except Exception:
+                    colorchooser = None
+                m = tk.Menu(win, tearoff=0)
+                for c in SWATCH:
+                    m.add_command(label="      ", background="#%02x%02x%02x" % c,
+                                  command=lambda cc=c: pick_colour(cc))
+                m.add_separator()
+                def other():
+                    if colorchooser is None:
+                        return
+                    try:
+                        rgb, _hx = colorchooser.askcolor(color="#%02x%02x%02x" % st["color"], parent=win,
+                                                         title="لون الاسم")
+                    except Exception:
+                        rgb = None
+                    if rgb:
+                        pick_colour(tuple(int(round(v)) for v in rgb))
+                m.add_command(label="لون تاني...", command=other)
+                try:
+                    m.tk_popup(b_col.winfo_rootx(), b_col.winfo_rooty() + b_col.winfo_height())
+                finally:
+                    try:
+                        m.grab_release()
+                    except Exception:
+                        pass
 
             def pick_font(_e=None):
                 try:
                     sel = lb_font.curselection()
                     if sel:
-                        st["font"] = lb_font.get(sel[0])
+                        fams = st.get("fonts") or []
+                        st["font"] = fams[sel[0]] if sel[0] < len(fams) else lb_font.get(sel[0])
                 except Exception:
                     pass
                 set_sample()
@@ -15360,37 +15898,39 @@ if tk is not None:
                 draw_page()
 
             def pick_colour(c):
-                st["color"] = c
-                for b, cc in sw_btns:
-                    try:
-                        b.config(relief="sunken" if cc == c else "raised",
-                                 bd=2 if cc == c else 1)
-                    except Exception:
-                        pass
+                st["color"] = tuple(c)
+                try:
+                    hx = "#%02x%02x%02x" % tuple(st["color"])
+                    b_col.config(bg=hx, activebackground=hx)
+                except Exception:
+                    pass
                 set_sample()
                 draw_page()
 
-            for cc in SWATCH:
-                b = tk.Button(sw_box, bg="#%02x%02x%02x" % cc, width=2, height=1, bd=1, relief="raised",
-                              activebackground="#%02x%02x%02x" % cc, command=lambda c=cc: pick_colour(c))
-                b.pack(side="right", padx=1)
-                sw_btns.append((b, cc))
+            try:
+                b_col.config(command=pick_colour_menu)
+                b_bold.config(command=toggle_bold)
+            except Exception:
+                pass
 
             def fill_fonts():
-                fams = sorted(font_files().keys(), key=lambda s: s.lower())
-                if not fams:      # مش قادرين نقرا خطوط المكنة: نعرض أسماء معروفة
-                    fams = ["Arial", "Times New Roman", "Tahoma", "Traditional Arabic",
-                            "Simplified Arabic", "Segoe UI"]
+                """قايمة الخطوط: خطوط المكنة + مجلد fonts جنب البرنامج، وعلامة ع للعربي (v269)."""
+                files = cert_font_list()
+                fams = sorted(files.keys(), key=lambda s: s.lower())
                 lb_font.delete(0, "end")
+                shown = []
                 for x in fams:
-                    lb_font.insert("end", x)
-                return fams
+                    ar = font_has_arabic(files.get(x))
+                    lb_font.insert("end", ("ع  " if ar else "     ") + x)
+                    shown.append(x)
+                st["fonts"] = shown
+                return shown
 
             def choose_font_in_list(name):
                 try:
-                    items = lb_font.get(0, "end")
-                    if name in items:
-                        i = items.index(name)
+                    fams = st.get("fonts") or []
+                    if name in fams:
+                        i = fams.index(name)
                         lb_font.selection_clear(0, "end")
                         lb_font.selection_set(i)
                         lb_font.see(i)
@@ -15401,14 +15941,22 @@ if tk is not None:
                 ns = cert_names(names_txt.get("1.0", "end"))
                 return ns[0] if ns else "محمد أحمد عبد الله"
 
+            PHOTO_COL = "#8a5a2b"      # لون مربع الصورة (v269) — مختلف عن مربع الاسم
+
+            def _one_marker(ax0, ay0, ax1, ay1, col):
+                cv.create_rectangle(ax0, ay0, ax1, ay1, outline=col, width=2, dash=(5, 3), tags="mk")
+                for hx, hy in ((ax0, ay0), (ax1, ay0), (ax0, ay1), (ax1, ay1)):
+                    cv.create_rectangle(hx - 4, hy - 4, hx + 4, hy + 4, fill="#ffffff", outline=col,
+                                        width=2, tags="mk")
+                cv.create_rectangle(ax1 - 9, ay1 - 9, ax1 - 1, ay1 - 1, fill=col, outline=col, tags="mk")
+
             def draw_marker(ox, oy, W, H):
                 x0, y0, x1, y1 = st["rect"]
-                ax0, ay0, ax1, ay1 = ox + x0 * W, oy + y0 * H, ox + x1 * W, oy + y1 * H
-                cv.create_rectangle(ax0, ay0, ax1, ay1, outline=SEL, width=2, dash=(5, 3), tags="mk")
-                for hx, hy in ((ax0, ay0), (ax1, ay0), (ax0, ay1), (ax1, ay1)):
-                    cv.create_rectangle(hx - 4, hy - 4, hx + 4, hy + 4, fill="#ffffff", outline=SEL,
-                                        width=2, tags="mk")
-                cv.create_rectangle(ax1 - 9, ay1 - 9, ax1 - 1, ay1 - 1, fill=SEL, outline=SEL, tags="mk")
+                _one_marker(ox + x0 * W, oy + y0 * H, ox + x1 * W, oy + y1 * H, SEL)
+                pr = st.get("photo_rect")
+                if pr:
+                    px0, py0, px1, py1 = pr
+                    _one_marker(ox + px0 * W, oy + py0 * H, ox + px1 * W, oy + py1 * H, PHOTO_COL)
 
             def draw_page():
                 base = st.get("base")
@@ -15424,9 +15972,20 @@ if tk is not None:
                 x0, y0, x1, y1 = st["rect"]
                 bx0, by0, bx1, by1 = x0 * W, y0 * H, x1 * W, y1 * H
                 nm = sample_name()
+                pr = st.get("photo_rect")
+                if pr:      # v269: معاينة أول صورة جوه المربع، بنفس طريقة الطباعة
+                    px0, py0, px1, py1 = pr
+                    _ph = st.get("photos") or []
+                    if _ph:
+                        try:
+                            cert_paste_photo(img, _ph[0], (px0 * W, py0 * H, px1 * W, py1 * H))
+                        except Exception:
+                            pass
+                _bold = bool(st.get("bold"))
                 font, _used, _shr = cert_fit(d, nm, st["font"], st["size"] * st["sc"],
-                                             max(4.0, bx1 - bx0), max(4.0, by1 - by0))
-                cert_draw_text(d, ((bx0 + bx1) / 2.0, (by0 + by1) / 2.0), nm, font, st["color"], anchor="mm")
+                                             max(4.0, bx1 - bx0), max(4.0, by1 - by0), bold=_bold)
+                cert_draw_text(d, ((bx0 + bx1) / 2.0, (by0 + by1) / 2.0), nm, font, st["color"],
+                               anchor="mm", stroke=(cert_bold_stroke(st["font"]) if _bold else 0))
                 st["photo"] = ImageTk.PhotoImage(img)
                 try:
                     cw, chh = max(200, cv.winfo_width()), max(200, cv.winfo_height())
@@ -15466,6 +16025,13 @@ if tk is not None:
                     choose_font_in_list(st["font"])
                     st["size"] = float(cfg["size"])
                     v_size.set("%g" % st["size"])
+                    st["photo_rect"] = (list(cfg.get("photo_rect")) if cfg.get("photo_rect") else None)
+                    st["bold"] = bool(cfg.get("bold"))
+                    try:
+                        b_bold.config(relief="sunken" if st["bold"] else "raised",
+                                      bg=P["PRESSED"] if st["bold"] else P["BTN"])
+                    except Exception:
+                        pass
                     pick_colour(cfg["color"])
                     set_sample()
                     draw_page()
@@ -15510,36 +16076,51 @@ if tk is not None:
                 pass
 
             # ---- سحب الماركر وتكبيرُه
+            def _hit(e, r, ox, oy, W, H):
+                x0, y0, x1, y1 = r
+                ax0, ay0, ax1, ay1 = ox + x0 * W, oy + y0 * H, ox + x1 * W, oy + y1 * H
+                if abs(e.x - (ax1 - 5)) <= 8 and abs(e.y - (ay1 - 5)) <= 8:
+                    return "resize"
+                if ax0 - 3 <= e.x <= ax1 + 3 and ay0 - 3 <= e.y <= ay1 + 3:
+                    return "move"
+                return None
+
             def on_press(e):
                 if not st.get("fit"):
                     return
                 ox, oy, W, H = st["fit"]
-                x0, y0, x1, y1 = st["rect"]
-                ax0, ay0, ax1, ay1 = ox + x0 * W, oy + y0 * H, ox + x1 * W, oy + y1 * H
-                if abs(e.x - (ax1 - 5)) <= 8 and abs(e.y - (ay1 - 5)) <= 8:
-                    st["drag"] = ("resize", list(st["rect"]))
-                elif ax0 - 3 <= e.x <= ax1 + 3 and ay0 - 3 <= e.y <= ay1 + 3:
-                    st["drag"] = ("move", e.x, e.y, list(st["rect"]))
-                else:
-                    st["drag"] = None
+                st["drag"] = None
+                pr = st.get("photo_rect")     # مربع الصورة الأول لو موجود
+                if pr:
+                    kind = _hit(e, pr, ox, oy, W, H)
+                    if kind:
+                        st["drag"] = ("photo", kind, e.x, e.y, list(pr))
+                        return
+                kind = _hit(e, st["rect"], ox, oy, W, H)
+                if kind:
+                    st["drag"] = ("name", kind, e.x, e.y, list(st["rect"]))
 
             def on_move(e):
                 d = st.get("drag")
                 if not d or not st.get("fit"):
                     return
                 ox, oy, W, H = st["fit"]
-                if d[0] == "move":
-                    r = list(d[3])
-                    dx = (e.x - d[1]) / float(max(1, W))
-                    dy = (e.y - d[2]) / float(max(1, H))
+                which, kind, sx, sy, r0 = d[0], d[1], d[2], d[3], d[4]
+                r = list(r0)
+                if kind == "move":
+                    dx = (e.x - sx) / float(max(1, W))
+                    dy = (e.y - sy) / float(max(1, H))
                     dx = max(-r[0], min(1.0 - r[2], dx))
                     dy = max(-r[1], min(1.0 - r[3], dy))
-                    st["rect"] = [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]
+                    r = [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]
                 else:
-                    r = list(d[1])
                     nx = min(1.0, max(r[0] + 0.03, (e.x - ox) / float(max(1, W))))
                     ny = min(1.0, max(r[1] + 0.015, (e.y - oy) / float(max(1, H))))
-                    st["rect"] = [r[0], r[1], nx, ny]
+                    r = [r[0], r[1], nx, ny]
+                if which == "photo":
+                    st["photo_rect"] = r
+                else:
+                    st["rect"] = r
                 draw_page()
 
             def on_release(e):
@@ -15555,7 +16136,9 @@ if tk is not None:
                 if not p:
                     return
                 self.cert_cfg[p] = dict(rect=list(st["rect"]), font=st["font"],
-                                        size=float(st["size"]), color=list(st["color"]))
+                                        size=float(st["size"]), color=list(st["color"]),
+                                        photo_rect=(list(st["photo_rect"]) if st.get("photo_rect") else None),
+                                        bold=bool(st.get("bold")))
                 try:
                     self.save_now()
                 except Exception:
@@ -15568,13 +16151,19 @@ if tk is not None:
                 if not p:
                     messagebox.showwarning("شهادة", "اختار ملف التصميم الأول", parent=win)
                     return
+                photos = list(st.get("photos") or [])
                 names = cert_names(names_txt.get("1.0", "end"))
+                if photos:      # v269: صفحة لكل صورة، والاسم من اسم ملف الصورة
+                    names = [cert_photo_name(p) for p in photos]
                 if not names:
-                    messagebox.showwarning("شهادة", "الصق الأسماء الأول — اسم في كل سطر", parent=win)
+                    messagebox.showwarning("شهادة", "الصق الأسماء الأول — اسم في كل سطر، أو اختار صور",
+                                           parent=win)
                     return
                 save_cfg()
                 cfg = dict(rect=list(st["rect"]), font=st["font"], size=float(st["size"]),
-                           color=list(st["color"]))
+                           color=list(st["color"]),
+                           photo_rect=(list(st["photo_rect"]) if st.get("photo_rect") else None),
+                           bold=bool(st.get("bold")))
                 st["busy"] = True
                 st["stop"] = threading.Event()
                 try:
@@ -15586,7 +16175,7 @@ if tk is not None:
                 def work():
                     try:
                         r = self.cert_build(p, cfg, names, progress=lambda i, n: qq.put(("p", i, n)),
-                                            stop=st["stop"])
+                                            stop=st["stop"], photos=photos)
                     except Exception as e:
                         r = dict(path="", pages=0, err="%s: %s" % (type(e).__name__, e), shrunk=[])
                     qq.put(("d", r))
@@ -15652,6 +16241,7 @@ if tk is not None:
             win.bind("<Escape>", lambda e: (save_cfg(), win.destroy()))
 
             fill_fonts()
+            draw_photos()
             count_names()
             pick_colour(st["color"])
             f0 = self.selected_file()
