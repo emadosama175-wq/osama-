@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "281"
+VERSION = "283"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -5158,13 +5158,15 @@ def _half_blank(info, which):
 
 
 def unfold_from_doc(doc, dst=None, mode="side", preview=0, progress=None, flip_back=False,
-                    all_front=False, rtl=False, manual_x=None, manual_all=False):
+                    all_front=False, rtl=False, manual_x=None, manual_all=False, keep=False):
     """يفك الملف. بيرجّع dict(pages, notes, thumbs, blanks).
 
     dst: لو اتبعت، بيتحفظ هناك. preview: كام صفحة أولى تترسم معاينة (0 = مفيش).
     all_front: «الكل وش» — نص الضهر بيتلف ١٨٠ درجة عشان يبقى زي الوش (مقلوب ومتعدّل).
     manual_x: نسبة الخط اليدوي (0..1 من عرض الصفحة) لو الفاصل الأوتوماتيك فشل.
-    manual_all: الخط اليدوي لكل الصفحات، مش للفاشلة بس."""
+    manual_all: الخط اليدوي لكل الصفحات، مش للفاشلة بس.
+    keep: سيب المستند الناتج مفتوح في المخرَج (res["doc"]) عشان المعاينة ترسم أي صفحة
+    وقت الطلب بدل ما ترسم الملف كله من الأول (v283)."""
     import fitz
     if mode not in UNFOLD_MODES:
         raise UnfoldError("اختار نوع الملف: صفحتين جنب بعض، أو بوكليت.")
@@ -5278,7 +5280,11 @@ def unfold_from_doc(doc, dst=None, mode="side", preview=0, progress=None, flip_b
     if dst:
         out.save(dst, garbage=3, deflate=True)
     pages = len(out)
-    out.close()
+    kept = None
+    if keep:
+        kept = out                      # v283: بيفضل مفتوح للمعاينة (المتصل بيقفله)
+    else:
+        out.close()
     # ترتيب القراءة: كل صفحة خارجة جاية من أنهي ضلع وأنهي نص (للعرض في النافذة)
     order = []
     for i, slot in enumerate(plan):
@@ -5290,7 +5296,7 @@ def unfold_from_doc(doc, dst=None, mode="side", preview=0, progress=None, flip_b
         notes.append("الخط اليدوي اتستخدم في %d صفحة: %s"
                      % (len(manual_pages), ", ".join(str(p + 1) for p in manual_pages[:12])))
     return dict(pages=pages, notes=notes, thumbs=thumbs, blanks=blanks, order=order,
-                manual_pages=sorted(manual_pages))
+                manual_pages=sorted(manual_pages), doc=kept)
 
 TB_DEFAULT = ("number", "tray", "smart", "sizes", "crop", "merge", "unfold", "price", "red")   # ترتيب زراير شريط الملفات
 
@@ -7542,6 +7548,7 @@ class Chip(tk.Canvas):
         self._var = variable
         self._font = font
         self._r = radius
+        self._padx, self._pady = padx, pady
         self._hover = False
         try:
             f = _tkf.Font(font=font)
@@ -7598,6 +7605,26 @@ class Chip(tk.Canvas):
 
     def set_pal(self, pal):
         self._pal = pal
+        self.draw()
+
+    def get_text(self):
+        """v282: الاسم الحالي للزرار (لإعادة التسمية بكليك يمين)."""
+        return str(getattr(self, "_text", ""))
+
+    def set_text(self, s):
+        """v282: تغيير اسم الزرار — العرض بيتظبط على النص الجديد عشان ما يتقصّش."""
+        s = str(s)
+        self._text = s
+        try:
+            import tkinter.font as _tkf
+            f = _tkf.Font(font=self._font)
+            tw, lh = f.measure(s), f.metrics("linespace")
+        except Exception:
+            tw, lh = max(28, 7 * len(s)), 15
+        try:
+            self.configure(width=tw + 2 * self._padx, height=lh + 2 * self._pady)
+        except Exception:
+            pass
         self.draw()
 
     def _round(self, x1, y1, x2, y2, r, **kw):
@@ -9824,7 +9851,7 @@ if tk is not None:
             self.app, self.printer, self.jobs, self.on_apply = app, printer, list(jobs), on_apply
             self.configure(bg=P["BG"])
             self.transient(app)
-            self.resizable(False, False)
+            self.resizable(True, True)
             self.title("نقل أوامر الطباعة")
             self.protocol("WM_DELETE_WINDOW", self.close)
             self.v_mode = tk.StringVar(value="cancel")
@@ -9873,6 +9900,10 @@ if tk is not None:
             ttk.Button(bf, text="إغلاق", command=self.close).pack(side="left", padx=4)
             self.refresh(self.jobs)
             self._sync_mode()
+            try:      # v282: نفس القاعدة على شاشة المكنة الواقفة
+                fit_popup(self, app, 640, 380)
+            except Exception:
+                pass
 
         # ---- العرض
         def refresh(self, jobs=None):
@@ -9952,6 +9983,63 @@ if tk is not None:
 
     DRAIN_BUDGET = 0.012   # ثانية: أقصى وقت تقضيه الواجهة في قراءة رسايل الخلفية في المرة الواحدة
     DRAIN_MAX_MSGS = 400   # وأقصى عدد رسايل في المرة الواحدة
+
+    def fit_popup(win, base=None, min_w=None, min_h=None, sizer=None):
+        """v282: قاعدة عامة لكل خانة منبثقة في البرنامج.
+
+        - النافذة بتتفتح على قد اللي جواها ومتوسطة على base.
+        - تتكبر وتتصغر بالسحب؛ المحتوى اللي بياخد المساحة الحرة (قايمة/كانفس/نص)
+          بيتوسّع ويضيق معاها، والأزرار بتفضل باينة.
+        - min_w/min_h = أقل مقاس مسموح. لو None يبقى الأقل = مقاس المحتوى نفسه،
+          فمستحيل تتظبط أصغر من اللي جواها ومستحيل يختفي زرار أو شريط.
+        - sizer=(canvas, frame): قبل القياس يتظبط مقاس الكانفس على مقاس محتواه،
+          عشان النافذة تفتح على المحتوى كله لو اللوحة طويلة (والباقي بيتسكرول).
+        """
+        try:
+            win.resizable(True, True)
+        except Exception:
+            pass
+
+        def _apply():
+            try:
+                if sizer is not None:
+                    try:
+                        sizer[0].configure(width=max(1, int(sizer[1].winfo_reqwidth())),
+                                           height=max(1, int(sizer[1].winfo_reqheight())))
+                    except Exception:
+                        pass
+                win.update_idletasks()
+                nw = max(1, int(win.winfo_reqwidth()))
+                nh = max(1, int(win.winfo_reqheight()))
+                mw = nw if min_w is None else min(int(min_w), nw)
+                mh = nh if min_h is None else min(int(min_h), nh)
+                w, h = nw, nh
+                try:
+                    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+                    w = min(w, int(sw * 0.95))
+                    h = min(h, int(sh * 0.92))
+                except Exception:
+                    pass
+                try:
+                    win.minsize(max(320, int(mw)), max(240, int(mh)))
+                except Exception:
+                    pass
+                b = base if base is not None else win
+                try:
+                    px = b.winfo_rootx() + max(0, (b.winfo_width() - w) // 2)
+                    py = b.winfo_rooty() + max(0, (b.winfo_height() - h) // 3)
+                except Exception:
+                    px = py = 60
+                win.geometry("%dx%d+%d+%d" % (w, h, max(0, px), max(0, py)))
+            except Exception:
+                pass
+
+        _apply()
+        try:            # قياس تاني بعد ما الصور واللستات تتملي
+            win.after(140, _apply)
+        except Exception:
+            pass
+        return win
 
     class App(BaseTk):
         def __init__(self):
@@ -11087,9 +11175,10 @@ if tk is not None:
                     pass
             d = self._dlg = tk.Toplevel(self)
             d.title("Settings")
+            d.after(1, lambda: fit_popup(d, self, 520, 380, sizer=(_hcv, f)))
             d.configure(bg=self.pal["BG"])
             d.transient(self)
-            d.resizable(False, False)
+            d.resizable(True, True)
 
             def close():
                 self._dlg = None
@@ -11100,8 +11189,48 @@ if tk is not None:
                 self.save_now()
             d.protocol("WM_DELETE_WINDOW", close)
             self._bind_esc_close(d, close)
-            f = ttk.Frame(d, padding=14)
-            f.pack(fill="both", expand=True)
+            # v282: محتوى الإعدادات جوه كانفس بسكرول، فلو النافذة اتظبطت أصغر
+            # كل سطر وكل زرار بيفضل موجود (السكرول بيظهر بس لما يحتاج).
+            _hold = ttk.Frame(d)
+            _hold.pack(fill="both", expand=True)
+            try:
+                _hbg = d.cget("bg") or "#f0f0f0"
+            except Exception:
+                _hbg = "#f0f0f0"
+            _hcv = tk.Canvas(_hold, highlightthickness=0, bd=0, width=1, height=1, bg=_hbg)
+            _hsb = ttk.Scrollbar(_hold, orient="vertical", command=_hcv.yview)
+            _hcv.configure(yscrollcommand=_hsb.set)
+            _hcv.pack(side="left", fill="both", expand=True)
+            f = ttk.Frame(_hcv, padding=14)
+            _hid = _hcv.create_window((0, 0), window=f, anchor="nw")
+
+            def _set_sync(_e=None):
+                try:
+                    need = f.winfo_reqheight() > _hcv.winfo_height() + 1
+                    if need and not _hsb.winfo_ismapped():
+                        _hsb.pack(side="right", fill="y")
+                    elif (not need) and _hsb.winfo_ismapped():
+                        _hsb.pack_forget()
+                        _hcv.yview_moveto(0.0)
+                except Exception:
+                    pass
+
+            def _set_conf(_e=None):
+                try:
+                    _hcv.configure(scrollregion=(0, 0, f.winfo_reqwidth(), f.winfo_reqheight()))
+                except Exception:
+                    pass
+                _set_sync()
+
+            def _set_cvconf(e):
+                try:
+                    _hcv.itemconfigure(_hid, width=max(1, int(e.width)))
+                except Exception:
+                    pass
+                _set_sync()
+
+            f.bind("<Configure>", _set_conf)
+            _hcv.bind("<Configure>", _set_cvconf)
             ttk.Label(f, text="Print jobs").grid(row=0, column=0, sticky="nw")
             ttk.Checkbutton(f, text="نقل أوامر الطباعة", variable=self.v["transfer_jobs"],
                             command=self.save_now).grid(row=0, column=1, columnspan=2, sticky="w",
@@ -11174,6 +11303,7 @@ if tk is not None:
             w = tk.Toplevel(self)
             self._learned_win = w
             w.title("المقاسات المتعلّمة / Learned sizes")
+            w.after(1, lambda: fit_popup(w, self, 520, 320))
             try:
                 w.configure(bg=self.pal.get("BG", "#222222"))
                 w.geometry("+%d+%d" % (self.winfo_rootx() + 160, self.winfo_rooty() + 160))
@@ -11263,6 +11393,12 @@ if tk is not None:
             ttk.Button(bf, text="قفل", command=close).pack(side="right", padx=3)
             ttk.Label(f, text="محفوظة في ملف الإعدادات:\n" + settings_path(),
                       wraplength=400).pack(anchor="w", pady=(8, 0))
+            # v282: شريط الأزرار مثبّت تحت والقايمة هي اللي بتاخد المساحة —
+            # لما النافذة تصغر القايمة بتضيق ومفيش زرار بيختفي.
+            bf.pack_forget()
+            lb.pack_forget()
+            bf.pack(side="bottom", fill="x", pady=(6, 0))
+            lb.pack(side="top", fill="both", expand=True, pady=(6, 6))
 
         def _open_settings_folder(self):
             try:
@@ -11642,8 +11778,43 @@ if tk is not None:
             except Exception:
                 pass
 
+        def _fit_main(self):
+            """v282: أقل مقاس للنافذة الرئيسية = أوسع شريط ثابت فيها + أقل مقاس لكل جزء،
+            فمهما صغّرها مفيش زرار أو خانة تختفي. المساحة الزيادة بتروح للمعاينة واللستة."""
+            try:
+                self.update_idletasks()
+                w, h = 900, 560
+                for _r in (0, 2, 3, 4):
+                    try:
+                        for _ch in self.grid_slaves(row=_r):
+                            w = max(w, int(_ch.winfo_reqwidth()) + 24)
+                    except Exception:
+                        pass
+                try:
+                    pm = getattr(self, "pw_main", None)
+                    if pm is not None:
+                        tot = 30
+                        for _p in pm.panes():
+                            tot += max(160, int(pm.paneminsize(_p) or 160))
+                        w = max(w, tot)
+                except Exception:
+                    pass
+                try:
+                    sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+                    w = min(w, int(sw * 0.96))
+                    h = min(h, int(sh * 0.92))
+                except Exception:
+                    pass
+                self.minsize(int(w), int(h))
+            except Exception:
+                pass
+
         def _restore_geometry(self):
             self.minsize(900, 560)
+            try:      # v282: بعد ما الواجهة تتبني بنظبط الأقل مقاس على اللي جواها
+                self.after(150, self._fit_main)
+            except Exception:
+                pass
             m = re.fullmatch(r"(\d+)x(\d+)([+-]\d+)([+-]\d+)", self.cfg.get("geometry") or "")
             if not m:
                 try:
@@ -12356,6 +12527,7 @@ if tk is not None:
                 pass
             w = tk.Toplevel(self)
             w.title("Layout / الحجم")
+            w.after(1, lambda: fit_popup(w, self))
             try:
                 w.configure(bg=P.get("BG", "#222222"))
                 w.geometry("+%d+%d" % (self.winfo_rootx() + 140, self.winfo_rooty() + 140))
@@ -13310,11 +13482,36 @@ if tk is not None:
             self.set_tile_status(n, "")
 
         # ---------- إعادة تسمية الزراير والخانات (كليك يمين)
+        def _w_text(self, w):
+            """نص أي ويدجت قابل لإعادة التسمية: ttk عادي، أو Chip (زرار مرسوم على كانفس)."""
+            try:
+                if w.winfo_class() == "Chip" or hasattr(w, "get_text"):
+                    return str(w.get_text())
+            except Exception:
+                pass
+            try:
+                return str(w.cget("text"))
+            except Exception:
+                return ""
+
+        def _w_set_text(self, w, s):
+            """تغيير نص أي ويدجت قابل لإعادة التسمية (بما فيها Chip)."""
+            try:
+                if w.winfo_class() == "Chip" or hasattr(w, "set_text"):
+                    w.set_text(s)
+                    return
+            except Exception:
+                pass
+            try:
+                w.config(text=s)
+            except Exception:
+                pass
+
         def _setup_renaming(self):
             skip = {self.lb_zoom, self.lb_doc, self.lb_paper, self.lb_page, self.lb_num, self.lb_total}
             self._renamable_tabs = {}
             classes = ("TButton", "TCheckbutton", "TRadiobutton", "TLabelframe", "TLabel",
-                       "Button", "Checkbutton", "Radiobutton", "Label", "Labelframe")
+                       "Button", "Checkbutton", "Radiobutton", "Label", "Labelframe", "Chip")
             for w in self._walk(self):
                 cls = w.winfo_class()
                 if cls == "TNotebook":          # أسماء التابات
@@ -13328,7 +13525,7 @@ if tk is not None:
                 except Exception:
                     pass
                 try:
-                    text = str(w.cget("text"))
+                    text = self._w_text(w)
                 except tk.TclError:
                     continue
                 if not text.strip():
@@ -13349,7 +13546,7 @@ if tk is not None:
             """كليك يمين على أي زر/لافتة/تاب في أي نافذة يفتح إعادة التسمية، والاسم يتحفظ."""
             self.RENAME_CLASSES = ("TButton", "TCheckbutton", "TRadiobutton", "TLabelframe",
                                    "TLabel", "Button", "Checkbutton", "Radiobutton",
-                                   "Label", "Labelframe", "TNotebook")
+                                   "Label", "Labelframe", "TNotebook", "Chip")
             for cls in self.RENAME_CLASSES:
                 try:
                     self.bind_class(cls, "<Button-3>", self._class_rename_menu, "+")
@@ -13419,17 +13616,14 @@ if tk is not None:
                     return
                 if self._rename_skip(w):
                     return
-                txt = str(w.cget("text"))
+                txt = self._w_text(w)
             except Exception:
                 return
             if not txt.strip():
                 return
             new = self.labels.get(cls + ":" + txt)
             if new and new != txt:
-                try:
-                    w.config(text=new)
-                except Exception:
-                    pass
+                self._w_set_text(w, new)
 
         def _class_rename_menu(self, e):
             """كليك يمين على أي لافتة/زر/تاب: إعادة تسمية (v264)."""
@@ -13458,7 +13652,7 @@ if tk is not None:
             if self._rename_skip(w):
                 return
             try:
-                txt = str(w.cget("text"))
+                txt = self._w_text(w)
             except Exception:
                 return
             if not txt.strip():
@@ -13476,20 +13670,14 @@ if tk is not None:
 
         def _rename_any(self, w, key):
             """إعادة تسمية أي لافتة/زر: الاسم الجديد بيتحفظ وبيتطبّق على كل اللي بنفس النص."""
-            try:
-                cur = str(w.cget("text"))
-            except Exception:
-                cur = ""
+            cur = self._w_text(w)
             new = simpledialog.askstring("Rename", "New name (write it in Arabic or anything you like):",
                                          initialvalue=cur, parent=self)
             if new is None or not new.strip() or new.strip() == cur:
                 return
             new = new.strip()
             self.labels[key] = new
-            try:
-                w.config(text=new)
-            except Exception:
-                pass
+            self._w_set_text(w, new)
             self._apply_label_key(key, new)
             try:
                 self.save_now()
@@ -13500,8 +13688,8 @@ if tk is not None:
             """نفس الاسم على كل اللافتات اللي في البرنامج اللي ليها نفس النص الأصلي."""
             for w in self._walk(self):
                 try:
-                    if w.winfo_class() + ":" + str(w.cget("text")) == key:
-                        w.config(text=new)
+                    if w.winfo_class() + ":" + self._w_text(w) == key:
+                        self._w_set_text(w, new)
                 except Exception:
                     pass
 
@@ -13551,7 +13739,7 @@ if tk is not None:
         def _set_label(self, path, text):
             info = self._renamable[path]
             w = info["w"]
-            w.config(text=text)
+            self._w_set_text(w, text)
             if info["width"] and w.winfo_class() in ("TButton", "TCheckbutton", "TRadiobutton"):
                 try:
                     w.config(width=max(info["width"], len(text)))
@@ -13574,7 +13762,7 @@ if tk is not None:
         def _rename_label(self, path):
             info = self._renamable[path]
             new = simpledialog.askstring("Rename", "New name (write it in Arabic or anything you like):",
-                                         initialvalue=str(info["w"].cget("text")), parent=self)
+                                         initialvalue=self._w_text(info["w"]), parent=self)
             if new is None:
                 return
             new = new.strip()
@@ -13592,7 +13780,7 @@ if tk is not None:
             self.labels.pop(key, None)
             for i in self._renamable.values():
                 if i["key"] == key:
-                    i["w"].config(text=i["orig"])
+                    self._w_set_text(i["w"], i["orig"])
                     if i["width"] and i["w"].winfo_class() in ("TButton", "TCheckbutton", "TRadiobutton"):
                         try:
                             i["w"].config(width=i["width"])
@@ -13661,6 +13849,7 @@ if tk is not None:
             P = self.pal
             d = tk.Toplevel(self)
             d.title("Add printers")
+            d.after(1, lambda: fit_popup(d, self, 420, 300))
             d.configure(bg=P["BG"])
             d.transient(self)
             self._bind_esc_close(d)
@@ -13897,9 +14086,10 @@ if tk is not None:
             cur = self.cfg.get("tray_cfg") or {}
             win = tk.Toplevel(self)
             win.title("درجات أول ورقة")
+            win.after(1, lambda: fit_popup(win, self))
             win.configure(bg=P["BG"])
             win.transient(self)
-            win.resizable(False, False)
+            win.resizable(True, True)
             try:
                 self._bind_esc_close(win)
             except Exception:
@@ -14008,6 +14198,7 @@ if tk is not None:
             P = self.pal
             win = self._price_win = tk.Toplevel(self)
             win.title("Price calculator  (حساب السعر)")
+            win.after(1, lambda: fit_popup(win, self, 860, 420))
             win.transient(self)
             win.configure(bg=P["BG"])
             win.minsize(860, 420)
@@ -14757,9 +14948,10 @@ if tk is not None:
             P = self.pal
             win = tk.Toplevel(self)
             win.title("Smart print  (طباعة ذكية)")
+            win.after(1, lambda: fit_popup(win, self))
             win.transient(self)
             win.configure(bg=P["BG"])
-            win.resizable(False, False)
+            win.resizable(True, True)
             res = {"cfg": None}
             old = self._batch_cfg or self._slide_cfg or {}
             frm = ttk.Frame(win)
@@ -14807,9 +14999,10 @@ if tk is not None:
             P = self.pal
             win = tk.Toplevel(self)
             win.title("Booklet  (بوكلت)")
+            win.after(1, lambda: fit_popup(win, self))
             win.transient(self)
             win.configure(bg=P["BG"])
-            win.resizable(False, False)
+            win.resizable(True, True)
             res = {"lang": None}
             frm = ttk.Frame(win)
             frm.pack(fill="both", expand=True, padx=14, pady=12)
@@ -15013,6 +15206,7 @@ if tk is not None:
             P = self.pal
             win = tk.Toplevel(self)
             win.title("Merge files into one PDF")
+            win.after(1, lambda: fit_popup(win, self, 600, 460))
             win.transient(self)
             self._bind_esc_close(win)
             win.configure(bg=P["BG"])
@@ -16488,6 +16682,7 @@ if tk is not None:
 
             win = tk.Toplevel(self)
             win.title("شهادة")
+            win.after(1, lambda: fit_popup(win, self, 880, 600, sizer=(right_cv, right)))
             win.configure(bg=BG)
             win.transient(self)
             win.geometry("1010x690")
@@ -16509,8 +16704,48 @@ if tk is not None:
             body.pack(side="top", fill="both", expand=True, padx=10, pady=(0, 4))
             left = ttk.Frame(body)
             left.pack(side="left", fill="both", expand=True)
-            right = ttk.Frame(body)
-            right.pack(side="left", fill="y", padx=(8, 0))
+            # v282: لوحة الخط/الأسماء/الصور جوه كانفس بسكرول — كل حاجة تفضل
+            # ممكن الوصول لها لو النافذة صغرت أو الشاشة قصيرة.
+            right_hold = ttk.Frame(body)
+            right_hold.pack(side="left", fill="y", padx=(8, 0))
+            try:
+                _rbg2 = win.cget("bg") or "#f0f0f0"
+            except Exception:
+                _rbg2 = "#f0f0f0"
+            right_cv = tk.Canvas(right_hold, highlightthickness=0, bd=0, width=1, height=1, bg=_rbg2)
+            rsb2 = ttk.Scrollbar(right_hold, orient="vertical", command=right_cv.yview)
+            right_cv.configure(yscrollcommand=rsb2.set)
+            right_cv.pack(side="left", fill="both", expand=True)
+            right = ttk.Frame(right_cv)
+            _right2_id = right_cv.create_window((0, 0), window=right, anchor="nw")
+
+            def _rt_sync(_e=None):
+                try:
+                    need = right.winfo_reqheight() > right_cv.winfo_height() + 1
+                    if need and not rsb2.winfo_ismapped():
+                        rsb2.pack(side="right", fill="y")
+                    elif (not need) and rsb2.winfo_ismapped():
+                        rsb2.pack_forget()
+                        right_cv.yview_moveto(0.0)
+                except Exception:
+                    pass
+
+            def _rt_conf(_e=None):
+                try:
+                    right_cv.configure(scrollregion=(0, 0, right.winfo_reqwidth(), right.winfo_reqheight()))
+                except Exception:
+                    pass
+                _rt_sync()
+
+            def _rt_cvconf(e):
+                try:
+                    right_cv.itemconfigure(_right2_id, width=max(1, int(e.width)))
+                except Exception:
+                    pass
+                _rt_sync()
+
+            right.bind("<Configure>", _rt_conf)
+            right_cv.bind("<Configure>", _rt_cvconf)
 
             cv = tk.Canvas(left, width=520, height=480, bg=P["CANVAS"], highlightthickness=0)
             cv.pack(fill="both", expand=True)
@@ -17273,10 +17508,59 @@ if tk is not None:
             bar.pack(side="bottom", fill="x", padx=10, pady=(2, 10))
             strip_box = ttk.Frame(win)
             strip_box.pack(side="bottom", fill="x", padx=10)
+            win.resizable(True, True)
             left = ttk.Frame(win)
             left.pack(side="left", fill="both", expand=True, padx=(10, 6), pady=10)
-            right = ttk.Frame(win)
-            right.pack(side="left", fill="y", padx=(6, 10), pady=10)
+            # v282: لوحة الإعدادات على اليمين بقت جوه كانفس بسكرول، فلو الشاشة قصيرة أو
+            # النافذة اتظبطت أصغر، كل شريط وكل زر فيها يفضل ممكن الوصول له (مفيش حاجة تختفي).
+            right_hold = ttk.Frame(win)
+            right_hold.pack(side="left", fill="y", padx=(6, 10), pady=10)
+            try:
+                _rbg = win.cget("bg") or "#f0f0f0"
+            except Exception:
+                _rbg = "#f0f0f0"
+            right_cv = tk.Canvas(right_hold, highlightthickness=0, bd=0, bg=_rbg, width=1, height=1)
+            rsb = ttk.Scrollbar(right_hold, orient="vertical", command=right_cv.yview)
+            right_cv.configure(yscrollcommand=rsb.set)
+            right_cv.pack(side="left", fill="both", expand=True)
+            right = ttk.Frame(right_cv)
+            _right_id = right_cv.create_window((0, 0), window=right, anchor="nw")
+
+            def _right_sync(_e=None):
+                """السكرول بيظهر بس لما المحتوى يبقى أطول من المتاح — غير كده اللوحة زي ما هي."""
+                try:
+                    need = right.winfo_reqheight() > right_cv.winfo_height() + 1
+                except Exception:
+                    need = False
+                try:
+                    shown = bool(rsb.winfo_ismapped())
+                except Exception:
+                    shown = False
+                try:
+                    if need and not shown:
+                        rsb.pack(side="right", fill="y")
+                    elif (not need) and shown:
+                        rsb.pack_forget()
+                        right_cv.yview_moveto(0.0)
+                except Exception:
+                    pass
+
+            def _right_conf(e):
+                try:
+                    right_cv.configure(scrollregion=(0, 0, right.winfo_reqwidth(), right.winfo_reqheight()))
+                except Exception:
+                    pass
+                _right_sync()
+
+            def _right_cv_conf(e):
+                try:
+                    right_cv.itemconfigure(_right_id, width=max(1, int(e.width)))
+                except Exception:
+                    pass
+                _right_sync()
+
+            right.bind("<Configure>", _right_conf)
+            right_cv.bind("<Configure>", _right_cv_conf)
 
             cv = tk.Canvas(left, width=430, height=500, bg="#d9d9d9", highlightthickness=0)
             cv.pack(fill="both", expand=True)
@@ -18297,6 +18581,39 @@ if tk is not None:
             win.bind("<Destroy>", _on_destroy, add="+")
             win.after(60, poll_img)          # يستلم الصور اللي بتترسم في الخلفية
             # v266: مفيش grab: نافذة التحسين ما بتحبسش البرنامج — يقدر يشتغل وراها عادي
+            def fit():
+                """v282: النافذة على قد اللي جواها، ومتوسطة على البرنامج، وبحد أدنى يمنع إن
+                أي زرار أو شريط يختفي لو صغّرها. لو الشاشة أقصر، لوحة الإعدادات بتتسكرول."""
+                try:
+                    try:      # كانفس اللوحة يطلب نفس مقاس محتواها، فالنافذة تفتح على المحتوى كله
+                        right_cv.configure(width=max(1, int(right.winfo_reqwidth())),
+                                           height=max(1, int(right.winfo_reqheight())))
+                    except Exception:
+                        pass
+                    win.update_idletasks()
+                    w = max(int(win.winfo_reqwidth()), 860)
+                    h = max(int(win.winfo_reqheight()), 620)
+                    try:
+                        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+                        w = min(w, int(sw * 0.92))
+                        h = min(h, int(sh * 0.90))
+                    except Exception:
+                        pass
+                    try:
+                        win.minsize(min(860, w), min(h, 620))     # مش أصغر من اللي جواها
+                    except Exception:
+                        pass
+                    try:
+                        px = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2)
+                        py = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 3)
+                    except Exception:
+                        px = py = 60
+                    win.geometry("%dx%d+%d+%d" % (w, h, max(0, px), max(0, py)))
+                    win.after(30, _right_sync)
+                except Exception:
+                    pass
+
+            fit()
             win.after(120, lambda: (render(), cv.focus_set()))
 
         def _pv_src(self, path):
@@ -19008,6 +19325,7 @@ if tk is not None:
             P = self.pal
             win = self._perf_win = tk.Toplevel(self)
             win.title("Performance  (الأداء)")
+            win.after(1, lambda: fit_popup(win, self, 560, 360))
             win.geometry("760x430")
             win.configure(bg=P["BG"])
             win.transient(self)
@@ -19398,6 +19716,7 @@ if tk is not None:
             P = self.pal
             win = tk.Toplevel(self)
             win.title("Crop  -  add space around pages")
+            win.after(1, lambda: fit_popup(win, self, 560, 420))
             win.configure(bg=P["BG"])
             win.transient(self)
             self._bind_esc_close(win)
@@ -19687,8 +20006,9 @@ if tk is not None:
         def open_unfold(self):
             """ملف ماسح صفحتين جنب بعض أو بوكليت: يترجع صفحات واحدة بترتيب القراءة.
 
-            النافذة بتوريه اسم الملف، النوعين، وأول ٣ صفحات بالترتيب اللي هيطلع —
-            وبعد ما يتأكد، بيتحفظ PDF جديد جنب الأصل، والأصل ما بيتغيّرش."""
+            النافذة بتوريه اسم الملف، النوعين، وكل صفحة بالترتيب اللي هيطلع (صفحة كبيرة
+            وشريط كل الصفحات تحتها)، وبعد ما يتأكد بيتحفظ PDF جديد جنب الأصل،
+            والأصل ما بيتغيّرش."""
             if fitz is None:
                 messagebox.showerror("فك البوكليت", "الميزة دي محتاجة PyMuPDF (pymupdf).", parent=self)
                 return
@@ -19710,10 +20030,17 @@ if tk is not None:
             win.transient(self)
             win.configure(bg=P["BG"])
             self._bind_esc_close(win)
-            win.resizable(False, False)
+            win.resizable(True, True)
+            win.columnconfigure(0, weight=1)
+            win.rowconfigure(0, weight=1)
+            # v282: الزراير مثبتة تحت في النافذة نفسها (مش جوه المحتوى) عشان تفضل باينة
+            # حتى لو الشاشة قصيرة أو المحتوى أطول من النافذة.
+            bt = ttk.Frame(win)
+            bt.pack(side="bottom", fill="x", padx=12, pady=(0, 10))
             body = ttk.Frame(win, padding=12)
-            body.grid(row=0, column=0, sticky="nsew")
+            body.pack(side="top", fill="both", expand=True)
             body.columnconfigure(0, weight=1)
+            body.rowconfigure(6, weight=1)          # المعاينة هي اللي تتقلّص لو المساحة ضاقت
             ttk.Label(body, text=os.path.basename(src_path), font=self.f_bold,
                       wraplength=520, justify="left").grid(row=0, column=0, sticky="w")
             ttk.Label(body, text="الملف ده متطبع إزاي؟", foreground=P["FG2"]).grid(row=1, column=0, sticky="w",
@@ -19745,40 +20072,284 @@ if tk is not None:
                               "مستقيمة ومقروءة. شوف المعاينة: لو الصفحات بقت مقلوبة، شيل العلامة")
             self._tip(cb_flip, "البوكليت المطبوع بيتقلب وقت السكان: ضهر كل ورقة بييجي بالعكس "
                                "(الشمال مكان اليمين). شغّل ده لو الظهور طلعت مظبوطة والضهور مقلوبة")
-            ttk.Label(body, text="أول الصفحات بالترتيب اللي هيطلع:", foreground=P["FG2"]).grid(
+            ttk.Label(body, text="كل الصفحات بالترتيب اللي هيطلع — دوس على صفحة في الشريط "
+                                 "أو استخدم أسهم الكيبورد:", foreground=P["FG2"]).grid(
                 row=5, column=0, sticky="w", pady=(10, 4))
-            strip = tk.Frame(body, bg=P["BG"])
-            strip.grid(row=6, column=0, sticky="w")
+            # v283: معاينة صفحة واحدة كبيرة + شريط كل الصفحات تحتها (نفس أسلوب نافذة التحسين)
+            pvbox = ttk.Frame(body)
+            pvbox.grid(row=6, column=0, sticky="nsew")
+            pvbox.columnconfigure(0, weight=1)
+            pvbox.rowconfigure(0, weight=1)
+            pv = tk.Canvas(pvbox, width=430, height=330, bg=P["FIELD"], highlightthickness=1,
+                           highlightbackground=P["BORDER"])
+            pv.grid(row=0, column=0, sticky="nsew")
+            navrow = ttk.Frame(pvbox)
+            navrow.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+            ttk.Button(navrow, text="\u25c0", width=3, command=lambda: goto_page(-1)).pack(side="left")
+            lb_page = ttk.Label(navrow, text="", foreground=P["FG2"])
+            lb_page.pack(side="left", padx=8)
+            ttk.Button(navrow, text="\u25b6", width=3, command=lambda: goto_page(1)).pack(side="left")
+            strip = tk.Canvas(pvbox, height=72, bg=P["BG"], highlightthickness=0)
+            strip.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+            TH_W, TH_H, TH_GAP = 46, 60, 6
             lb_order = ttk.Label(body, text="", wraplength=520, justify="left", foreground=P["FG2"])
             lb_order.grid(row=7, column=0, sticky="w", pady=(8, 0))
             lb_note = ttk.Label(body, text="", wraplength=520, justify="left")
             lb_note.grid(row=8, column=0, sticky="w", pady=(4, 0))
-            bt = ttk.Frame(body)
-            bt.grid(row=9, column=0, sticky="e", pady=(10, 0))
             btn_save = ttk.Button(bt, text="حفظ PDF جديد", style="Go.TButton", command=lambda: do_save())
-            btn_save.pack(side="left", padx=(0, 6))
-            ttk.Button(bt, text="إلغاء", command=win.destroy).pack(side="left")
-            keep = {"photos": [], "gen": 0, "res": None, "manual": None, "manual_all": False}
+            btn_save.pack(side="right", padx=(6, 0))
+            ttk.Button(bt, text="إلغاء", command=win.destroy).pack(side="right")
+            keep = {"photos": [], "gen": 0, "res": None, "manual": None, "manual_all": False,
+                    "doc": None, "npages": 0, "idx": 0, "cache": {}, "thumbs": {}, "photo": None,
+                    "fitted": False}
 
-            def show_thumbs(thumbs):
-                for w in strip.winfo_children():
-                    w.destroy()
-                keep["photos"] = []
-                for num, pm in thumbs:
+            def fit():
+                """v282: النافذة على قد اللي جواها (بعد ما الصور تتحط)، ومتوسطة على البرنامج،
+                وبحد أدنى معقول، ولو الشاشة قصيرة الارتفاع يتحدد بالشاشة والزراير تفضل مثبتة تحت."""
+                try:
+                    win.update_idletasks()
+                    w = max(int(win.winfo_reqwidth()), 640)
+                    h = max(int(win.winfo_reqheight()), 480)
                     try:
+                        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+                        w = min(w, int(sw * 0.92))
+                        h = min(h, int(sh * 0.90))
+                    except Exception:
+                        pass
+                    try:
+                        win.minsize(min(640, w), min(h, 600))   # v282: مينفعش تصغر عن اللي جواها
+                    except Exception:
+                        pass
+                    try:
+                        px = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2)
+                        py = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 3)
+                    except Exception:
+                        px = py = 60
+                    win.geometry("%dx%d+%d+%d" % (w, h, max(0, px), max(0, py)))
+                except Exception:
+                    pass
+
+            def _box():
+                """مقاس كانفس المعاينة بالبكسل (قبل ما الواجهة تترسم بيبقى 1)."""
+                try:
+                    bw, bh = int(pv.winfo_width()), int(pv.winfo_height())
+                except Exception:
+                    bw = bh = 0
+                if bw <= 4 or bh <= 4:
+                    try:
+                        bw, bh = int(pv.winfo_reqwidth()), int(pv.winfo_reqheight())
+                    except Exception:
+                        bw, bh = 430, 330
+                return max(160, bw - 10), max(120, bh - 10)
+
+            def draw_strip():
+                """شريط الصفحات: مربع لكل صفحة، واللي هو واقف عليها بإطار أزرق."""
+                try:
+                    strip.delete("all")
+                except Exception:
+                    return
+                n = keep["npages"]
+                cur = keep["idx"]
+                for i in range(n):
+                    x = 6 + i * (TH_W + TH_GAP)
+                    on = (i == cur)
+                    try:
+                        strip.create_rectangle(x - 2, 2, x + TH_W + 2, TH_H + 6,
+                                               outline="#2563eb" if on else "#c9cfd8",
+                                               width=2 if on else 1,
+                                               fill="#ffffff" if on else "#f4f6f9")
+                        ph = keep["thumbs"].get(i)
+                        if ph is not None:
+                            strip.create_image(x + TH_W // 2, 4 + TH_H // 2, image=ph)
+                        else:
+                            strip.create_text(x + TH_W // 2, 4 + TH_H // 2, text=str(i + 1),
+                                              fill="#8a8f98", font=self.f_small)
+                    except Exception:
+                        pass
+                try:
+                    strip.configure(scrollregion=(0, 0, 6 + max(1, n) * (TH_W + TH_GAP), TH_H + 12))
+                    total = float(6 + max(1, n) * (TH_W + TH_GAP))
+                    wv = max(60, strip.winfo_width())
+                    strip.xview_moveto(max(0.0, (cur * (TH_W + TH_GAP) - wv / 2.0) / max(1.0, total)))
+                except Exception:
+                    pass
+
+            def paint_page():
+                """الصفحة الحالية بالحجم المتاح: بتترسم وقت الطلب وبتتخزن، فالتنقل سريع."""
+                try:
+                    pv.delete("all")
+                except Exception:
+                    return
+                keep["photo"] = None
+                doc, n = keep["doc"], keep["npages"]
+                if doc is None or n <= 0:
+                    try:
+                        lb_page.configure(text="")
+                    except Exception:
+                        pass
+                    return
+                i = max(0, min(int(keep["idx"]), n - 1))
+                keep["idx"] = i
+                bw, bh = _box()
+                try:
+                    r = doc[i].rect
+                    sc = min(bw / max(1.0, float(r.width)), bh / max(1.0, float(r.height)))
+                except Exception:
+                    sc = 0.5
+                sc = max(0.05, min(3.0, sc))
+                key = (i, round(sc, 3))
+                ph = keep["cache"].get(key)
+                if ph is None:
+                    try:
+                        pm = doc[i].get_pixmap(matrix=fitz.Matrix(sc, sc), alpha=0)
                         import io
                         im = Image.open(io.BytesIO(pm.tobytes("png")))
                         im.load()
-                        h = 210
-                        im = im.resize((max(1, int(im.width * h / float(im.height))), h))
                         ph = ImageTk.PhotoImage(im)
-                        keep["photos"].append(ph)
-                        cell = tk.Frame(strip, bg=P["BG"])
-                        cell.pack(side="left", padx=(0, 8))
-                        tk.Label(cell, image=ph, bg=P["FIELD"], bd=1, relief="solid").pack()
-                        tk.Label(cell, text=str(num), bg=P["BG"], fg=P["FG2"]).pack()
+                        keep["cache"][key] = ph
+                        while len(keep["cache"]) > 16:      # الكاش محدود: الذاكرة تفضل معقولة
+                            keep["cache"].pop(next(iter(keep["cache"])))
+                    except Exception:
+                        ph = None
+                try:
+                    if ph is not None:
+                        keep["photo"] = ph
+                        pv.create_image(bw // 2 + 5, bh // 2 + 5, image=ph)
+                    else:
+                        pv.create_text(bw // 2, bh // 2, text="مش قادر أعرض الصفحة", fill=P["FG2"])
+                    lb_page.configure(text="صفحة %d من %d" % (i + 1, n))
+                except Exception:
+                    pass
+                draw_strip()
+
+            def goto_page(delta):
+                """يمين/شمال: صفحة واحدة فرق، والملف كله متاح (مش أول ٣ بس)."""
+                if keep["npages"] <= 0:
+                    return
+                keep["idx"] = max(0, min(keep["npages"] - 1, int(keep["idx"]) + int(delta)))
+                paint_page()
+
+            def on_strip_click(e):
+                try:
+                    x = strip.canvasx(e.x)
+                except Exception:
+                    x = e.x
+                i = int((x - 6) // (TH_W + TH_GAP))
+                if 0 <= i < keep["npages"]:
+                    keep["idx"] = i
+                    paint_page()
+
+            def _fill_thumbs(start=0):
+                """صور الشريط بتترسم على دفعات صغيرة بعد ما النافذة تفتح: الفتح مش أبطأ من الأول،
+                والشريط بيتكمّل لوحده. أي صفحة مش جاهزة بتتعرض برقمها لحد ما صورتها تيجي."""
+                if keep.get("doc") is None:
+                    return
+                n = keep["npages"]
+                i, made = int(start), 0
+                while i < n and made < 6:
+                    if i not in keep["thumbs"]:
+                        ph = None
+                        try:
+                            pm = keep["doc"][i].get_pixmap(matrix=fitz.Matrix(0.075, 0.075), alpha=0)
+                            import io
+                            im = Image.open(io.BytesIO(pm.tobytes("png")))
+                            im.load()
+                            im = im.resize((max(1, int(im.width * TH_H / float(im.height))), TH_H))
+                            ph = ImageTk.PhotoImage(im)
+                        except Exception:
+                            ph = None
+                        keep["thumbs"][i] = ph
+                    i += 1
+                    made += 1
+                draw_strip()
+                if i < n:
+                    try:
+                        win.after(15, lambda: _fill_thumbs(i))
                     except Exception:
                         pass
+
+            def _pv_resized(_e=None):
+                """النافذة اتغير مقاسها: الصفحة بتترسم تاني على المقاس الجديد بعد مهلة قصيرة."""
+                if keep.get("doc") is None:
+                    return
+                try:
+                    if keep.get("_t"):
+                        win.after_cancel(keep["_t"])
+                except Exception:
+                    pass
+                try:
+                    keep["_t"] = win.after(180, paint_page)
+                except Exception:
+                    pass
+
+            def _on_destroy(e=None):
+                if e is not None and getattr(e, "widget", None) is not win:
+                    return
+                try:
+                    if keep.get("doc") is not None:
+                        keep["doc"].close()
+                except Exception:
+                    pass
+                keep["doc"] = None
+
+            def show_preview(res):
+                """v283: معاينة الملف كله — شريط الصفحات + الصفحة الحالية كبيرة.
+
+                مستند المعاينة بيفضل مفتوح، فأي صفحة تترسم وقت الطلب (واحدة بس في المرة)
+                وبتتخزن، والملف ما بيتبنيش من الأول كل ما تنقّل."""
+                try:
+                    if keep.get("doc") is not None:
+                        keep["doc"].close()
+                except Exception:
+                    pass
+                keep["doc"] = None
+                keep["npages"] = 0
+                keep["idx"] = 0
+                keep["cache"] = {}
+                keep["thumbs"] = {}
+                keep["photo"] = None
+                try:
+                    pv.delete("all")
+                    strip.delete("all")
+                except Exception:
+                    pass
+                if res is None:
+                    try:
+                        lb_page.configure(text="")
+                    except Exception:
+                        pass
+                    draw_strip()
+                    return
+                keep["doc"] = res.get("doc")
+                keep["npages"] = int(res.get("pages") or 0)
+                for num, png in (res.get("strip") or []):
+                    try:
+                        import io
+                        im = Image.open(io.BytesIO(png))
+                        im.load()
+                        im = im.resize((max(1, int(im.width * TH_H / float(im.height))), TH_H))
+                        keep["thumbs"][int(num) - 1] = ImageTk.PhotoImage(im)
+                    except Exception:
+                        pass
+                paint_page()
+                try:
+                    win.after(1, lambda: _fill_thumbs(0))
+                except Exception:
+                    pass
+                if not keep["fitted"]:
+                    keep["fitted"] = True
+                    try:
+                        fit()
+                    except Exception:
+                        pass
+
+            strip.bind("<Button-1>", on_strip_click)
+            pv.bind("<Configure>", _pv_resized)
+            pv.bind("<Left>", lambda e: (goto_page(-1), "break")[1])
+            pv.bind("<Right>", lambda e: (goto_page(1), "break")[1])
+            win.bind("<Left>", lambda e: goto_page(-1))
+            win.bind("<Right>", lambda e: goto_page(1))
+            win.bind("<Destroy>", _on_destroy)
 
             def _order_line(res):
                 """ترتيب الصفحات: كل صفحة خارجة جاية من أنهي ضلع وأنهي نص (1R = ضلع ١ يمين)."""
@@ -19801,7 +20372,7 @@ if tk is not None:
                     try:
                         d = open_doc(src_path)
                         try:
-                            res = unfold_from_doc(d, None, v_mode.get(), preview=3,
+                            res = unfold_from_doc(d, None, v_mode.get(), preview=0, keep=True,
                                                   flip_back=bool(v_flip.get()),
                                                   all_front=bool(v_all.get()),
                                                   rtl=(v_first.get() == "right"),
@@ -19825,6 +20396,11 @@ if tk is not None:
                         while True:
                             m = mq.get_nowait()
                             if m[1] != keep["gen"]:
+                                if m[0] == "ok":      # معاينة قديمة: اقفل مستندها
+                                    try:
+                                        m[2]["doc"].close()
+                                    except Exception:
+                                        pass
                                 continue
                             if m[0] == "manual":
                                 lb_note.configure(text="الصفحة %d من %d مفيش فيها فاصل واضح — "
@@ -19837,7 +20413,7 @@ if tk is not None:
 
                                 def _cancel():
                                     keep["res"] = None
-                                    show_thumbs([])
+                                    show_preview(None)
                                     lb_note.configure(text="اتلغى: محتاج خط القسمة بإيدك.")
                                     btn_save.state(["disabled"])
                                 self._unfold_manual_dialog(src_path, m[2], m[3], win, _took, _cancel)
@@ -19845,7 +20421,7 @@ if tk is not None:
                             if m[0] == "ok":
                                 res = m[2]
                                 keep["res"] = res
-                                show_thumbs(res["thumbs"])
+                                show_preview(res)
                                 lb_order.configure(text=_order_line(res))
                                 txt = "%d صفحة هتطلع بترتيب القراءة." % res["pages"]
                                 if res["notes"]:
@@ -19854,13 +20430,17 @@ if tk is not None:
                                 btn_save.state(["!disabled"])
                             else:
                                 keep["res"] = None
-                                show_thumbs([])
+                                show_preview(None)
                                 lb_note.configure(text=m[2])
                                 btn_save.state(["disabled"])
                             return
                     except queue.Empty:
                         pass
-                    except Exception:
+                    except Exception as _e:      # v283: أي خطأ في المعاينة يبان في النافذة
+                        try:                     # بدل ما النافذة تفضل سايبة «بجهّز المعاينة...»
+                            lb_note.configure(text="خطأ في المعاينة: %s: %s" % (type(_e).__name__, _e))
+                        except Exception:
+                            pass
                         return
                     if win.winfo_exists():
                         win.after(120, poll)
@@ -19985,7 +20565,7 @@ if tk is not None:
             ask_preview()
             self._unfold_win = win
             try:      # v265: من غير grab — القفل القديم بيمنع ويندوز يرجّع البرنامج من التاسك بار
-                win.update_idletasks()
+                fit()
                 win.lift()
             except Exception:
                 pass
@@ -20038,10 +20618,11 @@ if tk is not None:
             P = self.pal
             top = tk.Toplevel(parent or self)
             top.title("خط القسمة بإيدك")
+            top.after(1, lambda: fit_popup(top, self))
             top.transient(parent or self)
             top.configure(bg=P["BG"])
             self._bind_esc_close(top)
-            top.resizable(False, False)
+            top.resizable(True, True)
             body = ttk.Frame(top, padding=10)
             body.grid(row=0, column=0, sticky="nsew")
             ttk.Label(body, text="الصفحة %d من %d — مفيش فاصل أبيض واضح." % (page_index + 1, total),
@@ -20056,6 +20637,14 @@ if tk is not None:
                 import io as _io
                 im = Image.open(_io.BytesIO(pm.tobytes("png")))
                 im.load()
+                try:      # v282: الصورة على قد الشاشة، فالزراير تحت تفضل باينة
+                    _sw, _sh = top.winfo_screenwidth(), top.winfo_screenheight()
+                    _mx, _my = int(_sw * 0.60), int(_sh * 0.60)
+                    if im.width > _mx or im.height > _my:
+                        _k = min(_mx / float(im.width), _my / float(im.height))
+                        im = im.resize((max(1, int(im.width * _k)), max(1, int(im.height * _k))))
+                except Exception:
+                    pass
                 d.close()
             except Exception as e:
                 messagebox.showwarning("خط القسمة", "مش عارف أفتح الصفحة: %s" % e, parent=top)
@@ -20125,6 +20714,7 @@ if tk is not None:
             P = self.pal
             win = tk.Toplevel(self)
             win.title("Page sizes")
+            win.after(1, lambda: fit_popup(win, self, 560, 360))
             win.configure(bg=P["BG"])
             win.transient(self)
             self._bind_esc_close(win)
@@ -20316,8 +20906,9 @@ if tk is not None:
             """خانة صغيرة: تكتب فيها عنوان المكنة، والبرنامج يقرا عدّادها من العنوان ده."""
             w = tk.Toplevel(self)
             w.title("Printer IP")
+            w.after(1, lambda: fit_popup(w, self))
             w.transient(self)
-            w.resizable(False, False)
+            w.resizable(True, True)
             try:
                 w.configure(bg=self.pal["BG"])
             except Exception:
@@ -20540,9 +21131,10 @@ if tk is not None:
             P = self.pal
             win = tk.Toplevel(self)
             win.title("Printer settings")
+            win.after(1, lambda: fit_popup(win, self))
             win.configure(bg=P["BG"])
             win.transient(self)
-            win.resizable(False, False)
+            win.resizable(True, True)
             ttk.Label(win, text="Open the settings of which printer?",
                       padding=(12, 12, 12, 4)).grid(row=0, column=0, sticky="w")
             labels = [self.aliases.get(p) or p for p in self.printers]
@@ -20629,6 +21221,7 @@ if tk is not None:
             P = self.pal
             w = tk.Toplevel(self)
             w.title("Groups")
+            w.after(1, lambda: fit_popup(w, self))
             try:
                 w.configure(bg=P.get("BG", "#222222"))
                 w.geometry("+%d+%d" % (self.winfo_rootx() + 90, self.winfo_rooty() + 90))
@@ -20934,6 +21527,7 @@ if tk is not None:
             threading.Thread(target=work, daemon=True).start()
             wait = tk.Toplevel(self)
             wait.title("تنظيف الجهاز")
+            wait.after(1, lambda: fit_popup(wait, self))
             wait.transient(self)
             ttk.Label(wait, text="شغّال... وافق على نافذة صلاحيات المدير لما تظهر.", padding=20).pack()
 
@@ -20977,6 +21571,7 @@ if tk is not None:
                 lines += ["", "المساحة الفاضية على C: زادت %s" % fmt_bytes(res["free1"] - res["free0"])]
             d = tk.Toplevel(self)
             d.title("نتيجة تنظيف الجهاز")
+            d.after(1, lambda: fit_popup(d, self, 480, 320))
             d.transient(self)
             d.geometry("560x420")
             self._bind_esc_close(d)
@@ -21040,6 +21635,7 @@ if tk is not None:
             P = self.pal
             d = tk.Toplevel(self)
             d.title("Saved printing  +  Distribution plan")
+            d.after(1, lambda: fit_popup(d, self, 700, 460))
             d.configure(bg=P["BG"])
             d.transient(self)
             self._bind_esc_close(d)
