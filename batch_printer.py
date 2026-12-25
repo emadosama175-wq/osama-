@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "275"
+VERSION = "281"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -4964,10 +4964,19 @@ class UnfoldError(Exception):
     """خطأ مفهوم للمستخدم: رسالته بتتعرض له زي ما هي."""
 
 
+class UnfoldNeedsManual(UnfoldError):
+    """صفحة مفيش فيها فاصل أبيض واضح: لازم هو يحدد الخط بإيده."""
+
+    def __init__(self, page_index, total, msg=""):
+        self.page_index = int(page_index)
+        self.total = int(total)
+        UnfoldError.__init__(self, msg or "الصفحة %d مفيش فيها فاصل أبيض واضح." % (self.page_index + 1))
+
+
 UNFOLD_MODES = {"side": "صفحتين جنب بعض", "booklet": "بوكليت"}
 
 
-def unfold_plan(n_pages, mode, flip_back=False):
+def unfold_plan(n_pages, mode, flip_back=False, rtl=False):
     """ترتيب الصفحات الناتجة: قايمة (رقم صفحة المصدر, 'L'/'R') أو None لخانة فاضية.
 
     side: كل ورقة تتقسم شمال ويمين، والترتيب شمال ثم يمين لكل ورقة.
@@ -4979,6 +4988,16 @@ def unfold_plan(n_pages, mode, flip_back=False):
     n = int(n_pages or 0)
     if n <= 0:
         raise UnfoldError("الملف فاضي — مفيش صفحات تتقسم.")
+    if mode == "booklet":
+        # «إنجليزي» = أول صفحة على اليمين: نص اليمين بترتيب الأضلاع (1,2,3...) وبعده
+        # نص الشمال بالعكس. «عربي» = أول صفحة على الشمال: العكس بالظبط.
+        first = "right" if rtl else "left"
+        a_half, b_half = ("R", "L") if first == "right" else ("L", "R")
+        plan = [(s, a_half) for s in range(n)]
+        plan += [(s, b_half) for s in range(n - 1, -1, -1)]
+        if flip_back:                      # الضهر مقلوب: نصين كل ضلع متبادلين
+            plan = [(s, "L" if h == "R" else "R") for s, h in plan]
+        return plan, 0
     if mode == "side":
         plan = []
         for i in range(n):
@@ -5044,7 +5063,28 @@ def _widest_gap(prof, lo, hi, quiet):
     return best
 
 
-def _page_split(page):
+def _split_at(page, manual, w, h, buf):
+    """يقسم الصفحة عند نسبة من عرضها المعروض (0..1) — الخط اللي هو حطه بإيده."""
+    import fitz
+    rot = int(getattr(page, "rotation", 0) or 0) % 360
+    m = 0.02 if manual < 0.02 else (0.98 if manual > 0.98 else manual)
+    r = page.rect
+    dm = page.derotation_matrix
+    if rot in (90, 270):
+        pos = r.y0 + m * r.height
+        axis = "y"
+        a, b = fitz.Rect(r.x0, r.y0, r.x1, pos), fitz.Rect(r.x0, pos, r.x1, r.y1)
+    else:
+        pos = r.x0 + m * r.width
+        axis = "x"
+        a, b = fitz.Rect(r.x0, r.y0, pos, r.y1), fitz.Rect(pos, r.y0, r.x1, r.y1)
+    a, b = a * dm, b * dm
+    if (b.x0, b.y0) < (a.x0, a.y0):
+        a, b = b, a
+    return dict(axis=axis, pos=pos, w=w, h=h, buf=buf, L=a, R=b, rot=rot, rect=r, manual=True)
+
+
+def _page_split(page, manual=None):
     """يحسب نصّين الورقة مرة واحدة، وبيرجّع dict فيه كل حاجة.
 
     الفاصل بيتلقط من أوسع شريط أبيض حوالين النص (عشان لو النصين مش متساويين
@@ -5054,6 +5094,8 @@ def _page_split(page):
     w, h, buf = _page_gray(page)
     if w < 20 or h < 20:
         raise UnfoldError("الصفحة صغيرة أوي — مش واضحة عشان تتقسم.")
+    if manual is not None:
+        return _split_at(page, float(manual), w, h, buf)
     cols, rows = _profiles(w, h, buf)
     rot = int(getattr(page, "rotation", 0) or 0) % 360
     if rot in (90, 270):
@@ -5116,24 +5158,27 @@ def _half_blank(info, which):
 
 
 def unfold_from_doc(doc, dst=None, mode="side", preview=0, progress=None, flip_back=False,
-                    all_front=False):
+                    all_front=False, rtl=False, manual_x=None, manual_all=False):
     """يفك الملف. بيرجّع dict(pages, notes, thumbs, blanks).
 
     dst: لو اتبعت، بيتحفظ هناك. preview: كام صفحة أولى تترسم معاينة (0 = مفيش).
-    all_front: «الكل وش» — نص الضهر بيتلف ١٨٠ درجة عشان يبقى زي الوش (مقلوب ومتعدّل)."""
+    all_front: «الكل وش» — نص الضهر بيتلف ١٨٠ درجة عشان يبقى زي الوش (مقلوب ومتعدّل).
+    manual_x: نسبة الخط اليدوي (0..1 من عرض الصفحة) لو الفاصل الأوتوماتيك فشل.
+    manual_all: الخط اليدوي لكل الصفحات، مش للفاشلة بس."""
     import fitz
     if mode not in UNFOLD_MODES:
         raise UnfoldError("اختار نوع الملف: صفحتين جنب بعض، أو بوكليت.")
     n = doc.page_count
     if n < 2:
         raise UnfoldError("الملف صفحة واحدة بس — مفيش صفحات جنب بعض ولا بوكليت يتفك.")
-    plan, pad = unfold_plan(n, mode, flip_back)
+    plan, pad = unfold_plan(n, mode, flip_back, rtl)
     notes = []
     if pad:
         notes.append("عدد أضلاع الملف فردي — آخر ضلع اتكمّل فاضي. "
                      "لو الملف فيه الظهور بس، الظهور لوحدها مش كفاية: لازم الضهور كمان.")
     out = fitz.open()
     info_cache = {}
+    manual_pages = []
     total = len(plan)
     # مقاس واحد لكل الصفحات الخارجة (أكبر نص): ملف مرتب يتطبع من غير مفاجآت
     uni_w = uni_h = 0.0
@@ -5143,7 +5188,12 @@ def unfold_from_doc(doc, dst=None, mode="side", preview=0, progress=None, flip_b
             continue
         src0, which0 = slot
         if src0 not in info_cache:
-            info_cache[src0] = _page_split(doc[src0])
+            try:
+                info_cache[src0] = _page_split(doc[src0], manual_x if manual_all else None)
+            except UnfoldError:
+                if manual_x is None:
+                    raise UnfoldNeedsManual(src0, n)
+                info_cache[src0] = _page_split(doc[src0], manual_x)
         inf0 = info_cache[src0]
         clip0 = inf0["L"] if which0 == "L" else inf0["R"]
         if uni_rot is None:
@@ -5163,8 +5213,15 @@ def unfold_from_doc(doc, dst=None, mode="side", preview=0, progress=None, flip_b
             continue
         src, which = slot
         if src not in info_cache:
-            info_cache[src] = _page_split(doc[src])
+            try:
+                info_cache[src] = _page_split(doc[src], manual_x if manual_all else None)
+            except UnfoldError:
+                if manual_x is None:
+                    raise UnfoldNeedsManual(src, n)
+                info_cache[src] = _page_split(doc[src], manual_x)
         info = info_cache[src]
+        if info.get("manual") and src not in manual_pages:
+            manual_pages.append(src)
         clip = info["L"] if which == "L" else info["R"]
         try:
             if uniform:
@@ -5200,7 +5257,12 @@ def unfold_from_doc(doc, dst=None, mode="side", preview=0, progress=None, flip_b
                 continue
             src, which = slot
             if src not in info_cache:
-                info_cache[src] = _page_split(doc[src])
+                try:
+                    info_cache[src] = _page_split(doc[src], manual_x if manual_all else None)
+                except UnfoldError:
+                    if manual_x is None:
+                        raise UnfoldNeedsManual(src, n)
+                    info_cache[src] = _page_split(doc[src], manual_x)
             if _half_blank(info_cache[src], which):
                 out.delete_page(last)
                 blanks += 1
@@ -5224,7 +5286,11 @@ def unfold_from_doc(doc, dst=None, mode="side", preview=0, progress=None, flip_b
             continue
         turned = bool(all_front) and mode == "booklet" and (slot[0] % 2 == 1)
         order.append((len(order) + 1, slot[0] + 1, slot[1], turned))
-    return dict(pages=pages, notes=notes, thumbs=thumbs, blanks=blanks, order=order)
+    if manual_pages:
+        notes.append("الخط اليدوي اتستخدم في %d صفحة: %s"
+                     % (len(manual_pages), ", ".join(str(p + 1) for p in manual_pages[:12])))
+    return dict(pages=pages, notes=notes, thumbs=thumbs, blanks=blanks, order=order,
+                manual_pages=sorted(manual_pages))
 
 TB_DEFAULT = ("number", "tray", "smart", "sizes", "crop", "merge", "unfold", "price", "red")   # ترتيب زراير شريط الملفات
 
@@ -8847,7 +8913,9 @@ def clean_saved(vars_):
             continue
         if k in CHOICES and val not in CHOICES[k]:
             continue
-        if k == "range" and val == "pages":
+        if k == "range" and val in ("pages", "page", "view"):
+            # v276: المدى ما يفضلش معلّق من جلسة قديمة. «Current page» اللي فضلت محفوظة
+            # كانت بتطبع صفحة واحدة بس (سلايد واحد والباقي فاضي).
             val = "all"
         out[k] = val
     return out
@@ -15310,7 +15378,7 @@ if tk is not None:
                 self._batch_cfg = None
                 self._batch_asked = False
             self._auto_sort_files(by_name=True, force=True)
-            self._refresh_files()
+            self._refresh_files(0)          # v276: أول ملف في اللستة هو اللي بيتعلم بعد الإضافة
             # العدّ الأول: هو اللي بيفتح الملف مرة واحدة ويصنّفه، فالتصنيف مش بيفتحه تاني
             self._count_pages_async(new)
             self._classify_async()
@@ -15633,6 +15701,12 @@ if tk is not None:
                 self._clear_split_one()
                 self._set_auto("split", "files")    # Pages المؤقت مربوط بالملف اللي اتمسح
             self._refresh_files()
+            try:      # v276: Clear كمان بتفضّي مدى الصفحات وترجّعه All pages.
+                # الإعدادات التانية (نسخ / معالجة / مكن / أنواع) زي ما هي بالظبط.
+                self.v["pages_text"].set("")
+                self.v["range"].set("all")
+            except Exception:
+                pass
 
         def _reset_slide_cfg(self):
             """دفعة جديدة: اختيار ٢/٤ بتاع الدفعة بيخلص. الإعدادات العامة المحفوظة وتصحيحات الملفات بتفضل."""
@@ -19652,27 +19726,39 @@ if tk is not None:
             v_flip = tk.BooleanVar(value=False)
             cb_flip = ttk.Checkbutton(rf, text="الضهر مقلوب", variable=v_flip)
             cb_flip.pack(side="left", padx=(16, 0))
-            v_all = tk.BooleanVar(value=False)
+            v_all = tk.BooleanVar(value=True)     # v278: ماسحه بيقلب الضهر، فالافتراضي مفتوح
             cb_all = ttk.Checkbutton(rf, text="الكل وش", variable=v_all)
             cb_all.pack(side="left", padx=(12, 0))
+            rf2 = ttk.Frame(body)
+            rf2.grid(row=3, column=0, sticky="w", pady=(8, 0))
+            ttk.Label(rf2, text="الكتاب:", foreground=P["FG2"]).pack(side="left", padx=(0, 8))
+            v_first = tk.StringVar(value="left")      # v280: عربي = أول صفحة على الشمال
+            rb_ar = ttk.Radiobutton(rf2, text="عربي", value="left", variable=v_first)
+            rb_ar.pack(side="left", padx=(0, 14))
+            rb_en = ttk.Radiobutton(rf2, text="إنجليزي", value="right", variable=v_first)
+            rb_en.pack(side="left")
+            lb_map = ttk.Label(body, text="", foreground=P["FG2"])
+            lb_map.grid(row=4, column=0, sticky="w", pady=(2, 0))
+            self._tip(rb_ar, "عربي: الصفحة الأولى على نص الورقة الشمال — زي كتب المدرسة العربية")
+            self._tip(rb_en, "إنجليزي: الصفحة الأولى على نص الورقة اليمين")
             self._tip(cb_all, "كل صفحة تطلع زي الوش: صفحات الضهر تتلف ١٨٠ درجة عشان تبقى "
                               "مستقيمة ومقروءة. شوف المعاينة: لو الصفحات بقت مقلوبة، شيل العلامة")
             self._tip(cb_flip, "البوكليت المطبوع بيتقلب وقت السكان: ضهر كل ورقة بييجي بالعكس "
                                "(الشمال مكان اليمين). شغّل ده لو الظهور طلعت مظبوطة والضهور مقلوبة")
             ttk.Label(body, text="أول الصفحات بالترتيب اللي هيطلع:", foreground=P["FG2"]).grid(
-                row=3, column=0, sticky="w", pady=(10, 4))
+                row=5, column=0, sticky="w", pady=(10, 4))
             strip = tk.Frame(body, bg=P["BG"])
-            strip.grid(row=4, column=0, sticky="w")
+            strip.grid(row=6, column=0, sticky="w")
             lb_order = ttk.Label(body, text="", wraplength=520, justify="left", foreground=P["FG2"])
-            lb_order.grid(row=5, column=0, sticky="w", pady=(8, 0))
+            lb_order.grid(row=7, column=0, sticky="w", pady=(8, 0))
             lb_note = ttk.Label(body, text="", wraplength=520, justify="left")
-            lb_note.grid(row=6, column=0, sticky="w", pady=(4, 0))
+            lb_note.grid(row=8, column=0, sticky="w", pady=(4, 0))
             bt = ttk.Frame(body)
-            bt.grid(row=7, column=0, sticky="e", pady=(10, 0))
+            bt.grid(row=9, column=0, sticky="e", pady=(10, 0))
             btn_save = ttk.Button(bt, text="حفظ PDF جديد", style="Go.TButton", command=lambda: do_save())
             btn_save.pack(side="left", padx=(0, 6))
             ttk.Button(bt, text="إلغاء", command=win.destroy).pack(side="left")
-            keep = {"photos": [], "gen": 0, "res": None}
+            keep = {"photos": [], "gen": 0, "res": None, "manual": None, "manual_all": False}
 
             def show_thumbs(thumbs):
                 for w in strip.winfo_children():
@@ -19717,13 +19803,18 @@ if tk is not None:
                         try:
                             res = unfold_from_doc(d, None, v_mode.get(), preview=3,
                                                   flip_back=bool(v_flip.get()),
-                                                  all_front=bool(v_all.get()))
+                                                  all_front=bool(v_all.get()),
+                                                  rtl=(v_first.get() == "right"),
+                                                  manual_x=keep["manual"],
+                                                  manual_all=keep["manual_all"])
                         finally:
                             try:
                                 d.close()
                             except Exception:
                                 pass
                         mq.put(("ok", gen, res))
+                    except UnfoldNeedsManual as e:
+                        mq.put(("manual", gen, e.page_index, e.total))
                     except UnfoldError as e:
                         mq.put(("err", gen, str(e)))
                     except Exception as e:
@@ -19735,6 +19826,22 @@ if tk is not None:
                             m = mq.get_nowait()
                             if m[1] != keep["gen"]:
                                 continue
+                            if m[0] == "manual":
+                                lb_note.configure(text="الصفحة %d من %d مفيش فيها فاصل واضح — "
+                                                       "حدد الخط بإيدك." % (m[2] + 1, m[3]))
+
+                                def _took(frac, allp):
+                                    keep["manual"] = frac
+                                    keep["manual_all"] = allp
+                                    ask_preview()
+
+                                def _cancel():
+                                    keep["res"] = None
+                                    show_thumbs([])
+                                    lb_note.configure(text="اتلغى: محتاج خط القسمة بإيدك.")
+                                    btn_save.state(["disabled"])
+                                self._unfold_manual_dialog(src_path, m[2], m[3], win, _took, _cancel)
+                                return
                             if m[0] == "ok":
                                 res = m[2]
                                 keep["res"] = res
@@ -19775,6 +19882,7 @@ if tk is not None:
                 mode = v_mode.get()
                 flip = bool(v_flip.get())
                 allf = bool(v_all.get())
+                rtl = (v_first.get() == "right")
                 self._unfold_busy = True
                 btn_save.state(["disabled"])
                 lb_note.configure(text="بيتحفظ...")
@@ -19783,13 +19891,17 @@ if tk is not None:
                     try:
                         d = open_doc(src_path)
                         try:
-                            res = unfold_from_doc(d, dst, mode, preview=0, flip_back=flip, all_front=allf)
+                            res = unfold_from_doc(d, dst, mode, preview=0, flip_back=flip, all_front=allf,
+                                                  rtl=rtl, manual_x=keep["manual"],
+                                                  manual_all=keep["manual_all"])
                         finally:
                             try:
                                 d.close()
                             except Exception:
                                 pass
                         mq2.put(("ok", res, dst))
+                    except UnfoldNeedsManual as e:
+                        mq2.put(("manual", e.page_index, e.total))
                     except UnfoldError as e:
                         mq2.put(("err", str(e)))
                     except Exception as e:
@@ -19799,6 +19911,21 @@ if tk is not None:
                     try:
                         while True:
                             m = mq2.get_nowait()
+                            if m[0] == "manual":
+                                self._unfold_busy = False
+                                lb_note.configure(text="الصفحة %d من %d مفيش فيها فاصل واضح — "
+                                                       "حدد الخط بإيدك." % (m[1] + 1, m[2]))
+
+                                def _took(frac, allp):
+                                    keep["manual"] = frac
+                                    keep["manual_all"] = allp
+                                    do_save()
+
+                                def _cancel():
+                                    lb_note.configure(text="اتلغى: محتاج خط القسمة بإيدك.")
+                                    btn_save.state(["!disabled"])
+                                self._unfold_manual_dialog(src_path, m[1], m[2], win, _took, _cancel)
+                                return
                             if m[0] == "ok":
                                 self._unfold_busy = False
                                 try:
@@ -19823,12 +19950,27 @@ if tk is not None:
                 threading.Thread(target=work2, daemon=True, name="unfold-save").start()
                 win.after(120, poll2)
 
+            MAP = {"left": "عربي: أول صفحة على الشمال (زي كتب المدرسة العربية).",
+                   "right": "إنجليزي: أول صفحة على اليمين."}
+
             def _mode_changed(*_a):
                 try:
+                    lb_map.configure(text=MAP.get(v_first.get(), ""))
+                except Exception:
+                    pass
+                try:
                     if v_mode.get() == "booklet":
-                        cb_flip.state(["!disabled"])
+                        rb_ar.state(["!disabled"])
+                        rb_en.state(["!disabled"])
                         cb_all.state(["!disabled"])
+                        # «أول صفحة على اليمين» بتحدد ترتيب النصين كلهم، فـ«الضهر مقلوب» بيقف
+                        if v_first.get() == "right":
+                            cb_flip.state(["disabled"])
+                        else:
+                            cb_flip.state(["!disabled"])
                     else:
+                        rb_ar.state(["disabled"])
+                        rb_en.state(["disabled"])
                         cb_flip.state(["disabled"])
                         cb_all.state(["disabled"])
                 except Exception:
@@ -19838,6 +19980,7 @@ if tk is not None:
             v_mode.trace_add("write", _mode_changed)
             v_flip.trace_add("write", lambda *a: ask_preview())
             v_all.trace_add("write", lambda *a: ask_preview())
+            v_first.trace_add("write", lambda *a: _mode_changed())
             _mode_changed()
             ask_preview()
             self._unfold_win = win
@@ -19886,6 +20029,97 @@ if tk is not None:
                     self.after(120, lambda: self._select_path_when_added(path, tries - 1))
                 except Exception:
                     pass
+
+        def _unfold_manual_dialog(self, src_path, page_index, total, parent, on_ok, on_cancel=None):
+            """الصفحة اللي مفيش فيها فاصل أبيض: بتتفتح بصورة واضحة، وخط أحمر بيتسحب بالماوس،
+            و«قس هنا» بيستخدم الخط ده للصفحات اللي فشلت بس، و«استخدم الخط ده لكل الصفحات» للكل."""
+            if fitz is None:
+                return
+            P = self.pal
+            top = tk.Toplevel(parent or self)
+            top.title("خط القسمة بإيدك")
+            top.transient(parent or self)
+            top.configure(bg=P["BG"])
+            self._bind_esc_close(top)
+            top.resizable(False, False)
+            body = ttk.Frame(top, padding=10)
+            body.grid(row=0, column=0, sticky="nsew")
+            ttk.Label(body, text="الصفحة %d من %d — مفيش فاصل أبيض واضح." % (page_index + 1, total),
+                      font=self.f_bold).grid(row=0, column=0, sticky="w")
+            ttk.Label(body, text="اسحب الخط الأحمر على الفاصل بين الصفحتين، وبعدين «قس هنا».",
+                      foreground=P["FG2"]).grid(row=1, column=0, sticky="w", pady=(2, 6))
+            try:
+                d = open_doc(src_path)
+                page = d[page_index]
+                z = 520.0 / max(1.0, float(page.rect.width))
+                pm = page.get_pixmap(matrix=fitz.Matrix(z, z), alpha=0)
+                import io as _io
+                im = Image.open(_io.BytesIO(pm.tobytes("png")))
+                im.load()
+                d.close()
+            except Exception as e:
+                messagebox.showwarning("خط القسمة", "مش عارف أفتح الصفحة: %s" % e, parent=top)
+                try:
+                    top.destroy()
+                except Exception:
+                    pass
+                return
+            ph = ImageTk.PhotoImage(im)
+            cv = tk.Canvas(body, width=im.width, height=im.height, highlightthickness=1,
+                           highlightbackground=P["BORDER"], bg=P["FIELD"], cursor="sb_h_double_arrow")
+            cv.grid(row=2, column=0)
+            cv.create_image(0, 0, anchor="nw", image=ph)
+            cv.image = ph
+            state = {"x": im.width // 2}
+
+            def draw_line():
+                cv.delete("cutline")
+                x = state["x"]
+                cv.create_line(x, 0, x, im.height, fill="#e11d48", width=3, tags="cutline")
+                pct.set("%d%%" % round(100.0 * x / max(1, im.width)))
+
+            def drag(ev):
+                x = max(2, min(im.width - 2, int(ev.x)))
+                state["x"] = x
+                draw_line()
+
+            cv.bind("<Button-1>", drag)
+            cv.bind("<B1-Motion>", drag)
+            pct = tk.StringVar(value="")
+            draw_line()
+            row = ttk.Frame(body)
+            row.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+            ttk.Label(row, textvariable=pct, foreground=P["FG2"]).pack(side="left")
+            bt = ttk.Frame(body)
+            bt.grid(row=4, column=0, sticky="e", pady=(8, 0))
+
+            def _frac():
+                return max(0.02, min(0.98, state["x"] / float(max(1, im.width))))
+
+            def use_one():
+                f = _frac()
+                top.destroy()
+                on_ok(f, False)
+
+            def use_all():
+                f = _frac()
+                top.destroy()
+                on_ok(f, True)
+
+            def cancel():
+                top.destroy()
+                if on_cancel is not None:
+                    on_cancel()
+
+            ttk.Button(bt, text="قس هنا", style="Go.TButton", command=use_one).pack(side="left", padx=(0, 6))
+            ttk.Button(bt, text="استخدم الخط ده لكل الصفحات",
+                       command=use_all).pack(side="left", padx=(0, 6))
+            ttk.Button(bt, text="إلغاء", command=cancel).pack(side="left")
+            try:
+                top.update_idletasks()
+                top.lift()
+            except Exception:
+                pass
 
         def open_sizes(self):
             P = self.pal
