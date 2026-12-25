@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "269"
+VERSION = "273"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -354,6 +354,40 @@ def parse_pages(text, n):
             if 1 <= p <= n:
                 out.append(p - 1)
     return out
+
+
+def pages_token_at(text, i):
+    """حدود الرقم اللي تحت المؤشر في خانة الصفحات (v271).
+    بيرجّع (بداية, نهاية) بالحروف، أو None لو مفيش رقم هناك.
+    «120-278» و«1,5-9,12» و«120-» ورقم لوحده كلهم بيتعاملوا بنفس الطريقة."""
+    t = str(text or "")
+    n = len(t)
+    if n <= 0:
+        return None
+    try:
+        i = int(i)
+    except Exception:
+        return None
+    if i < 0:
+        i = 0
+    if i >= n:
+        i = n - 1
+
+    def isd(ch):
+        return (ch.isdigit() or (u"\u0660" <= ch <= u"\u0669") or (u"\u06f0" <= ch <= u"\u06f9"))
+
+    if not isd(t[i]):
+        if i > 0 and isd(t[i - 1]):
+            i -= 1
+        else:
+            return None
+    a = i
+    while a > 0 and isd(t[a - 1]):
+        a -= 1
+    b = i
+    while b + 1 < n and isd(t[b + 1]):
+        b += 1
+    return (a, b + 1)
 
 
 def range_guard(S):
@@ -4926,7 +4960,254 @@ def short_text(text, n):
 # طرق الطباعة للتسعير: (الاسم، عدد الصفحات على الورقة الواحدة)
 PRICE_MODES = (("Single side", 1), ("Double sides", 2), ("2 slides", 4), ("4 slides", 8))
 DEFAULT_BOOKLET_PRICE = "5"      # سعر البوكلت الافتراضي (جنيه للكتيب كله، مش للورقة)
-TB_DEFAULT = ("number", "tray", "smart", "sizes", "crop", "merge", "price", "red")   # ترتيب زراير شريط الملفات
+class UnfoldError(Exception):
+    """خطأ مفهوم للمستخدم: رسالته بتتعرض له زي ما هي."""
+
+
+UNFOLD_MODES = {"side": "صفحتين جنب بعض", "booklet": "بوكليت"}
+
+
+def unfold_plan(n_pages, mode):
+    """ترتيب الصفحات الناتجة: قايمة (رقم صفحة المصدر, 'L'/'R') أو None لخانة فاضية.
+
+    side: كل ورقة تتقسم شمال ويمين، والترتيب شمال ثم يمين لكل ورقة.
+    booklet: ترتيب الكتاب المطوي: كل ضلع (صفحة في الملف) فيه صفحتين، والقايمة
+    بترجّع الصفحات بترتيب القراءة 1,2,3...
+    بيرجّع (plan, pad) — pad = عدد الأضلاع الناقصة اللي اتكمّلت فاضي."""
+    n = int(n_pages or 0)
+    if n <= 0:
+        raise UnfoldError("الملف فاضي — مفيش صفحات تتقسم.")
+    if mode == "side":
+        plan = []
+        for i in range(n):
+            plan.append((i, "L"))
+            plan.append((i, "R"))
+        return plan, 0
+    pad = 1 if (n % 2) else 0
+    total = (n + pad) * 2
+    plan = [None] * total
+    for s in range(n + pad):
+        k = s // 2
+        if s >= n:                       # ضلع ناقص: الخانتين بتاعته فاضيين
+            continue
+        if s % 2 == 0:                   # وش الورقة: الشمال = آخر صفحة، اليمين = أول صفحة
+            plan[total - 1 - 2 * k] = (s, "L")
+            plan[2 * k] = (s, "R")
+        else:                            # ضهر الورقة
+            plan[2 * k + 1] = (s, "L")
+            plan[total - 2 - 2 * k] = (s, "R")
+    return plan, pad
+
+
+def _page_gray(page, zoom=0.20):
+    """صورة صغيرة رمادية للصفحة زي ما بتظهر (بعد الدوران)."""
+    import fitz
+    pm = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY, alpha=0)
+    return pm.width, pm.height, pm.samples
+
+
+def _profiles(w, h, buf, thresh=205):
+    """(عدد البكسلات الغامقة في كل عمود، وعددها في كل صف)."""
+    cols = [0] * w
+    rows = [0] * h
+    for y in range(h):
+        base = y * w
+        n = 0
+        for x in range(w):
+            if buf[base + x] < thresh:
+                cols[x] += 1
+                n += 1
+        rows[y] = n
+    return cols, rows
+
+
+def _widest_gap(prof, lo, hi, quiet):
+    """أوسع شريط فاضي بين lo و hi. بيرجّع (بداية, نهاية) أو None."""
+    best, run = None, None
+    for i in range(max(0, lo), min(len(prof), hi)):
+        if prof[i] <= quiet:
+            if run is None:
+                run = i
+        else:
+            if run is not None:
+                if best is None or (i - run) > (best[1] - best[0]):
+                    best = (run, i)
+                run = None
+    if run is not None:
+        if best is None or (min(len(prof), hi) - run) > (best[1] - best[0]):
+            best = (run, min(len(prof), hi))
+    return best
+
+
+def _page_split(page):
+    """يحسب نصّين الورقة مرة واحدة، وبيرجّع dict فيه كل حاجة.
+
+    الفاصل بيتلقط من أوسع شريط أبيض حوالين النص (عشان لو النصين مش متساويين
+    أو السكان مش مظبوط ما نقطعش كلام)، وبعدين بيتأكد إن الكلام مش ماشي عليه:
+    لو الصفحة صفحة واحدة عريضة، سطورها بتعدي الفاصل — وساعتها بنرفض."""
+    import fitz
+    w, h, buf = _page_gray(page)
+    if w < 20 or h < 20:
+        raise UnfoldError("الصفحة صغيرة أوي — مش واضحة عشان تتقسم.")
+    cols, rows = _profiles(w, h, buf)
+    rot = int(getattr(page, "rotation", 0) or 0) % 360
+    if rot in (90, 270):
+        prof, span, other = rows, h, w
+    else:
+        prof, span, other = cols, w, h
+    quiet = max(1, int(other * 0.002))
+    lo, hi = int(span * 0.36), int(span * 0.64)
+    gap = _widest_gap(prof, lo, hi, quiet)
+    # الفاصل الحقيقي بين صفحتين = شريط أبيض عريض (على الأقل ٢.٥٪ من عرض الورقة).
+    # مسافة بين كلمتين أو بين عمودين ملزوقين مش فاصل، ولو قسمناها نقطع كلام.
+    if gap is None or (gap[1] - gap[0]) < max(4, int(span * 0.025)):
+        raise UnfoldError("مفيش فاصل أبيض واضح في نص الورقة — الصفحتين ملزوقين في بعض، "
+                          "مش هينفع يتقسم من غير ما يتقطع كلام.")
+    pos_px = (gap[0] + gap[1]) / 2.0
+    if rot in (90, 270):
+        pos = page.rect.y0 + pos_px * (page.rect.height / float(h))
+        axis = "y"
+    else:
+        pos = page.rect.x0 + pos_px * (page.rect.width / float(w))
+        axis = "x"
+    r = page.rect
+    dm = page.derotation_matrix
+    if axis == "x":
+        a, b = fitz.Rect(r.x0, r.y0, pos, r.y1), fitz.Rect(pos, r.y0, r.x1, r.y1)
+    else:
+        a, b = fitz.Rect(r.x0, r.y0, r.x1, pos), fitz.Rect(r.x0, pos, r.x1, r.y1)
+    a, b = a * dm, b * dm
+    # «الأول» = نص الورقة الشمال في الورقة نفسها (مش في الشاشة)، عشان ترتيب
+    # البوكليت يفضل صح لو الورقة متدوّرة ٩٠/١٨٠/٢٧٠.
+    if (b.x0, b.y0) < (a.x0, a.y0):
+        a, b = b, a
+    return dict(axis=axis, pos=pos, w=w, h=h, buf=buf,
+                L=a, R=b, rot=rot, rect=r)
+
+
+
+def _half_blank(info, which):
+    """نص الصفحة فاضي (مفيش حبر)؟"""
+    w, h, buf = info["w"], info["h"], info["buf"]
+    if info["axis"] == "x":
+        cut = int(round(w * (info["pos"] - info["rect"].x0) / max(1e-6, info["rect"].width)))
+        x0, x1 = (0, cut) if which == "L" else (cut, w)
+        y0, y1 = 0, h
+    else:
+        cut = int(round(h * (info["pos"] - info["rect"].y0) / max(1e-6, info["rect"].height)))
+        y0, y1 = (0, cut) if which == "L" else (cut, h)
+        x0, x1 = 0, w
+    x0, x1 = max(0, x0), min(w, x1)
+    y0, y1 = max(0, y0), min(h, y1)
+    if x1 <= x0 or y1 <= y0:
+        return True
+    dark = 0
+    for y in range(y0, y1):
+        base = y * w
+        for x in range(x0, x1):
+            if buf[base + x] < 205:
+                dark += 1
+    return (dark / float((x1 - x0) * (y1 - y0))) < 0.001
+
+
+def unfold_from_doc(doc, dst=None, mode="side", preview=0, progress=None):
+    """يفك الملف. بيرجّع dict(pages, notes, thumbs, blanks).
+
+    dst: لو اتبعت، بيتحفظ هناك. preview: كام صفحة أولى تترسم معاينة (0 = مفيش)."""
+    import fitz
+    if mode not in UNFOLD_MODES:
+        raise UnfoldError("اختار نوع الملف: صفحتين جنب بعض، أو بوكليت.")
+    n = doc.page_count
+    if n < 2:
+        raise UnfoldError("الملف صفحة واحدة بس — مفيش صفحات جنب بعض ولا بوكليت يتفك.")
+    plan, pad = unfold_plan(n, mode)
+    notes = []
+    if pad:
+        notes.append("عدد أضلاع الملف فردي — آخر ضلع اتكمّل فاضي.")
+    out = fitz.open()
+    info_cache = {}
+    total = len(plan)
+    # مقاس واحد لكل الصفحات الخارجة (أكبر نص): ملف مرتب يتطبع من غير مفاجآت
+    uni_w = uni_h = 0.0
+    uni_rot = None
+    for slot in plan:
+        if slot is None:
+            continue
+        src0, which0 = slot
+        if src0 not in info_cache:
+            info_cache[src0] = _page_split(doc[src0])
+        inf0 = info_cache[src0]
+        clip0 = inf0["L"] if which0 == "L" else inf0["R"]
+        if uni_rot is None:
+            uni_rot = inf0["rot"]
+        elif uni_rot != inf0["rot"]:
+            uni_rot = -1                     # دورانات مختلفة: كل صفحة بمقاسها
+        uni_w = max(uni_w, clip0.width)
+        uni_h = max(uni_h, clip0.height)
+    uniform = (uni_rot is not None and uni_rot >= 0)
+    for idx, slot in enumerate(plan):
+        if progress is not None and (idx % 5 == 0):
+            try:
+                progress(idx, total)
+            except Exception:
+                pass
+        if slot is None:
+            continue
+        src, which = slot
+        if src not in info_cache:
+            info_cache[src] = _page_split(doc[src])
+        info = info_cache[src]
+        clip = info["L"] if which == "L" else info["R"]
+        try:
+            if uniform:
+                np_ = out.new_page(width=uni_w, height=uni_h)
+                if uni_rot:
+                    np_.set_rotation(uni_rot)
+                x0 = (uni_w - clip.width) / 2.0
+                y0 = (uni_h - clip.height) / 2.0
+                tgt = fitz.Rect(x0, y0, x0 + clip.width, y0 + clip.height)
+            else:
+                np_ = out.new_page(width=clip.width, height=clip.height)
+                if info["rot"]:
+                    np_.set_rotation(info["rot"])
+                tgt = np_.rect
+            np_.show_pdf_page(tgt, doc, src, clip=clip)
+        except UnfoldError:
+            raise
+        except Exception as e:
+            raise UnfoldError("مش عارف أطلع الصفحة رقم %d: %s" % (idx + 1, e))
+    blanks = 0
+    if mode == "booklet":
+        # آخر خانتين فاضيين (بوكليت بعدد صفحات فردي): مايتطبعوش
+        while len(out) and blanks < 2:
+            last = len(out) - 1
+            slot = plan[last] if last < len(plan) else None
+            if slot is None:
+                out.delete_page(last)
+                blanks += 1
+                continue
+            src, which = slot
+            if src not in info_cache:
+                info_cache[src] = _page_split(doc[src])
+            if _half_blank(info_cache[src], which):
+                out.delete_page(last)
+                blanks += 1
+                continue
+            break
+        if blanks:
+            notes.append("آخر %d صفحة فاضية اتشالت (مش هتتطبع)." % blanks)
+    thumbs = []
+    if preview:
+        for i in range(min(preview, len(out))):
+            pm = out[i].get_pixmap(matrix=fitz.Matrix(0.5, 0.5), alpha=0)
+            thumbs.append((i + 1, pm))
+    if dst:
+        out.save(dst, garbage=3, deflate=True)
+    pages = len(out)
+    out.close()
+    return dict(pages=pages, notes=notes, thumbs=thumbs, blanks=blanks)
+
+TB_DEFAULT = ("number", "tray", "smart", "sizes", "crop", "merge", "unfold", "price", "red")   # ترتيب زراير شريط الملفات
 
 
 def _zip_name(info):
@@ -9139,8 +9420,71 @@ if tk is not None:
                       SEL="#7c5cff", SELFG="#ffffff", CANVAS="#16131f", TROUGH="#272338", ACTIVE="#332e4b",
                       PRESSED="#403a5c", TILE="#272338", TILEBORDER="#4b4470", TILESUB="#8a83a8",
                       GO="#7c5cff", GOACTIVE="#9377ff", DARK=1),
+        # ---- v272: أربع ثيمات متحركة (شكل + حركة، نفس الأماكن والزراير)
+        # 1) فاتح هادي، شريط علوي بتدرّج بيتحرك، كروت فاتحة، المكنة بتترفع تحت الماوس
+        "Aurora": dict(BG="#f6f7fb", FIELD="#ffffff", BORDER="#d8dbe8", BTN="#eceef7", FG="#1b1e2b",
+                       FG2="#5b6178", SEL="#5b6cff", SELFG="#ffffff", CANVAS="#eceef5", TROUGH="#e6e8f2",
+                       ACTIVE="#e4e7f5", PRESSED="#d3d7ea", TILE="#ffffff", TILEBORDER="#d3d7e8",
+                       TILESUB="#8a90a6", GO="#5b6cff", GOACTIVE="#7481ff", DARK=0,
+                       HDR="#eef0fa", HDRFG="#5b6178",
+                       GRAD=("#5b6cff", "#8b5cf6", "#22d3ee")),
+        # 2) غامق نيون، حافة بتلمع على المكنة المختارة، وخط نيون بيتحرك في التقرير
+        "Neon": dict(BG="#0e1117", FIELD="#161b24", BORDER="#232c3a", BTN="#1a2130", FG="#e6edf7",
+                     FG2="#8fa0b8", SEL="#22d3ee", SELFG="#04141a", CANVAS="#0a0d12", TROUGH="#161b24",
+                     ACTIVE="#222b3a", PRESSED="#2c3748", TILE="#161b24", TILEBORDER="#2a3646",
+                     TILESUB="#7b8ba1", GO="#22d3ee", GOACTIVE="#4ae4ff", DARK=1,
+                     HDR="#131a24", HDRFG="#7f93ab",
+                     GRAD=("#22d3ee", "#0ea5e9", "#22d3ee")),
+        # 3) فاتح مرح، الزرار الأساسي بينط، ولمعة بتعدي على صف الزراير
+        "Playful": dict(BG="#fff7f0", FIELD="#ffffff", BORDER="#f0d9c8", BTN="#ffe9db", FG="#2b1d16",
+                        FG2="#7a6154", SEL="#ff6b3d", SELFG="#ffffff", CANVAS="#fdeee3", TROUGH="#f7e2d4",
+                        ACTIVE="#ffe0cc", PRESSED="#f6cdb4", TILE="#ffffff", TILEBORDER="#f2c9b0",
+                        TILESUB="#9a7d6c", GO="#ff6b3d", GOACTIVE="#ff8358", DARK=0,
+                        HDR="#fff0e5", HDRFG="#7a6154",
+                        GRAD=("#ff6b3d", "#ffb03d", "#ff6b3d")),
+        # 4) هادي نضيف، اللوحة بتظهر بتلاشي، وصف الملف المختار بينبض بهدوء
+        "Calm": dict(BG="#f5f7f9", FIELD="#ffffff", BORDER="#d5dde3", BTN="#e9eef2", FG="#1d2730",
+                     FG2="#5d6f7c", SEL="#41697f", SELFG="#ffffff", CANVAS="#eaeff3", TROUGH="#e3e9ee",
+                     ACTIVE="#e2e9ee", PRESSED="#d2dbe2", TILE="#ffffff", TILEBORDER="#cfd8df",
+                     TILESUB="#7c8d99", GO="#41697f", GOACTIVE="#517e97", DARK=0,
+                     HDR="#eef2f5", HDRFG="#5d6f7c",
+                     GRAD=("#41697f", "#6d97ad", "#41697f")),
     }
     SIZES = {"Small": 8, "Normal": 9, "Large": 11, "Extra large": 13}
+
+    # v272: الحركة. الثيم اللي مش هنا معناها «صفر حركة» — زي دلوقتي بالظبط.
+    # كل حركة بتتنده من _drain (التكّة اللي موجودة أصلًا)، مفيش Thread ومفيش after جديد.
+    ANIM = {
+        "Aurora":  dict(fps=25, grad="aurora", edge="breathe", lift=True),
+        "Neon":    dict(fps=25, grad="neon", edge="glow", scan=True),
+        "Playful": dict(fps=25, slide=True, pop=True),
+        "Calm":    dict(fps=12, fade=True, rowpulse=True),
+    }
+
+    def _mix_hex(a, b, k):
+        """خلط لونين (0 = a، 1 = b)."""
+        k = 0.0 if k < 0 else (1.0 if k > 1 else k)
+        try:
+            ar, ag, ab = int(a[1:3], 16), int(a[3:5], 16), int(a[5:7], 16)
+            br, bg_, bb = int(b[1:3], 16), int(b[3:5], 16), int(b[5:7], 16)
+        except Exception:
+            return a
+        return "#%02x%02x%02x" % (int(ar + (br - ar) * k), int(ag + (bg_ - ag) * k), int(ab + (bb - ab) * k))
+
+
+    def _grad_at(stops, f):
+        """لون التدرّج عند نسبة f (0..1) عبر قايمة ألوان."""
+        if not stops:
+            return "#808080"
+        if len(stops) == 1:
+            return stops[0]
+        f = f % 1.0
+        seg = f * (len(stops) - 1)
+        i = int(seg)
+        if i >= len(stops) - 1:
+            return stops[-1]
+        return _mix_hex(stops[i], stops[i + 1], seg - i)
+
 
     class IconBtn(tk.Canvas):
         """زرار أيقونة صغير مرسوم بالكود (لون الثيم / الترس)."""
@@ -9683,6 +10027,7 @@ if tk is not None:
             self.defaults = {k: var.get() for k, var in self.v.items()}
             self._build()
             self.after(400, self._restore_sashes)
+            self.after(430, self._anim_setup)        # v272: لو البرنامج فتح على ثيم متحرك
             self.after(750, self._fix_v_split)
             self._setup_renaming()
             self._install_rename_bindings()   # v264: كل كلمة في أي نافذة تتغيّر بكليك يمين
@@ -10193,6 +10538,10 @@ if tk is not None:
                 self.option_add(k, val)
             self._recolor()
             self._titlebar()
+            try:
+                self._anim_setup()          # v272: ديكور الثيم الجديد (ولا حاجة لو الثيم ساكن)
+            except Exception:
+                pass
 
         def _walk(self, w):
             for c in w.winfo_children():
@@ -10207,6 +10556,12 @@ if tk is not None:
             for lb in (self.lb_files, self.log):
                 lb.config(bg=P["FIELD"], fg=P["FG"], selectbackground=P["SEL"], selectforeground=P["SELFG"],
                           highlightbackground=P["BORDER"], highlightcolor=P["BORDER"])
+            try:      # v272: سطر عناوين القايمة يتبع الثيم (الثيمات القديمة زي ما هي)
+                self.lb_files._hdrbg = P.get("HDR") or "#f2f4f7"
+                self.lb_files._hdrfg = P.get("HDRFG") or "#6b737d"
+                self.lb_files._draw()
+            except Exception:
+                pass
             self.canvas.config(bg=P["CANVAS"])
             self.slider.config(bg=P["BG"], fg=P["FG"], troughcolor=P["TROUGH"], activebackground=P["SEL"])
             self.tile_area.config(bg=P["BG"])
@@ -10272,6 +10627,341 @@ if tk is not None:
             w.bind("<Enter>", show, add="+")
             w.bind("<Leave>", hide, add="+")
             w.bind("<Button-1>", hide, add="+")
+
+        # ================= v272: محرك الحركة =================
+        # كل الحركة بتتنفّذ من _drain (نفس التكّة اللي البرنامج بيقرا بيها رسايل الطباعة).
+        # مفيش Thread ومفيش after لوحده، ولو الثيم مش متحرك مفيش أي شغل خالص.
+        def _anim_spec(self):
+            return ANIM.get(getattr(self, "theme", ""), None) or {}
+
+        def _anim_paused(self):
+            """الحركة بتقف: مفيش ثيم متحرك، أو في شغل طباعة/إرسال، أو النافذة مصغّرة أو مش ظاهرة."""
+            if not self._anim_spec():
+                return True
+            try:
+                if getattr(self, "running", False):
+                    return True
+            except Exception:
+                pass
+            try:
+                if str(self.state()) == "iconic":
+                    return True
+            except Exception:
+                pass
+            try:
+                if not self.winfo_viewable():
+                    return True
+            except Exception:
+                pass
+            return False
+
+        def _anim_period(self):
+            """كل قد إيه التكة تحتاج تشتغل عشان الحركة تبان (مللي). None = 150 زي الأصل."""
+            if self._anim_paused():
+                return None
+            try:
+                return max(15, int(1000.0 / float(self._anim_spec().get("fps") or 25)))
+            except Exception:
+                return None
+
+        def _anim_step(self):
+            """فريم واحد. بيتنده من _drain، والوقت اللي عدّى هو اللي بيحدد إذا كان دور فريم."""
+            spec = self._anim_spec()
+            if not spec or self._anim_paused():
+                return
+            now = time.time()
+            period = 1.0 / float(spec.get("fps") or 25)
+            if now - getattr(self, "_anim_last", 0.0) < period:
+                return
+            self._anim_last = now
+            self._anim_n = getattr(self, "_anim_n", 0) + 1
+            try:
+                if spec.get("grad"):
+                    self._anim_grad()
+                if spec.get("edge"):
+                    self._anim_edge(spec["edge"])
+                if spec.get("slide"):
+                    self._anim_slide()
+                if spec.get("scan"):
+                    self._anim_scan()
+                if spec.get("fade"):
+                    self._anim_fade()
+                if spec.get("rowpulse"):
+                    self._anim_rowpulse()
+                if getattr(self, "_pop_i", None) is not None:
+                    self._anim_pop_frame()
+            except Exception:
+                pass
+
+        # ---------- الديكور: بيتعمل مرة عند تبديل الثيم، وبيتشال لما الثيم يتغيّر
+        def _anim_setup(self):
+            for k in ("_grad_cv", "_slide_cv", "_scan_cv"):
+                cv = getattr(self, k, None)
+                if cv is not None:
+                    try:
+                        cv.destroy()
+                    except Exception:
+                        pass
+                    setattr(self, k, None)
+            self._grad_items = []
+            self._slide_item = None
+            self._scan_item = None
+            self._anim_n, self._anim_last = 0, 0.0
+            self._fade_i, self._pop_i = None, None
+            self._press_tile = None
+            spec = self._anim_spec()
+            self._anim_on = bool(spec)          # v272: الثيم الساكن = False = صفر شغل في التكة
+            P = self.pal
+            b = getattr(self, "btn_print", None)
+            if b is not None:
+                try:
+                    b.configure(style="Go.TButton")
+                except Exception:
+                    pass
+            if not spec:
+                return
+            if spec.get("grad"):
+                self._make_grad_strip()
+            if spec.get("slide"):
+                self._make_slide_strip()
+            if spec.get("scan"):
+                self._make_scan_strip()
+            if spec.get("pop"):
+                self._make_pop_styles()
+                b = getattr(self, "btn_print", None)
+                if b is not None and not getattr(self, "_pop_bound", False):
+                    self._pop_bound = True
+                    try:
+                        b.bind("<Enter>", lambda e: self._anim_pop(), add="+")
+                        b.bind("<ButtonPress-1>", lambda e: self._anim_pop(), add="+")
+                    except Exception:
+                        pass
+            if spec.get("fade"):
+                self._fade_i = 0
+                if not getattr(self, "_fade_bound", False):
+                    self._fade_bound = True
+                    try:
+                        self.nb.bind("<<NotebookTabChanged>>",
+                                     lambda e: setattr(self, "_fade_i", 0), add="+")
+                    except Exception:
+                        pass
+            if spec.get("lift"):
+                for n in list(getattr(self, "tiles", {}) or {}):
+                    self.paint_tile(n)
+
+        def _make_grad_strip(self):
+            """شريط التدرّج تحت الشريط العلوي — 16 مستطيل، بيتلوّنوا بس في كل فريم."""
+            parent = getattr(self, "_top_bar", None)
+            if parent is None:
+                return
+            P = self.pal
+            cols = P.get("GRAD") or (P["SEL"], P["GOACTIVE"], P["SEL"])
+            try:
+                cv = tk.Canvas(parent, height=3, highlightthickness=0, bd=0, bg=P["BG"])
+                cv.place(relx=0.0, rely=1.0, relwidth=1.0, anchor="sw", height=3)
+            except Exception:
+                return
+            self._grad_cv = cv
+            self._grad_cols = cols
+            self._grad_items = [cv.create_rectangle(0, 0, 0, 3, outline="", fill=cols[0]) for _ in range(16)]
+            try:
+                cv.bind("<Configure>", lambda e, c=cv: self._grad_geom(c))
+            except Exception:
+                pass
+
+        def _grad_geom(self, cv):
+            try:
+                w = max(1, int(cv.winfo_width()))
+            except Exception:
+                return
+            n = len(getattr(self, "_grad_items", []) or [])
+            if not n:
+                return
+            step = w / float(n)
+            for i, it in enumerate(self._grad_items):
+                cv.coords(it, int(i * step), 0, int((i + 1) * step) + 1, 3)
+
+        def _anim_grad(self):
+            cv = getattr(self, "_grad_cv", None)
+            items = getattr(self, "_grad_items", None) or []
+            if cv is None or not items:
+                return
+            cols = getattr(self, "_grad_cols", None) or ("#808080",)
+            n = len(items)
+            ph = (self._anim_n % (n * 2)) / float(n * 2)      # دورة كاملة كل ثانيتين تقريبًا
+            for i, it in enumerate(items):
+                cv.itemconfig(it, fill=_grad_at(cols, ph + i / float(n)))
+
+        def _make_slide_strip(self):
+            """لمعة بتعدي تحت صف زراير Print Handling."""
+            parent = getattr(self, "_tb_row", None)
+            if parent is None:
+                return
+            P = self.pal
+            try:
+                cv = tk.Canvas(parent, height=3, highlightthickness=0, bd=0, bg=P["BG"])
+                cv.place(relx=0.0, rely=1.0, relwidth=1.0, anchor="sw", height=3)
+                self._slide_item = cv.create_rectangle(0, 0, 10, 3, outline="", fill=P["SEL"])
+            except Exception:
+                return
+            self._slide_cv = cv
+
+        def _anim_slide(self):
+            cv = getattr(self, "_slide_cv", None)
+            it = getattr(self, "_slide_item", None)
+            if cv is None or it is None:
+                return
+            try:
+                w = int(cv.winfo_width())
+            except Exception:
+                return
+            if w <= 1:
+                w = 420
+            span = max(26, int(w * 0.20))
+            x = int((self._anim_n * 7) % (w + span)) - span
+            cv.coords(it, x, 0, x + span, 3)
+
+        def _make_scan_strip(self):
+            """خط نيون بيتحرك في لوحة التقرير الحي."""
+            parent = getattr(self, "report", None)
+            if parent is None:
+                return
+            P = self.pal
+            try:
+                cv = tk.Canvas(parent, height=3, highlightthickness=0, bd=0, bg=P["BG"])
+                cv.place(relx=0.0, rely=1.0, relwidth=1.0, anchor="sw", height=3)
+                self._scan_item = cv.create_rectangle(0, 0, 10, 3, outline="", fill=P["SEL"])
+            except Exception:
+                return
+            self._scan_cv = cv
+
+        def _anim_scan(self):
+            cv = getattr(self, "_scan_cv", None)
+            it = getattr(self, "_scan_item", None)
+            if cv is None or it is None:
+                return
+            try:
+                w = int(cv.winfo_width())
+            except Exception:
+                return
+            if w <= 1:
+                w = 420
+            span = max(40, int(w * 0.16))
+            x = int((self._anim_n * 9) % (w + span)) - span
+            cv.coords(it, x, 0, x + span, 3)
+
+        def _anim_edge(self, mode):
+            """حافة المكنة المختارة: تلمع (Neon) أو تتنفّس (Aurora)."""
+            P = self.pal
+            k = 0.5 + 0.5 * math.sin(self._anim_n * 0.32)
+            if mode == "glow":
+                col = _mix_hex(P["SEL"], "#ffffff", 0.55 * k)
+            else:
+                col = _mix_hex(P["SEL"], P["TILEBORDER"], 0.45 * (1.0 - k))
+            for n in list(getattr(self, "sel", ()) or ()):
+                t = getattr(self, "tiles", {}).get(n)
+                if not t:
+                    continue
+                try:
+                    t["f"].config(highlightbackground=col, highlightcolor=col)
+                except Exception:
+                    pass
+
+        def _make_pop_styles(self):
+            """خمس ستايلات جاهزة للزرار الأساسي: الفريم بيلبس واحد منهم بس (تغيير رخيص)."""
+            P = self.pal
+            st = ttk.Style(self)
+            self._pop_cols = [P["GO"],
+                              _mix_hex(P["GO"], "#ffffff", 0.34),
+                              _mix_hex(P["GO"], "#ffffff", 0.62),
+                              _mix_hex(P["GO"], "#000000", 0.12),
+                              _mix_hex(P["GO"], "#ffffff", 0.08)]
+            for i, col in enumerate(self._pop_cols):
+                st.configure("Pop%d.TButton" % i, background=col, foreground="#ffffff",
+                             bordercolor=col, padding=6)
+                st.map("Pop%d.TButton" % i, background=[("active", col), ("disabled", "#8a8a8a")],
+                       foreground=[("disabled", "#eeeeee")])
+            b = getattr(self, "btn_print", None)
+            if b is not None:
+                try:
+                    b.configure(style="Pop0.TButton")
+                except Exception:
+                    pass
+
+        def _anim_pop(self):
+            """نبضة على الزرار الأساسي: ٥ فريمات وبترجع — لون بس، مفيش تغيير في المكان."""
+            if not self._anim_spec().get("pop"):
+                return
+            if getattr(self, "btn_print", None) is None:
+                return
+            self._pop_i = 0
+
+        def _anim_pop_frame(self):
+            seq = (1, 2, 3, 4, 0)   # طلوع، قمة، نزول تحت الأساس، رجوع (زنبرك)
+            i = getattr(self, "_pop_i", 0)
+            b = getattr(self, "btn_print", None)
+            if b is None:
+                self._pop_i = None
+                return
+            if i >= len(seq):
+                self._pop_i = None
+                return
+            try:
+                b.configure(style="Pop%d.TButton" % seq[i])
+            except Exception:
+                self._pop_i = None
+                return
+            self._pop_i = i + 1
+
+        def _anim_fade(self):
+            """لوحة التقرير بتظهر بتلاشي لما تتفتح (Calm)."""
+            i = getattr(self, "_fade_i", None)
+            if i is None:
+                return
+            P = self.pal
+            self._fade_i = i + 1
+            k = min(1.0, (i + 1) / 8.0)
+            col = _mix_hex(P["BG"], P["CANVAS"], k)
+            try:
+                self.report.cv.config(bg=col)
+            except Exception:
+                self._fade_i = None
+                return
+            if self._fade_i >= 8:
+                self._fade_i = None
+
+        def _anim_rowpulse(self):
+            """صف الملف المختار في القايمة بينبض بهدوء (Calm)."""
+            lb = getattr(self, "lb_files", None)
+            cv = getattr(lb, "cv", None) if lb is not None else None
+            if cv is None:
+                return
+            P = self.pal
+            k = 0.5 + 0.5 * math.sin(self._anim_n * 0.18)
+            col = _mix_hex(P["SEL"], P["FIELD"], 0.62 * k)
+            try:
+                cv.itemconfig("selrow", fill=col)
+            except Exception:
+                pass
+
+        def _theme_menu(self, e=None):
+            """كليك يمين على أيقونة الثيم: قايمة الثيمات، واللي شغال عليه علامة."""
+            try:
+                P = self.pal
+                m = tk.Menu(self, tearoff=0, bg=P["FIELD"], fg=P["FG"],
+                            activebackground=P["SEL"], activeforeground=P["SELFG"])
+                for nm in self.theme_names():
+                    mark = "\u2713  " if nm == self.theme else "     "
+                    m.add_command(label=mark + nm, command=lambda n=nm: self.set_theme(n))
+                m.tk_popup(e.x_root, e.y_root) if e is not None else m.tk_popup(0, 0)
+            except Exception:
+                pass
+            finally:
+                try:
+                    m.grab_release()
+                    m.destroy()
+                except Exception:
+                    pass
 
         def theme_names(self):
             """الثيمات اللي لسه معاه (بعد اللي مسحها)."""
@@ -11648,6 +12338,7 @@ if tk is not None:
 
             top = ttk.Frame(self)
             top.grid(row=0, column=0, sticky="ew", padx=8, pady=(2, 2))
+            self._top_bar = top                      # v272: شريط التدرّج بيتحط تحت الشريط ده
             ttk.Label(top, text="Name:").grid(row=0, column=0, sticky="e", padx=4, pady=3)
             self.cb = ttk.Combobox(top, textvariable=v["printer"], state="readonly", width=40)
             try:
@@ -11679,6 +12370,7 @@ if tk is not None:
             ib = ttk.Frame(top)
             ib.grid(row=0, column=7, rowspan=2, sticky="ne", padx=(0, 4), pady=2)
             b_theme = IconBtn(ib, "theme", self.toggle_theme, self)
+            b_theme.bind("<Button-3>", self._theme_menu)      # v272: قايمة الثيمات على نفس الأيقونة
             b_gear = IconBtn(ib, "gear", self.open_settings, self)
             if self._logo_small is not None:
                 self.logo_lb = tk.Label(ib, image=self._logo_small, bg=self.pal["BG"], bd=0,
@@ -11758,6 +12450,43 @@ if tk is not None:
                     e.bind(_seq, lambda ev: self._pages_typed())
                 except Exception:
                     pass
+
+            # ---------- v271: دبل كليك على رقم في خانة الصفحات يختار الرقم ده بس
+            def _pages_dbl(ev):
+                try:
+                    raw = str(ev.widget.index("@%d" % ev.x))
+                    i = int(raw.split(".")[-1])
+                    txt = str(ev.widget.get() or "")
+                except Exception:
+                    return None
+                rng = pages_token_at(txt, i)
+                if not rng:
+                    return "break"
+                try:
+                    ev.widget.selection_range(rng[0], rng[1])
+                    ev.widget.icursor(rng[1])
+                except Exception:
+                    pass
+                try:
+                    ev.widget.selection_anchor(rng[0])
+                except Exception:
+                    pass
+                return "break"
+
+            def _pages_all(ev):
+                try:
+                    ev.widget.selection_range(0, "end")
+                    ev.widget.icursor("end")
+                except Exception:
+                    pass
+                return "break"
+
+            try:
+                e.bind("<Double-Button-1>", _pages_dbl)
+                e.bind("<Control-Key-a>", _pages_all)
+                e.bind("<Control-Key-A>", _pages_all)
+            except Exception:
+                pass
             try:      # وأي تغيير في الخانة (لزق بالماوس كمان) بيحوّل الراديو على Pages
                 v["pages_text"].trace_add("write", lambda *a: self._pages_typed())
             except Exception:
@@ -11775,6 +12504,7 @@ if tk is not None:
             ph.grid(row=1, column=0, sticky="ew", pady=4)
             tb = ttk.Frame(ph)
             tb.grid(row=0, column=0, sticky="ew", pady=3, padx=2)
+            self._tb_row = tb                        # v272: لمعة الثيم المرح بتمشي تحت الصف ده
             for i, (t, val) in enumerate((("Scale", "scale"), ("Tile Large\nPages", "tile"),
                                           ("Multiple Pages\nPer Sheet", "multi"), ("Booklet", "booklet"))):
                 ttk.Radiobutton(tb, text=t, variable=v["handling"], value=val, style="Seg.Toolbutton",
@@ -11861,6 +12591,7 @@ if tk is not None:
                 "sizes": Chip(tbar, text="Sizes", pal=self.pal, command=self.open_sizes),
                 "crop": Chip(tbar, text="Crop", pal=self.pal, command=self.open_margins),
                 "merge": Chip(tbar, text="Merge", pal=self.pal, command=self.open_merge),
+                "unfold": Chip(tbar, text="فك البوكليت", pal=self.pal, command=self.open_unfold),
                 "price": Chip(tbar, text="Price", pal=self.pal, command=self.open_price),
                 "red": Chip(tbar, text="أحمر", pal=self.pal, command=self.red_convert),
                 "tray": Chip(tbar, text="أول ورقة من درج", variable=v["tray_split"], pal=self.pal),
@@ -11871,6 +12602,8 @@ if tk is not None:
             self._tip(self._tb["sizes"], "غيّر مقاس صفحات الملفات لمقاس تختاره (أو تضيف مقاس جديد) واحفظها كملفات جديدة")
             self._tip(self._tb["crop"], "زوّد مساحة فاضية حوالين الصفحات: فوق / تحت / شمال / يمين، لكل الصفحات أو الفردية أو الزوجية")
             self._tip(self._tb["merge"], "Merge PDF / Word / Excel / PowerPoint / photos into ONE PDF, ordered by file number (1, 2, 3 ...)")
+            self._tip(self._tb["unfold"], "فك البوكليت: ملف متطبع صفحتين جنب بعض أو بوكليت، يترجع صفحات واحدة "
+                                          "بترتيب القراءة. الأصل ما بيتغيّرش، والملف الجديد بيتحفظ جنبه ويدخل القايمة")
             self._tip(self._tb["price"], "Price calculator: sheet price x pages (single / double sides / 2 slides / 4 slides) "
                                           "/ booklet = flat price per booklet")
             self._tip(self._tb["red"], "أحمر: يحوّل الأسود في الملفات المختارة (أو كل الملفات) لماجنتا صريح، "
@@ -12414,8 +13147,8 @@ if tk is not None:
                 self.tiles[name] = dict(f=f, cv=cv, lb=lb, status="")
                 lb.config(text=self._tile_text(name))
                 for w in (f, cv, lb):
-                    w.bind("<Enter>", lambda e, n=name: setattr(self, "_hover_tile", n))
-                    w.bind("<Leave>", lambda e: setattr(self, "_hover_tile", None))
+                    w.bind("<Enter>", lambda e, n=name: self._tile_hover(n, True))
+                    w.bind("<Leave>", lambda e, n=name: self._tile_hover(n, False))
                     w.bind("<Button-1>", lambda e, n=name: self._tile_press(e, n))
                     w.bind("<B1-Motion>", self._tile_motion)
                     w.bind("<ButtonRelease-1>", lambda e, n=name: self._tile_release(e, n))
@@ -12425,21 +13158,51 @@ if tk is not None:
                 self.paint_tile(name)
             self.relayout_tiles(force=True)
 
+        def _tile_hover(self, n, on):
+            """v272: المكنة تبان مرفوعة تحت الماوس وغرقانة وهي مضغوطة — لون وحجم الأيقونة بس."""
+            prev = getattr(self, "_hover_tile", None)
+            self._hover_tile = n if on else None
+            if not self._anim_spec().get("lift"):
+                return
+            for m in {prev, n}:
+                if m in self.tiles:
+                    try:
+                        self.paint_tile(m)
+                    except Exception:
+                        pass
+
         def paint_tile(self, n):
             P = self.pal
             t = self.tiles[n]
             on = n in self.sel
             bg, fg = (P["SEL"], P["SELFG"]) if on else (P["TILE"], P["FG"])
             edge = P["SEL"] if on else P["TILEBORDER"]
+            lift = 0.0
+            if self._anim_spec().get("lift"):
+                if getattr(self, "_press_tile", None) == n:
+                    lift = -0.09
+                elif getattr(self, "_hover_tile", None) == n:
+                    lift = 0.10
+            if lift > 0:
+                bg = _mix_hex(bg, "#ffffff", 0.14 if on else 0.30)
+                edge = P["SEL"]
+            elif lift < 0:
+                bg = _mix_hex(bg, "#000000", 0.10 if on else 0.05)
             t["f"].config(bg=bg, highlightbackground=edge, highlightcolor=edge)
             t["lb"].config(bg=bg, fg=fg)
             cv = t["cv"]
             w, h = int(cv.cget("width")), int(cv.cget("height"))
             cv.config(bg=bg)
             cv.delete("all")
-            cv.create_rectangle(w * 0.25, 0, w * 0.75, h * 0.4, outline=fg, fill=bg)
-            cv.create_rectangle(0, h * 0.35, w - 1, h * 0.8, outline=fg, fill=fg)
-            cv.create_rectangle(w * 0.2, h * 0.6, w * 0.8, h - 1, outline=fg, fill=bg)
+            sc = 1.0 + lift
+            cx, cy = w / 2.0, h / 2.0
+
+            def _s(x, y):
+                return cx + (x - cx) * sc, cy + (y - cy) * sc
+
+            cv.create_rectangle(*_s(w * 0.25, 0), *_s(w * 0.75, h * 0.4), outline=fg, fill=bg)
+            cv.create_rectangle(*_s(0, h * 0.35), *_s(w - 1, h * 0.8), outline=fg, fill=fg)
+            cv.create_rectangle(*_s(w * 0.2, h * 0.6), *_s(w * 0.8, h - 1), outline=fg, fill=bg)
 
         def set_tile_status(self, n, text):
             if n in self.tiles:
@@ -12914,6 +13677,12 @@ if tk is not None:
         # ---------- سحب المكنة لترتيبها
         def _tile_press(self, e, n):
             self._drag = {"n": n, "x": e.x_root, "y": e.y_root, "moved": False}
+            if self._anim_spec().get("lift"):
+                self._press_tile = n
+                try:
+                    self.paint_tile(n)
+                except Exception:
+                    pass
 
         def _tile_motion(self, e):
             d = getattr(self, "_drag", None)
@@ -12929,6 +13698,12 @@ if tk is not None:
         def _tile_release(self, e, n):
             d = getattr(self, "_drag", None)
             self._drag = None
+            if getattr(self, "_press_tile", None) is not None:
+                self._press_tile = None
+                try:
+                    self.paint_tile(n)
+                except Exception:
+                    pass
             try:
                 self.tile_area.config(cursor="")
             except Exception:
@@ -16065,11 +16840,136 @@ if tk is not None:
             def on_names(*_a):
                 count_names()
                 draw_page()
-            for seq in ("<KeyRelease>", "<<Paste>>", "<FocusOut>"):
+            for seq in ("<KeyRelease>", "<FocusOut>"):
                 try:
                     names_txt.bind(seq, on_names)
                 except Exception:
                     pass
+
+            # ---------- v270: اللصق في خانة الأسماء بقى بإيد البرنامج
+            # قبل كده كنا معتمدين على لصق Tk الجاهز، وحاطين عليه ربط بتاعنا
+            # عشان العدّاد والمعاينة. الربط ده كان بيشتغل قبل ما النص يدخل،
+            # فلو نسخة Tk عنده ماوصّلتش اللصق الجاهز، مفيش حاجة بتتحط خالص
+            # (الكتابة شغالة لأنها بتمشي من ربط الكلاس). دلوقتي إحنا بنقرا
+            # الكليبورد وبنحط النص بنفسنا، فمش معتمدين على أي حاجة برّه.
+            def _clip_text():
+                for _w in (win, self):
+                    try:
+                        t = _w.clipboard_get()
+                        if t is not None:
+                            return str(t)
+                    except Exception:
+                        continue
+                return ""
+
+            def _names_paste(_e=None):
+                txt = _clip_text()
+                txt = (txt.replace("\r\n", "\n").replace("\r", "\n")
+                          .replace(u"\u2028", "\n").replace("\x00", ""))
+                if not txt:
+                    return "break"
+                try:
+                    if names_txt.tag_ranges("sel"):
+                        names_txt.delete("sel.first", "sel.last")
+                except Exception:
+                    pass
+                try:
+                    names_txt.insert("insert", txt)
+                    names_txt.see("insert")
+                except Exception:
+                    pass
+                on_names()          # عدّاد + معاينة مرة واحدة بعد اللصق
+                return "break"
+
+            def _names_copy(cut=False):
+                try:
+                    txt = names_txt.get("sel.first", "sel.last")
+                except Exception:
+                    txt = ""
+                if txt:
+                    for _w in (win, self):
+                        try:
+                            _w.clipboard_clear()
+                            _w.clipboard_append(txt)
+                            break
+                        except Exception:
+                            continue
+                if cut and txt:
+                    try:
+                        names_txt.delete("sel.first", "sel.last")
+                    except Exception:
+                        pass
+                    on_names()
+                return "break"
+
+            def _names_all(_e=None):
+                try:
+                    names_txt.tag_add("sel", "1.0", "end-1c")
+                    names_txt.mark_set("insert", "1.0")
+                except Exception:
+                    pass
+                return "break"
+
+            def _names_menu(e):
+                m = tk.Menu(win, tearoff=0)
+                m.add_command(label="لصق", command=_names_paste)
+                m.add_command(label="نسخ", command=lambda: _names_copy(False))
+                m.add_command(label="قص", command=lambda: _names_copy(True))
+                m.add_separator()
+                m.add_command(label="تحديد الكل", command=_names_all)
+                try:
+                    m.tk_popup(e.x_root, e.y_root)
+                finally:
+                    try:
+                        m.grab_release()
+                    except Exception:
+                        pass
+                return "break"
+
+            for _seq in ("<Control-Key-v>", "<Control-Key-V>", "<<Paste>>", "<Shift-Insert>"):
+                try:
+                    names_txt.bind(_seq, _names_paste)
+                except Exception:
+                    pass
+            for _seq in ("<Control-Key-c>", "<Control-Key-C>"):
+                try:
+                    names_txt.bind(_seq, lambda e: _names_copy(False))
+                except Exception:
+                    pass
+            for _seq in ("<Control-Key-x>", "<Control-Key-X>"):
+                try:
+                    names_txt.bind(_seq, lambda e: _names_copy(True))
+                except Exception:
+                    pass
+            for _seq in ("<Control-Key-a>", "<Control-Key-A>"):
+                try:
+                    names_txt.bind(_seq, _names_all)
+                except Exception:
+                    pass
+            def _names_clear(_e=None):
+                """Delete: بيمسح المختار لو في تحديد، وإلا بيفضّي الخانة كلها (v270)."""
+                try:
+                    if names_txt.tag_ranges("sel"):
+                        names_txt.delete("sel.first", "sel.last")
+                    else:
+                        names_txt.delete("1.0", "end")
+                        names_txt.mark_set("insert", "1.0")
+                except Exception:
+                    try:
+                        names_txt.delete("1.0", "end")
+                    except Exception:
+                        pass
+                on_names()
+                return "break"
+
+            try:
+                names_txt.bind("<Delete>", _names_clear)
+            except Exception:
+                pass
+            try:
+                names_txt.bind("<Button-3>", _names_menu)
+            except Exception:
+                pass
             try:
                 names_txt.bind("<<Modified>>", lambda e: (names_txt.edit_modified(False), on_names()))
             except Exception:
@@ -18690,6 +19590,241 @@ if tk is not None:
             else:
                 messagebox.showinfo("أحمر", txt, parent=self)
 
+        # ---------- فك البوكليت / فك الصفحتين (v273)
+        def open_unfold(self):
+            """ملف ماسح صفحتين جنب بعض أو بوكليت: يترجع صفحات واحدة بترتيب القراءة.
+
+            النافذة بتوريه اسم الملف، النوعين، وأول ٣ صفحات بالترتيب اللي هيطلع —
+            وبعد ما يتأكد، بيتحفظ PDF جديد جنب الأصل، والأصل ما بيتغيّرش."""
+            if fitz is None:
+                messagebox.showerror("فك البوكليت", "الميزة دي محتاجة PyMuPDF (pymupdf).", parent=self)
+                return
+            sel = [self.files[i] for i in self.lb_files.curselection() if 0 <= i < len(self.files)]
+            if not sel:
+                messagebox.showinfo("فك البوكليت", "اختار الملف من اللستة الأول، وبعدين دوس الزرار.", parent=self)
+                return
+            src_path = sel[0]
+            if os.path.splitext(src_path)[1].lower() != ".pdf":
+                messagebox.showinfo("فك البوكليت", "الملف لازم يكون PDF.\n%s" % os.path.basename(src_path),
+                                    parent=self)
+                return
+            if getattr(self, "_unfold_busy", False):
+                messagebox.showinfo("فك البوكليت", "في ملف بيتفك دلوقتي.\nاستنى لما يخلص.", parent=self)
+                return
+            P = self.pal
+            win = tk.Toplevel(self)
+            win.title("فك البوكليت")
+            win.transient(self)
+            win.configure(bg=P["BG"])
+            self._bind_esc_close(win)
+            win.resizable(False, False)
+            body = ttk.Frame(win, padding=12)
+            body.grid(row=0, column=0, sticky="nsew")
+            body.columnconfigure(0, weight=1)
+            ttk.Label(body, text=os.path.basename(src_path), font=self.f_bold,
+                      wraplength=520, justify="left").grid(row=0, column=0, sticky="w")
+            ttk.Label(body, text="الملف ده متطبع إزاي؟", foreground=P["FG2"]).grid(row=1, column=0, sticky="w",
+                                                                                  pady=(6, 2))
+            v_mode = tk.StringVar(value="side")
+            rf = ttk.Frame(body)
+            rf.grid(row=2, column=0, sticky="w")
+            ttk.Radiobutton(rf, text="صفحتين جنب بعض", value="side", variable=v_mode).pack(side="left", padx=(0, 14))
+            ttk.Radiobutton(rf, text="بوكليت", value="booklet", variable=v_mode).pack(side="left")
+            ttk.Label(body, text="أول الصفحات بالترتيب اللي هيطلع:", foreground=P["FG2"]).grid(
+                row=3, column=0, sticky="w", pady=(10, 4))
+            strip = tk.Frame(body, bg=P["BG"])
+            strip.grid(row=4, column=0, sticky="w")
+            lb_note = ttk.Label(body, text="", wraplength=520, justify="left")
+            lb_note.grid(row=5, column=0, sticky="w", pady=(8, 0))
+            bt = ttk.Frame(body)
+            bt.grid(row=6, column=0, sticky="e", pady=(10, 0))
+            btn_save = ttk.Button(bt, text="حفظ PDF جديد", style="Go.TButton", command=lambda: do_save())
+            btn_save.pack(side="left", padx=(0, 6))
+            ttk.Button(bt, text="إلغاء", command=win.destroy).pack(side="left")
+            keep = {"photos": [], "gen": 0, "res": None}
+
+            def show_thumbs(thumbs):
+                for w in strip.winfo_children():
+                    w.destroy()
+                keep["photos"] = []
+                for num, pm in thumbs:
+                    try:
+                        import io
+                        im = Image.open(io.BytesIO(pm.tobytes("png")))
+                        im.load()
+                        h = 210
+                        im = im.resize((max(1, int(im.width * h / float(im.height))), h))
+                        ph = ImageTk.PhotoImage(im)
+                        keep["photos"].append(ph)
+                        cell = tk.Frame(strip, bg=P["BG"])
+                        cell.pack(side="left", padx=(0, 8))
+                        tk.Label(cell, image=ph, bg=P["FIELD"], bd=1, relief="solid").pack()
+                        tk.Label(cell, text=str(num), bg=P["BG"], fg=P["FG2"]).pack()
+                    except Exception:
+                        pass
+
+            def ask_preview():
+                keep["gen"] += 1
+                gen = keep["gen"]
+                lb_note.configure(text="بجهّز المعاينة...")
+                btn_save.state(["disabled"])
+
+                def work():
+                    try:
+                        d = open_doc(src_path)
+                        try:
+                            res = unfold_from_doc(d, None, v_mode.get(), preview=3)
+                        finally:
+                            try:
+                                d.close()
+                            except Exception:
+                                pass
+                        mq.put(("ok", gen, res))
+                    except UnfoldError as e:
+                        mq.put(("err", gen, str(e)))
+                    except Exception as e:
+                        mq.put(("err", gen, "%s: %s" % (type(e).__name__, e)))
+
+                def poll():
+                    try:
+                        while True:
+                            m = mq.get_nowait()
+                            if m[1] != keep["gen"]:
+                                continue
+                            if m[0] == "ok":
+                                res = m[2]
+                                keep["res"] = res
+                                show_thumbs(res["thumbs"])
+                                txt = "%d صفحة هتطلع بترتيب القراءة." % res["pages"]
+                                if res["notes"]:
+                                    txt += "\n" + "\n".join(res["notes"])
+                                lb_note.configure(text=txt)
+                                btn_save.state(["!disabled"])
+                            else:
+                                keep["res"] = None
+                                show_thumbs([])
+                                lb_note.configure(text=m[2])
+                                btn_save.state(["disabled"])
+                            return
+                    except queue.Empty:
+                        pass
+                    except Exception:
+                        return
+                    if win.winfo_exists():
+                        win.after(120, poll)
+
+                mq = queue.Queue()
+                threading.Thread(target=work, daemon=True, name="unfold-preview").start()
+                win.after(120, poll)
+
+            def do_save():
+                if keep["res"] is None:
+                    return
+                folder = os.path.dirname(src_path) or "."
+                base = os.path.splitext(os.path.basename(src_path))[0]
+                dst = os.path.join(folder, base + "_مفكوك.pdf")
+                k = 2
+                while os.path.exists(dst):
+                    dst = os.path.join(folder, "%s_مفكوك%d.pdf" % (base, k))
+                    k += 1
+                mode = v_mode.get()
+                self._unfold_busy = True
+                btn_save.state(["disabled"])
+                lb_note.configure(text="بيتحفظ...")
+
+                def work2():
+                    try:
+                        d = open_doc(src_path)
+                        try:
+                            res = unfold_from_doc(d, dst, mode, preview=0)
+                        finally:
+                            try:
+                                d.close()
+                            except Exception:
+                                pass
+                        mq2.put(("ok", res, dst))
+                    except UnfoldError as e:
+                        mq2.put(("err", str(e)))
+                    except Exception as e:
+                        mq2.put(("err", "%s: %s" % (type(e).__name__, e)))
+
+                def poll2():
+                    try:
+                        while True:
+                            m = mq2.get_nowait()
+                            if m[0] == "ok":
+                                self._unfold_busy = False
+                                try:
+                                    win.destroy()
+                                except Exception:
+                                    pass
+                                self._unfold_done(src_path, m[2], m[1])
+                                return
+                            self._unfold_busy = False
+                            lb_note.configure(text=m[1])
+                            btn_save.state(["!disabled"])
+                            return
+                    except queue.Empty:
+                        pass
+                    except Exception:
+                        self._unfold_busy = False
+                        return
+                    if win.winfo_exists():
+                        win.after(120, poll2)
+
+                mq2 = queue.Queue()
+                threading.Thread(target=work2, daemon=True, name="unfold-save").start()
+                win.after(120, poll2)
+
+            v_mode.trace_add("write", lambda *a: ask_preview())
+            ask_preview()
+            self._unfold_win = win
+            try:      # v265: من غير grab — القفل القديم بيمنع ويندوز يرجّع البرنامج من التاسك بار
+                win.update_idletasks()
+                win.lift()
+            except Exception:
+                pass
+
+        def _unfold_done(self, src_path, dst, res):
+            """خلص: الملف الجديد يدخل القايمة متعلم عليه، والأصل زي ما هو."""
+            try:
+                self.add_paths([dst])
+            except Exception:
+                self._err_log("unfold", traceback.format_exc())
+            try:
+                self.log.insert("end", "فك البوكليت: %s -> %s  (%d صفحة)\n"
+                                % (os.path.basename(src_path), os.path.basename(dst), res["pages"]))
+                self.log.yview_moveto(1)
+            except Exception:
+                pass
+            self._select_path_when_added(dst)
+            txt = "%d صفحة بترتيب القراءة.\nالملف الجديد: %s\nالأصل ما اتغيّرش." % (
+                res["pages"], os.path.basename(dst))
+            if res["notes"]:
+                txt += "\n" + "\n".join(res["notes"])
+            self._toast("فك البوكليت", txt)
+
+        def _select_path_when_added(self, path, tries=40):
+            """الإضافة بتحصل في الخلفية: نستنى الملف يبان في القايمة ونعلّمه."""
+            try:
+                if path in self.files:
+                    i = self.files.index(path)
+                    try:
+                        self.lb_files.selection_clear(0, "end")
+                    except Exception:
+                        pass
+                    self.lb_files.selection_set(i)
+                    self.load_doc(path)
+                    self.schedule_preview()
+                    return
+            except Exception:
+                pass
+            if tries > 0:
+                try:
+                    self.after(120, lambda: self._select_path_when_added(path, tries - 1))
+                except Exception:
+                    pass
+
         def open_sizes(self):
             P = self.pal
             win = tk.Toplevel(self)
@@ -19984,9 +21119,20 @@ if tk is not None:
                 except Exception:
                     pass
                 try:
+                    # v272: فريم الحركة من نفس التكة. لو الثيم ساكن أو في طباعة أو النافذة
+                    # مصغّرة، _anim_step بترجع فورًا و_anim_period بترجّع None = ١٥٠ زي الأصل.
+                    _per = 150
+                    if getattr(self, "_anim_on", False):      # الثيم الساكن: فحص واحد بس
+                        try:
+                            self._anim_step()
+                            _ap = self._anim_period()
+                            if _ap:
+                                _per = _ap
+                        except Exception:
+                            pass
                     # v265: ٢٠ مللي بدل ٥ لما يبقى في رسايل مستنية: الواجهة تفضل فاضية
                     # أغلب الوقت، فالويندوز يلاقيها جاهزة يرجّع النافذة من التاسك بار.
-                    self.after(20 if more else 150, self._drain)
+                    self.after(20 if more else _per, self._drain)
                 except Exception:
                     pass
 
@@ -20527,7 +21673,7 @@ class FileTable(tk.Frame):
                     break
                 y0, y1 = hdr + k * self.ROW, hdr + (k + 1) * self.ROW
                 if i in self._sel:
-                    cv.create_rectangle(0, y0, w, y1, fill=self._selbg, outline="")
+                    cv.create_rectangle(0, y0, w, y1, fill=self._selbg, outline="", tags="selrow")
                 name, tail = self._rows[i]
                 done = bool(self._done[i]) if i < len(self._done) else False
                 fg = "#b6bcc4" if done else (self._selfg if i in self._sel else self._fg_over.get(i, self._fg))
