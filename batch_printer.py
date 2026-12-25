@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "273"
+VERSION = "275"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -4967,12 +4967,14 @@ class UnfoldError(Exception):
 UNFOLD_MODES = {"side": "صفحتين جنب بعض", "booklet": "بوكليت"}
 
 
-def unfold_plan(n_pages, mode):
+def unfold_plan(n_pages, mode, flip_back=False):
     """ترتيب الصفحات الناتجة: قايمة (رقم صفحة المصدر, 'L'/'R') أو None لخانة فاضية.
 
     side: كل ورقة تتقسم شمال ويمين، والترتيب شمال ثم يمين لكل ورقة.
     booklet: ترتيب الكتاب المطوي: كل ضلع (صفحة في الملف) فيه صفحتين، والقايمة
     بترجّع الصفحات بترتيب القراءة 1,2,3...
+    flip_back: الضهر مقلوب — ضهر كل ورقة بيتقرا بالعكس (شمال/يمين متبادلين)،
+    وده اللي بيحصل لما الورقة تتقلب على الحافة التانية وقت السكان.
     بيرجّع (plan, pad) — pad = عدد الأضلاع الناقصة اللي اتكمّلت فاضي."""
     n = int(n_pages or 0)
     if n <= 0:
@@ -4993,6 +4995,9 @@ def unfold_plan(n_pages, mode):
         if s % 2 == 0:                   # وش الورقة: الشمال = آخر صفحة، اليمين = أول صفحة
             plan[total - 1 - 2 * k] = (s, "L")
             plan[2 * k] = (s, "R")
+        elif flip_back:                  # ضهر مقلوب: اليمين بياخد مكان الشمال
+            plan[2 * k + 1] = (s, "R")
+            plan[total - 2 - 2 * k] = (s, "L")
         else:                            # ضهر الورقة
             plan[2 * k + 1] = (s, "L")
             plan[total - 2 - 2 * k] = (s, "R")
@@ -5110,20 +5115,23 @@ def _half_blank(info, which):
     return (dark / float((x1 - x0) * (y1 - y0))) < 0.001
 
 
-def unfold_from_doc(doc, dst=None, mode="side", preview=0, progress=None):
+def unfold_from_doc(doc, dst=None, mode="side", preview=0, progress=None, flip_back=False,
+                    all_front=False):
     """يفك الملف. بيرجّع dict(pages, notes, thumbs, blanks).
 
-    dst: لو اتبعت، بيتحفظ هناك. preview: كام صفحة أولى تترسم معاينة (0 = مفيش)."""
+    dst: لو اتبعت، بيتحفظ هناك. preview: كام صفحة أولى تترسم معاينة (0 = مفيش).
+    all_front: «الكل وش» — نص الضهر بيتلف ١٨٠ درجة عشان يبقى زي الوش (مقلوب ومتعدّل)."""
     import fitz
     if mode not in UNFOLD_MODES:
         raise UnfoldError("اختار نوع الملف: صفحتين جنب بعض، أو بوكليت.")
     n = doc.page_count
     if n < 2:
         raise UnfoldError("الملف صفحة واحدة بس — مفيش صفحات جنب بعض ولا بوكليت يتفك.")
-    plan, pad = unfold_plan(n, mode)
+    plan, pad = unfold_plan(n, mode, flip_back)
     notes = []
     if pad:
-        notes.append("عدد أضلاع الملف فردي — آخر ضلع اتكمّل فاضي.")
+        notes.append("عدد أضلاع الملف فردي — آخر ضلع اتكمّل فاضي. "
+                     "لو الملف فيه الظهور بس، الظهور لوحدها مش كفاية: لازم الضهور كمان.")
     out = fitz.open()
     info_cache = {}
     total = len(plan)
@@ -5171,7 +5179,11 @@ def unfold_from_doc(doc, dst=None, mode="side", preview=0, progress=None):
                 if info["rot"]:
                     np_.set_rotation(info["rot"])
                 tgt = np_.rect
-            np_.show_pdf_page(tgt, doc, src, clip=clip)
+            turned = bool(all_front) and mode == "booklet" and (src % 2 == 1)
+            if turned:
+                np_.show_pdf_page(tgt, doc, src, clip=clip, rotate=180)
+            else:
+                np_.show_pdf_page(tgt, doc, src, clip=clip)
         except UnfoldError:
             raise
         except Exception as e:
@@ -5205,7 +5217,14 @@ def unfold_from_doc(doc, dst=None, mode="side", preview=0, progress=None):
         out.save(dst, garbage=3, deflate=True)
     pages = len(out)
     out.close()
-    return dict(pages=pages, notes=notes, thumbs=thumbs, blanks=blanks)
+    # ترتيب القراءة: كل صفحة خارجة جاية من أنهي ضلع وأنهي نص (للعرض في النافذة)
+    order = []
+    for i, slot in enumerate(plan):
+        if slot is None:
+            continue
+        turned = bool(all_front) and mode == "booklet" and (slot[0] % 2 == 1)
+        order.append((len(order) + 1, slot[0] + 1, slot[1], turned))
+    return dict(pages=pages, notes=notes, thumbs=thumbs, blanks=blanks, order=order)
 
 TB_DEFAULT = ("number", "tray", "smart", "sizes", "crop", "merge", "unfold", "price", "red")   # ترتيب زراير شريط الملفات
 
@@ -19630,14 +19649,26 @@ if tk is not None:
             rf.grid(row=2, column=0, sticky="w")
             ttk.Radiobutton(rf, text="صفحتين جنب بعض", value="side", variable=v_mode).pack(side="left", padx=(0, 14))
             ttk.Radiobutton(rf, text="بوكليت", value="booklet", variable=v_mode).pack(side="left")
+            v_flip = tk.BooleanVar(value=False)
+            cb_flip = ttk.Checkbutton(rf, text="الضهر مقلوب", variable=v_flip)
+            cb_flip.pack(side="left", padx=(16, 0))
+            v_all = tk.BooleanVar(value=False)
+            cb_all = ttk.Checkbutton(rf, text="الكل وش", variable=v_all)
+            cb_all.pack(side="left", padx=(12, 0))
+            self._tip(cb_all, "كل صفحة تطلع زي الوش: صفحات الضهر تتلف ١٨٠ درجة عشان تبقى "
+                              "مستقيمة ومقروءة. شوف المعاينة: لو الصفحات بقت مقلوبة، شيل العلامة")
+            self._tip(cb_flip, "البوكليت المطبوع بيتقلب وقت السكان: ضهر كل ورقة بييجي بالعكس "
+                               "(الشمال مكان اليمين). شغّل ده لو الظهور طلعت مظبوطة والضهور مقلوبة")
             ttk.Label(body, text="أول الصفحات بالترتيب اللي هيطلع:", foreground=P["FG2"]).grid(
                 row=3, column=0, sticky="w", pady=(10, 4))
             strip = tk.Frame(body, bg=P["BG"])
             strip.grid(row=4, column=0, sticky="w")
+            lb_order = ttk.Label(body, text="", wraplength=520, justify="left", foreground=P["FG2"])
+            lb_order.grid(row=5, column=0, sticky="w", pady=(8, 0))
             lb_note = ttk.Label(body, text="", wraplength=520, justify="left")
-            lb_note.grid(row=5, column=0, sticky="w", pady=(8, 0))
+            lb_note.grid(row=6, column=0, sticky="w", pady=(4, 0))
             bt = ttk.Frame(body)
-            bt.grid(row=6, column=0, sticky="e", pady=(10, 0))
+            bt.grid(row=7, column=0, sticky="e", pady=(10, 0))
             btn_save = ttk.Button(bt, text="حفظ PDF جديد", style="Go.TButton", command=lambda: do_save())
             btn_save.pack(side="left", padx=(0, 6))
             ttk.Button(bt, text="إلغاء", command=win.destroy).pack(side="left")
@@ -19663,6 +19694,17 @@ if tk is not None:
                     except Exception:
                         pass
 
+            def _order_line(res):
+                """ترتيب الصفحات: كل صفحة خارجة جاية من أنهي ضلع وأنهي نص (1R = ضلع ١ يمين)."""
+                seq = ["%d%s%s" % (side, half, "\u21bb" if turned else "")
+                       for _n, side, half, turned in res.get("order") or []]
+                if not seq:
+                    return ""
+                head = " · ".join(seq[:24])
+                if len(seq) > 24:
+                    head += " · ... (%d)" % len(seq)
+                return "الترتيب من الملف: " + head
+
             def ask_preview():
                 keep["gen"] += 1
                 gen = keep["gen"]
@@ -19673,7 +19715,9 @@ if tk is not None:
                     try:
                         d = open_doc(src_path)
                         try:
-                            res = unfold_from_doc(d, None, v_mode.get(), preview=3)
+                            res = unfold_from_doc(d, None, v_mode.get(), preview=3,
+                                                  flip_back=bool(v_flip.get()),
+                                                  all_front=bool(v_all.get()))
                         finally:
                             try:
                                 d.close()
@@ -19695,6 +19739,7 @@ if tk is not None:
                                 res = m[2]
                                 keep["res"] = res
                                 show_thumbs(res["thumbs"])
+                                lb_order.configure(text=_order_line(res))
                                 txt = "%d صفحة هتطلع بترتيب القراءة." % res["pages"]
                                 if res["notes"]:
                                     txt += "\n" + "\n".join(res["notes"])
@@ -19728,6 +19773,8 @@ if tk is not None:
                     dst = os.path.join(folder, "%s_مفكوك%d.pdf" % (base, k))
                     k += 1
                 mode = v_mode.get()
+                flip = bool(v_flip.get())
+                allf = bool(v_all.get())
                 self._unfold_busy = True
                 btn_save.state(["disabled"])
                 lb_note.configure(text="بيتحفظ...")
@@ -19736,7 +19783,7 @@ if tk is not None:
                     try:
                         d = open_doc(src_path)
                         try:
-                            res = unfold_from_doc(d, dst, mode, preview=0)
+                            res = unfold_from_doc(d, dst, mode, preview=0, flip_back=flip, all_front=allf)
                         finally:
                             try:
                                 d.close()
@@ -19776,7 +19823,22 @@ if tk is not None:
                 threading.Thread(target=work2, daemon=True, name="unfold-save").start()
                 win.after(120, poll2)
 
-            v_mode.trace_add("write", lambda *a: ask_preview())
+            def _mode_changed(*_a):
+                try:
+                    if v_mode.get() == "booklet":
+                        cb_flip.state(["!disabled"])
+                        cb_all.state(["!disabled"])
+                    else:
+                        cb_flip.state(["disabled"])
+                        cb_all.state(["disabled"])
+                except Exception:
+                    pass
+                ask_preview()
+
+            v_mode.trace_add("write", _mode_changed)
+            v_flip.trace_add("write", lambda *a: ask_preview())
+            v_all.trace_add("write", lambda *a: ask_preview())
+            _mode_changed()
             ask_preview()
             self._unfold_win = win
             try:      # v265: من غير grab — القفل القديم بيمنع ويندوز يرجّع البرنامج من التاسك بار
