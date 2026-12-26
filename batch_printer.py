@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "283"
+VERSION = "285"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -10002,10 +10002,14 @@ if tk is not None:
 
         def _apply():
             try:
+                try:      # v284: الأول تيكدل بتاع Tk يحسب مقاسات المحتوى، وبعدين نظبط الكانفس
+                    win.update_idletasks()
+                except Exception:
+                    pass
                 if sizer is not None:
                     try:
-                        sizer[0].configure(width=max(1, int(sizer[1].winfo_reqwidth())),
-                                           height=max(1, int(sizer[1].winfo_reqheight())))
+                        sizer[0].configure(width=max(240, int(sizer[1].winfo_reqwidth())),
+                                           height=max(160, int(sizer[1].winfo_reqheight())))
                     except Exception:
                         pass
                 win.update_idletasks()
@@ -10206,6 +10210,7 @@ if tk is not None:
             self.after(750, self._fix_v_split)
             self._setup_renaming()
             self._install_rename_bindings()   # v264: كل كلمة في أي نافذة تتغيّر بكليك يمين
+            self._install_wheel()             # v285: العجلة بتسكرول اللي تحت الماوس على طول
             self._start_ui_watchdog()         # v265: لو الواجهة علّقت، يتكتب مين علّقها
             self._ui_tick()
             self._restore_vars()
@@ -12675,6 +12680,7 @@ if tk is not None:
             self.canvas.bind("<Configure>", lambda e: self.schedule_preview())
             self.canvas.bind("<Up>", lambda e: (self.step(-1), "break")[1])
             self.canvas.bind("<Down>", lambda e: (self.step(1), "break")[1])
+            self.canvas._wheel_zoom = True          # v285: العجلة هنا = تكبير، مش سكرول
             self.canvas.bind("<MouseWheel>", self._pv_wheel)          # العجلة على المعاينة = تكبير
             self.canvas.bind("<Button-4>", lambda e: self._pv_wheel(e, 1))
             self.canvas.bind("<Button-5>", lambda e: self._pv_wheel(e, -1))
@@ -13482,6 +13488,83 @@ if tk is not None:
             self.set_tile_status(n, "")
 
         # ---------- إعادة تسمية الزراير والخانات (كليك يمين)
+        def _install_wheel(self):
+            """v285: عجلة الماوس بتسكرول القايمة اللي تحت الماوس نفسها، من غير دوسة عليها الأول.
+
+            على ويندوز العجلة بتروح للعنصر اللي عليه الفوكس، فكان لازم يدوس على القايمة الأول.
+            هنا بناخد أي عجلة محدش عالجها، ونشوف العنصر اللي تحت الماوس، ونسكروله هو."""
+            # القوايم/الجداول/النصوص: بنستبدل ربط الكلاس الافتراضي براوتر واحد، عشان مايحصلش
+            # سكرول مرتين لنفس النقرة (الافتراضي بيسكرول اللي عليه الفوكس، إحنا بنسكرول اللي تحت الماوس).
+            for _cls in ("Text", "Listbox", "Treeview", "Canvas", "TListbox", "TText", "TTreeview"):
+                for _seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                    try:
+                        self.bind_class(_cls, _seq, self._wheel_route)
+                    except Exception:
+                        pass
+            # وأي حاجة تانية (إطار/لافتة جوه لوحة بسكرول): الراوتر بيطلع لأقرب حاجة بتتسكرول
+            for _seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                try:
+                    self.bind_all(_seq, self._wheel_route, add="+")
+                except Exception:
+                    pass
+
+        def _wheel_scroll_target(self, w):
+            """أقرب حاجة بتتسكرول تحت الماوس: قايمة ملفات، Listbox، جدول، نص، أو كانفس بسكرول."""
+            for _ in range(10):
+                if w is None:
+                    return None
+                if getattr(w, "_wheel_zoom", False):
+                    return "zoom"          # المعاينة: العجلة فيها تكبير، مش سكرول
+                if hasattr(w, "wheel_rows"):
+                    return w               # قايمة الملفات المرسومة
+                try:
+                    cls = w.winfo_class()
+                except Exception:
+                    cls = ""
+                if cls in ("Listbox", "Text", "Treeview", "TListbox", "TText", "TTreeview"):
+                    return w
+                if cls in ("Canvas", "TkCanvas"):
+                    try:
+                        _ysc = w.cget("yscrollcommand")
+                        if _ysc is not None and str(_ysc).strip() not in ("", "None", "0"):
+                            return w       # كانفس بسكرول (لوحة إعدادات، جدول سعر، صور...)
+                    except Exception:
+                        pass
+                try:
+                    w = w.master
+                except Exception:
+                    return None
+            return None
+
+        def _wheel_route(self, e):
+            """v285: العجلة بتحرّك القايمة اللي تحت الماوس ٣ صفوف، والاختيار ما بيتغيّرش."""
+            try:
+                w = self.winfo_containing(e.x_root, e.y_root)
+            except Exception:
+                w = None
+            t = self._wheel_scroll_target(w)
+            if t is None:
+                return None
+            if t == "zoom":
+                return "break"      # المعاينة: سايبينها للتكبير زي ما هي
+            d = getattr(e, "delta", 0) or 0
+            num = getattr(e, "num", 0)
+            if num == 4:
+                d = 120
+            elif num == 5:
+                d = -120
+            if not d:
+                return "break"
+            step = 3 * (1 if d > 0 else -1)
+            try:
+                if hasattr(t, "wheel_rows"):
+                    t.wheel_rows(-step)
+                else:
+                    t.yview_scroll(-step, "units")
+            except Exception:
+                pass
+            return "break"
+
         def _w_text(self, w):
             """نص أي ويدجت قابل لإعادة التسمية: ttk عادي، أو Chip (زرار مرسوم على كانفس)."""
             try:
@@ -16683,6 +16766,7 @@ if tk is not None:
             win = tk.Toplevel(self)
             win.title("شهادة")
             win.after(1, lambda: fit_popup(win, self, 880, 600, sizer=(right_cv, right)))
+            # v284: لوحة الخط/الأسماء بتاخد مكانها الأول، والمعاينة هي اللي تتقلّص
             win.configure(bg=BG)
             win.transient(self)
             win.geometry("1010x690")
@@ -16715,7 +16799,7 @@ if tk is not None:
             right_cv = tk.Canvas(right_hold, highlightthickness=0, bd=0, width=1, height=1, bg=_rbg2)
             rsb2 = ttk.Scrollbar(right_hold, orient="vertical", command=right_cv.yview)
             right_cv.configure(yscrollcommand=rsb2.set)
-            right_cv.pack(side="left", fill="both", expand=True)
+            right_cv.pack(side="left", fill="both")
             right = ttk.Frame(right_cv)
             _right2_id = right_cv.create_window((0, 0), window=right, anchor="nw")
 
@@ -16735,6 +16819,10 @@ if tk is not None:
                     right_cv.configure(scrollregion=(0, 0, right.winfo_reqwidth(), right.winfo_reqheight()))
                 except Exception:
                     pass
+                try:      # v284: نفس الحكاية في نافذة الشهادة
+                    right_cv.configure(width=max(200, int(right.winfo_reqwidth())))
+                except Exception:
+                    pass
                 _rt_sync()
 
             def _rt_cvconf(e):
@@ -16746,6 +16834,13 @@ if tk is not None:
 
             right.bind("<Configure>", _rt_conf)
             right_cv.bind("<Configure>", _rt_cvconf)
+            try:      # v284: لوحة الخط/الأسماء تاخد مكانها الأول، والمعاينة هي اللي تتقلّص
+                right_hold.pack_forget()
+                left.pack_forget()
+                right_hold.pack(side="left", fill="y", padx=(8, 0))
+                left.pack(side="left", fill="both", expand=True)
+            except Exception:
+                pass
 
             cv = tk.Canvas(left, width=520, height=480, bg=P["CANVAS"], highlightthickness=0)
             cv.pack(fill="both", expand=True)
@@ -17522,7 +17617,7 @@ if tk is not None:
             right_cv = tk.Canvas(right_hold, highlightthickness=0, bd=0, bg=_rbg, width=1, height=1)
             rsb = ttk.Scrollbar(right_hold, orient="vertical", command=right_cv.yview)
             right_cv.configure(yscrollcommand=rsb.set)
-            right_cv.pack(side="left", fill="both", expand=True)
+            right_cv.pack(side="left", fill="both")
             right = ttk.Frame(right_cv)
             _right_id = right_cv.create_window((0, 0), window=right, anchor="nw")
 
@@ -17548,6 +17643,10 @@ if tk is not None:
             def _right_conf(e):
                 try:
                     right_cv.configure(scrollregion=(0, 0, right.winfo_reqwidth(), right.winfo_reqheight()))
+                except Exception:
+                    pass
+                try:      # v284: عرض الكانفس = عرض اللوحة (بأرضية)، فمستحيل يتصفّر ويخفيها
+                    right_cv.configure(width=max(200, int(right.winfo_reqwidth())))
                 except Exception:
                     pass
                 _right_sync()
@@ -18581,13 +18680,25 @@ if tk is not None:
             win.bind("<Destroy>", _on_destroy, add="+")
             win.after(60, poll_img)          # يستلم الصور اللي بتترسم في الخلفية
             # v266: مفيش grab: نافذة التحسين ما بتحبسش البرنامج — يقدر يشتغل وراها عادي
+            try:      # v284: اللوحة تاخد مكانها الأول، والمعاينة هي اللي تتقلّص لو النافذة ضاقت
+                right_hold.pack_forget()
+                left.pack_forget()
+                right_hold.pack(side="left", fill="y", padx=(6, 10), pady=10)
+                left.pack(side="left", fill="both", expand=True, padx=(10, 6), pady=10)
+            except Exception:
+                pass
+
             def fit():
                 """v282: النافذة على قد اللي جواها، ومتوسطة على البرنامج، وبحد أدنى يمنع إن
                 أي زرار أو شريط يختفي لو صغّرها. لو الشاشة أقصر، لوحة الإعدادات بتتسكرول."""
                 try:
+                    try:      # v284: الأول تيكدل عشان مقاس اللوحة يتحسب (كان بيرجع 1 فاللوحة تختفي)
+                        win.update_idletasks()
+                    except Exception:
+                        pass
                     try:      # كانفس اللوحة يطلب نفس مقاس محتواها، فالنافذة تفتح على المحتوى كله
-                        right_cv.configure(width=max(1, int(right.winfo_reqwidth())),
-                                           height=max(1, int(right.winfo_reqheight())))
+                        right_cv.configure(width=max(200, int(right.winfo_reqwidth())),
+                                           height=max(160, int(right.winfo_reqheight())))
                     except Exception:
                         pass
                     win.update_idletasks()
@@ -22637,13 +22748,21 @@ class FileTable(tk.Frame):
         self._clamp()
         self._draw()
 
+    def wheel_rows(self, n):
+        """v285: سكرول بعدد صفوف — العجلة بتحرّك ٣ صفوف في النقرة."""
+        try:
+            self.close_kind_menu(redraw=False)
+            self._first += int(n)
+            self._clamp()
+            self._draw()
+        except Exception:
+            pass
+
     def _wheel(self, e):
         self.close_kind_menu(redraw=False)      # عجلة الماوس بتقفل اللافته
         d = getattr(e, "delta", 0) or 0
         if d:
-            self._first -= int(d / 120)
-        self._clamp()
-        self._draw()
+            self.wheel_rows(-3 if d > 0 else 3)
         return "break"
 
     def _motion(self, e):
