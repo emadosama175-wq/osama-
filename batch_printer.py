@@ -252,7 +252,7 @@ except Exception:
     HAS_DND = False
 
 # ================== نسخة البرنامج: مكان واحد بس، ولافتة النافذة بتتقري من هنا
-VERSION = "285"
+VERSION = "286"
 
 # اسم البرنامج اللي بيظهر في لافتة النافذة وفي نافذة تنبيه الورق.
 # الرقم في VERSION فضل مكانه في الكود عشان نعرف نبني إيه، بس مش بيتعرض في اللافتة.
@@ -10128,6 +10128,8 @@ if tk is not None:
             self.sheet_price = tk.StringVar(value=str(self.cfg.get("sheet_price", "0.50")))
             # سعر البوكلت: مبلغ ثابت للكتيب كله مهما كان عدد صفحاته (٥ جنيه افتراضي، يتغيّر من نافذة السعر)
             self.booklet_price = tk.StringVar(value=str(self.cfg.get("booklet_price", DEFAULT_BOOKLET_PRICE)))
+            # v286: سعر التغليف: مبلغ بيتضاف مرة لكل ملف في نافذة السعر، ومحفوظ زي سعر البوكلت
+            self.pack_price = tk.StringVar(value=str(self.cfg.get("pack_price", "0")))
             # الإعدادات العامة المحفوظة للسلايدات (٢ ولا ٤ + الترتيب): اختيار الدفعة ما بيكتبش فيها خالص
             def _valid_slide(_d):
                 return ({"n": str(_d.get("n")), "lang": str(_d.get("lang") or "ar")}
@@ -11472,6 +11474,7 @@ if tk is not None:
                     "hidden_themes": sorted(self.hidden_themes),
                     "sheet_price": self.sheet_price.get(), "price_stamp": bool(self.price_stamp.get()),
                     "booklet_price": self.booklet_price.get(),
+                    "pack_price": self.pack_price.get(),
                     "price_mode": dict(self.price_mode),
                     "printed_mode": dict(getattr(self, "printed_mode", {}) or {}),
                     "sash_main": self.cfg.get("sash_main"), "sash_v": self.cfg.get("sash_v"),
@@ -14296,7 +14299,7 @@ if tk is not None:
             v_copies = tk.StringVar(value=str(copies0))
             v_all = tk.IntVar(value=1)                 # الوضع الافتراضي: وجهين (÷2)
             rowvars, cells, sig, dmode = {}, {}, [None], [1]
-            v_pack = tk.StringVar(value="0")          # سعر التغليف: للعرض بس، مش بيتحفظ
+            v_pack = self.pack_price                  # v286: سعر التغليف محفوظ مع إعدادات السعر
             _style = ttk.Style(win)
             # صفوف الجدول خلفيتها بيضا في كل الثيمات، فلون الكتابة والدايرة فيها ثابت غامق
             _row_ink = "#26241f"
@@ -14444,7 +14447,8 @@ if tk is not None:
                         w["sheets"].config(text="-")
                         continue
                     for i, (nm, div) in enumerate(PRICE_MODES):
-                        w["prices"][i].config(text=fmt_money(calc_price(pages, div, price, cp_f, whole)[1]))
+                        # v286: سعر التغليف داخل في أرقام الطرق كلها، زي عمود السعر بالظبط
+                        w["prices"][i].config(text=fmt_money(calc_price(pages, div, price, cp_f, whole)[1] + fee))
                     self.price_mode[f] = rowvars[f].get()
                     sheets, amt = calc_price(pages, PRICE_MODES[rowvars[f].get()][1], price, cp_f, whole)
                     w["sheets"].config(text=fmt_sheets(sheets))
